@@ -105,7 +105,7 @@ impl PlainBytesColumn {
         let metadata: OwnedBytes = file_slice.read_bytes_slice(blocks_num_bytes..footer_start)?;
         let (block_index_bytes, column_index_bytes) = metadata.split(block_index_num_bytes);
         let block_index = PlainBlockIndex::open(block_index_bytes)?;
-        let column_index = open_column_index(column_index_bytes, format_version)?;
+        let column_index = open_column_index(FileSlice::new(Arc::new(column_index_bytes)), format_version)?;
         if block_index.blocks_num_bytes() != blocks_num_bytes as u64 {
             return Err(invalid_data(
                 "the plain block index does not match the blocks",
