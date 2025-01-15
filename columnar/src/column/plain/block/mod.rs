@@ -58,7 +58,8 @@ fn read_u32(bytes: &mut &[u8]) -> u32 {
 /// Panics if `bytes` is corrupted.
 fn load_offsets(bytes: OwnedBytes, expected_num_vals: u32) -> Arc<dyn ColumnValues<u32>> {
     let offsets: Arc<dyn ColumnValues<u32>> =
-        load_u64_based_column_values::<u32>(bytes).expect("corrupted offsets in plain block");
+        load_u64_based_column_values::<u32>(common::file_slice::FileSlice::new(Arc::new(bytes)))
+            .expect("corrupted offsets in plain block");
     assert_eq!(
         offsets.num_vals(),
         expected_num_vals,

@@ -3,6 +3,7 @@ use std::num::NonZeroU64;
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
+use common::file_slice::FileSlice;
 use common::{BinarySerializable, OwnedBytes};
 use fastdivide::DividerU64;
 use tantivy_bitpacker::{BitPacker, BitUnpacker, compute_num_bits};
@@ -154,7 +155,8 @@ impl ColumnCodec for BitpackedCodec {
     type Estimator = BitpackedCodecEstimator;
 
     /// Opens a fast field given a file.
-    fn load(mut data: OwnedBytes) -> io::Result<Self::ColumnValues> {
+    fn load(file_slice: FileSlice) -> io::Result<Self::ColumnValues> {
+        let mut data = file_slice.read_bytes()?;
         let stats = ColumnStats::deserialize(&mut data)?;
         let num_bits = num_bits(&stats);
         let bit_unpacker = BitUnpacker::new(num_bits);
@@ -168,9 +170,9 @@ impl ColumnCodec for BitpackedCodec {
 
 /// Specialize widths with a meaningful decoding speedup; other widths share one decoder.
 pub(super) fn load<T: MonotonicallyMappableToU64>(
-    bytes: OwnedBytes,
+    file_slice: FileSlice,
 ) -> io::Result<Arc<dyn ColumnValues<T>>> {
-    let reader = BitpackedCodec::load(bytes)?;
+    let reader = BitpackedCodec::load(file_slice)?;
     macro_rules! specialize {
         ($($bits:literal),* $(,)?) => {
             match reader.bit_unpacker.bit_width() {
@@ -221,7 +223,7 @@ mod tests {
                 BitpackedCodecEstimator
                     .serialize(&stats.stats(), &mut vals.iter().copied(), &mut buffer)
                     .unwrap();
-                let data = OwnedBytes::new(buffer);
+                let data = FileSlice::from(buffer);
                 let reader = load::<u64>(data.clone()).unwrap();
                 let signed_reader = load::<i64>(data).unwrap();
                 for start in 0..=vals.len() {
