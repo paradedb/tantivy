@@ -14,6 +14,7 @@ use common::HasLen;
 
 use crate::index::{IndexSettings, SegmentComponent, SegmentReader};
 use crate::indexer::doc_id_mapping::SegmentDocIdMapping;
+use crate::indexer::segment_updater::CancelSentinel;
 use crate::schema::document::ErasedDocument;
 use crate::schema::Schema;
 use crate::space_usage::ComponentSpaceUsage;
@@ -144,6 +145,7 @@ pub struct PluginMergeContext<'a> {
     pub schema: &'a Schema,
     /// Settings of the target index.
     pub settings: &'a IndexSettings,
+    pub cancel: &'a dyn CancelSentinel,
 }
 
 #[cfg(test)]
