@@ -6,6 +6,7 @@ mod term_merger;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::io::ErrorKind;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 
@@ -81,6 +82,7 @@ pub fn merge_columnar(
     required_columns: &[(String, ColumnType)],
     merge_row_order: MergeRowOrder,
     output: &mut impl io::Write,
+    cancel: impl Fn() -> bool,
 ) -> io::Result<()> {
     let required_columns_with_codecs: Vec<(String, ColumnTypeAndCodec)> = required_columns
         .iter()
@@ -96,6 +98,7 @@ pub fn merge_columnar(
         &required_columns_with_codecs,
         merge_row_order,
         output,
+        cancel,
     )
 }
 
@@ -109,6 +112,7 @@ pub fn merge_columnar_with_codecs(
     required_columns: &[(String, ColumnTypeAndCodec)],
     merge_row_order: MergeRowOrder,
     output: &mut impl io::Write,
+    cancel: impl Fn() -> bool,
 ) -> io::Result<()> {
     let mut serializer = ColumnarSerializer::new(output);
     let num_docs_per_columnar = columnar_readers
@@ -152,6 +156,9 @@ pub fn merge_columnar_with_codecs(
         left_key.cmp(&right_key)
     });
     for (column_name, _column_type_category, codec, grouped_columns) in columns_to_merge {
+        if cancel() {
+            return Err(io::Error::new(ErrorKind::Interrupted, "Merge cancelled"));
+        }
         #[cfg(not(feature = "plain_codec"))]
         if codec == StrColumnCodec::Plain {
             return Err(io::Error::new(
