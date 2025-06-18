@@ -21,7 +21,7 @@ pub mod serializer;
 pub(crate) mod skip;
 mod term_info;
 
-pub(crate) use loaded_postings::LoadedPostings;
+pub use loaded_postings::LoadedPostings;
 pub(crate) use merger::{next_mapped_doc, PostingsMerger};
 pub(crate) use stacker::compute_table_memory_size;
 
