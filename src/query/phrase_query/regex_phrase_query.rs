@@ -4,7 +4,7 @@ use std::sync::Arc;
 use once_cell::sync::OnceCell;
 use tantivy_fst::Regex;
 
-use super::regex_phrase_weight::RegexPhraseWeight;
+pub(crate) use super::regex_phrase_weight::RegexPhraseWeight;
 use crate::query::bm25::Bm25Weight;
 use crate::query::{EnableScoring, Query, Weight};
 use crate::schema::{Field, IndexRecordOption, Term, Type};
