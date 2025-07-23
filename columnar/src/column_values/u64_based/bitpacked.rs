@@ -1,10 +1,10 @@
 use std::io::{self, Write};
 use std::num::NonZeroU64;
 use std::ops::{Range, RangeInclusive};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use common::file_slice::FileSlice;
-use common::{BinarySerializable, OwnedBytes};
+use common::{BinarySerializable, HasLen, OwnedBytes};
 use fastdivide::DividerU64;
 use tantivy_bitpacker::{BitPacker, BitUnpacker, compute_num_bits};
 
@@ -14,9 +14,53 @@ use crate::{ColumnValues, MonotonicallyMappableToU64, RowId};
 /// A bitpacked column reader. `u8::MAX` uses the bit width stored in the column.
 #[derive(Clone)]
 pub struct BitpackedReader<const NUM_BITS: u8 = { u8::MAX }> {
-    data: OwnedBytes,
+    data: FileSlice,
     bit_unpacker: BitUnpacker,
     stats: ColumnStats,
+    blocks: Arc<[OnceLock<Block>]>,
+}
+
+impl<const NUM_BITS: u8> BitpackedReader<NUM_BITS> {
+    #[inline(always)]
+    fn unpacker(&self) -> BitUnpacker {
+        if NUM_BITS == u8::MAX {
+            self.bit_unpacker
+        } else {
+            BitUnpacker::new(NUM_BITS)
+        }
+    }
+
+    #[inline(always)]
+    fn load_block(&self, block_num: usize) -> &Block {
+        self.blocks[block_num].get_or_init(|| {
+            let block_range = self.unpacker().block(block_num, self.data.len());
+            let offset = block_range.start;
+            let data = self
+                .data
+                .slice(block_range)
+                .read_bytes()
+                .expect("Failed to read column values.");
+            Block { offset, data }
+        })
+    }
+
+    #[inline(always)]
+    fn unpack_val(&self, doc: u32) -> u64 {
+        let unpacker = self.unpacker();
+        let block_num = unpacker.block_num(doc);
+
+        if block_num == 0 && self.blocks.is_empty() {
+            return 0;
+        }
+
+        let block = self.load_block(block_num);
+        unpacker.get_from_subset(doc, block.offset, &block.data)
+    }
+}
+
+struct Block {
+    offset: usize,
+    data: OwnedBytes,
 }
 
 #[inline(always)]
@@ -49,31 +93,40 @@ fn transform_range_before_linear_transformation(
     Some(start_before_gcd_multiplication..=end_before_gcd_multiplication)
 }
 
-impl<const NUM_BITS: u8> BitpackedReader<NUM_BITS> {
-    #[inline(always)]
-    fn unpacker(&self) -> BitUnpacker {
-        if NUM_BITS == u8::MAX {
-            self.bit_unpacker
-        } else {
-            BitUnpacker::new(NUM_BITS)
-        }
-    }
-}
-
 impl<const NUM_BITS: u8> ColumnValues for BitpackedReader<NUM_BITS> {
     #[inline(always)]
     fn get_val(&self, doc: u32) -> u64 {
-        self.stats.min_value + self.stats.gcd.get() * self.unpacker().get(doc, &self.data)
+        self.stats.min_value + self.stats.gcd.get() * self.unpack_val(doc)
     }
 
     fn get_range(&self, start: u64, output: &mut [u64]) {
         debug_assert!(start <= u64::from(self.stats.num_rows));
         debug_assert!(output.len() as u64 <= u64::from(self.stats.num_rows) - start);
-        if NUM_BITS == 0 {
+        if output.is_empty() {
+            return;
+        }
+        let unpacker = self.unpacker();
+        if NUM_BITS == 0 || unpacker.bit_width() == 0 {
             output.fill(self.stats.min_value);
             return;
         }
-        self.unpacker().get_range(start as u32, &self.data, output);
+        let start_doc = start as u32;
+        let end_doc = start_doc + output.len() as u32;
+        let first_block = unpacker.block_num(start_doc);
+        let last_block = unpacker.block_num(end_doc - 1);
+        if first_block == last_block {
+            let block = self.load_block(first_block);
+            unpacker.get_range_from_subset(start_doc, block.offset, &block.data, output);
+        } else {
+            let data_range = unpacker.block_oblivious_range(start_doc..end_doc, self.data.len());
+            let data_offset = data_range.start;
+            let data_subset = self
+                .data
+                .slice(data_range)
+                .read_bytes()
+                .expect("Failed to read column values.");
+            unpacker.get_range_from_subset(start_doc, data_offset, &data_subset, output);
+        }
         let skip_processing = self.stats.gcd.get() == 1 && self.stats.min_value == 0;
         if !skip_processing {
             for val in output {
@@ -81,6 +134,7 @@ impl<const NUM_BITS: u8> ColumnValues for BitpackedReader<NUM_BITS> {
             }
         }
     }
+
     #[inline]
     fn min_value(&self) -> u64 {
         self.stats.min_value
@@ -106,10 +160,23 @@ impl<const NUM_BITS: u8> ColumnValues for BitpackedReader<NUM_BITS> {
             positions.clear();
             return;
         };
-        self.bit_unpacker.get_ids_for_value_range(
+        // TODO: This does not use the `self.blocks` cache, because callers are usually already
+        // doing sequential, and fairly dense reads. Fix it to iterate over blocks if that
+        // assumption turns out to be incorrect!
+        let data_range = self
+            .bit_unpacker
+            .block_oblivious_range(doc_id_range.clone(), self.data.len());
+        let data_offset = data_range.start;
+        let data_subset = self
+            .data
+            .slice(data_range)
+            .read_bytes()
+            .expect("Failed to read column values.");
+        self.bit_unpacker.get_ids_for_value_range_from_subset(
             transformed_range,
             doc_id_range,
-            &self.data,
+            data_offset,
+            &data_subset,
             positions,
         );
     }
@@ -156,14 +223,19 @@ impl ColumnCodec for BitpackedCodec {
 
     /// Opens a fast field given a file.
     fn load(file_slice: FileSlice) -> io::Result<Self::ColumnValues> {
-        let mut data = file_slice.read_bytes()?;
-        let stats = ColumnStats::deserialize(&mut data)?;
+        let (stats, data) = ColumnStats::deserialize_from_tail(file_slice)?;
+
         let num_bits = num_bits(&stats);
         let bit_unpacker = BitUnpacker::new(num_bits);
+        let block_count = bit_unpacker.block_count(data.len());
         Ok(BitpackedReader {
             data,
             bit_unpacker,
             stats,
+            blocks: (0..block_count)
+                .into_iter()
+                .map(|_| OnceLock::new())
+                .collect(),
         })
     }
 }
@@ -181,6 +253,7 @@ pub(super) fn load<T: MonotonicallyMappableToU64>(
                         data: reader.data,
                         bit_unpacker: reader.bit_unpacker,
                         stats: reader.stats,
+                        blocks: reader.blocks,
                     }),
                 )*
                 _ => super::map_column_values::<_, T>(reader),
