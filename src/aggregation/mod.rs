@@ -145,7 +145,6 @@ mod value_source;
 use std::cmp::Ordering;
 use std::fmt::Display;
 use std::sync::Arc;
-
 #[cfg(feature = "jitexpr")]
 pub(crate) use value_source::jitexpr_value_source;
 pub(crate) use value_source::ColumnBlockAccessor;
@@ -187,12 +186,31 @@ use crate::tokenizer::TokenizerManager;
 /// For that we'll need a buffer. One Vec per bucket aggregation is needed.
 pub type BucketId = u32;
 
+/// A per-segment predicate deciding whether a doc may contribute to aggregation
+/// results. Must be pure and idempotent: collectors may invoke it zero or more
+/// times per doc and skip it entirely whenever the outcome cannot change their
+/// result (e.g. cardinality skips docs whose value is already confirmed).
+/// The filter runs on the collecting thread.
+pub type DocVisibilityFilter = Box<dyn Fn(crate::DocId) -> bool>;
+
+/// Builds the [`DocVisibilityFilter`] for a segment. Returning `None` means all
+/// docs of that segment are visible.
+///
+/// The filter is assumed to be expensive and is only supported for requests
+/// consisting exclusively of cardinality aggregations over str fast fields,
+/// where the exact term-ord set allows checking only docs whose value is not
+/// yet confirmed. Any other request fails with `InvalidArgument` when a
+/// factory is set.
+pub type DocVisibilityFilterFactory =
+    Arc<dyn Fn(&crate::SegmentReader) -> Option<DocVisibilityFilter> + Send + Sync>;
+
 /// Context parameters for aggregation execution
 ///
 /// This struct holds shared resources needed during aggregation execution:
 /// - `limits`: Memory and bucket limits for the aggregation
 /// - `tokenizers`: TokenizerManager for parsing query strings in filter aggregations
 /// - `value_sources`: Named computed columns that aggregations may read instead of a fast field
+/// - `doc_visibility_factory`: optional per-segment doc filter, see [`DocVisibilityFilterFactory`]
 #[derive(Clone, Default)]
 pub struct AggContextParams {
     /// Aggregation limits (memory and bucket count)
@@ -201,6 +219,8 @@ pub struct AggContextParams {
     pub tokenizers: TokenizerManager,
     /// Computed columns registered by name, resolved in preference to a fast field.
     pub value_sources: Arc<ValueSourceRegistry>,
+    /// Optional per-segment doc visibility filter factory.
+    pub doc_visibility_factory: Option<DocVisibilityFilterFactory>,
 }
 
 impl AggContextParams {
@@ -210,12 +230,19 @@ impl AggContextParams {
             limits,
             tokenizers,
             value_sources: Arc::new(ValueSourceRegistry::default()),
+            doc_visibility_factory: None,
         }
     }
 
     /// Attaches named computed columns, which aggregation requests address as field names.
     pub fn with_value_sources(mut self, value_sources: Arc<ValueSourceRegistry>) -> Self {
         self.value_sources = value_sources;
+        self
+    }
+
+    /// Attach a per-segment doc visibility filter factory.
+    pub fn with_doc_visibility_factory(mut self, factory: DocVisibilityFilterFactory) -> Self {
+        self.doc_visibility_factory = Some(factory);
         self
     }
 }
