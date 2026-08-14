@@ -89,6 +89,16 @@ impl PagedBitset {
         }
     }
 
+    #[inline]
+    fn contains(&self, term_ord: u64) -> bool {
+        let page_idx = (term_ord >> BITSET_PAGE_SHIFT) as usize;
+        let Some(Some(page)) = self.pages.get(page_idx) else {
+            return false;
+        };
+        let intra = term_ord & BITSET_PAGE_MASK;
+        page.words[(intra >> 6) as usize].contains((intra & 63) as u32)
+    }
+
     /// Number of set bits. O(1).
     #[inline]
     fn len(&self) -> u64 {
@@ -144,6 +154,7 @@ pub(crate) trait TermOrdAccumulator: Sized {
     /// on promotion).
     fn new(max_term_ord_inclusive: u64) -> Self;
     fn insert(&mut self, term_ord: u64);
+    fn contains(&self, term_ord: u64) -> bool;
     fn extend_from_iter(&mut self, ords: impl IntoIterator<Item = u64>);
     /// Hook called once per ingested block. Adaptive impls use this to
     /// decide on sparse->dense promotion.
@@ -163,6 +174,10 @@ impl TermOrdAccumulator for BitSet {
     #[inline]
     fn insert(&mut self, term_ord: u64) {
         BitSet::insert(self, term_ord as u32);
+    }
+    #[inline]
+    fn contains(&self, term_ord: u64) -> bool {
+        BitSet::contains(self, term_ord as u32)
     }
     #[inline]
     fn len(&self) -> usize {
@@ -221,6 +236,14 @@ impl TermOrdAccumulator for TermOrdSet {
                 set.insert(term_ord);
             }
             TermOrdSetInner::Dense(bitset) => bitset.insert(term_ord),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, term_ord: u64) -> bool {
+        match &self.inner {
+            TermOrdSetInner::Sparse(set) => set.contains(&term_ord),
+            TermOrdSetInner::Dense(bitset) => bitset.contains(term_ord),
         }
     }
 
@@ -289,6 +312,11 @@ mod tests {
             bitset.insert(ord);
         }
         assert_eq!(bitset.len(), ords.len() as u64);
+        for &ord in &ords {
+            assert!(bitset.contains(ord));
+        }
+        assert!(!bitset.contains(2));
+        assert!(!bitset.contains(5000));
         let collected: Vec<u64> = bitset.iter_sorted().collect();
         let mut expected: Vec<u64> = ords.to_vec();
         expected.sort_unstable();
@@ -310,6 +338,8 @@ mod tests {
         set.insert(7);
         set.maybe_compact();
         assert_eq!(set.len(), 2);
+        assert!(set.contains(7));
+        assert!(!set.contains(8));
 
         // Third insert promotes on next maybe_compact.
         set.insert(20);
@@ -322,6 +352,8 @@ mod tests {
         set.insert(15);
         set.insert(15); // dup
         assert_eq!(set.len(), 4);
+        assert!(set.contains(15));
+        assert!(!set.contains(16));
 
         let mut collected: Vec<u64> = set.iter_ords().collect();
         collected.sort_unstable();

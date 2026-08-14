@@ -134,6 +134,11 @@ impl SegmentAggregationCollector for SegmentNumericCardinalityCollector {
         docs: &[crate::DocId],
         agg_data: &mut AggregationsSegmentCtx,
     ) -> crate::Result<()> {
+        if agg_data.doc_visibility.is_some() {
+            return Err(crate::TantivyError::InternalError(
+                "doc visibility filter reached a non-str cardinality collector".to_string(),
+            ));
+        }
         agg_data.column_block_accessor.fetch_block_with_missing(
             docs,
             &mut *self.accessor,

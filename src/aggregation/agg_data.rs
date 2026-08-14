@@ -29,8 +29,8 @@ use crate::aggregation::segment_agg_result::{
     GenericSegmentAggregationResultsCollector, SegmentAggregationCollector,
 };
 use crate::aggregation::{
-    f64_to_fastfield_u64, AggContextParams, ColumnBlockAccessor, Key, ValueSource,
-    ValueSourceRegistry,
+    f64_to_fastfield_u64, AggContextParams, ColumnBlockAccessor, DocVisibilityFilter, Key,
+    ValueSource, ValueSourceRegistry,
 };
 use crate::{SegmentOrdinal, SegmentReader};
 
@@ -39,6 +39,9 @@ pub struct AggregationsSegmentCtx {
     pub(crate) context: AggContextParams,
     /// Scratch buffers shared by all of the collectors of the tree, to load a block of values.
     pub(crate) column_block_accessor: ColumnBlockAccessor,
+    /// Per-segment doc visibility filter, built from `context.doc_visibility_factory`.
+    /// See [`crate::aggregation::DocVisibilityFilter`].
+    pub(crate) doc_visibility: Option<DocVisibilityFilter>,
 }
 
 impl AggregationsSegmentCtx {
@@ -46,6 +49,19 @@ impl AggregationsSegmentCtx {
         AggregationsSegmentCtx {
             context,
             column_block_accessor: ColumnBlockAccessor::default(),
+            doc_visibility: None,
+        }
+    }
+
+    pub(crate) fn new_for_segment(context: AggContextParams, reader: &SegmentReader) -> Self {
+        let doc_visibility = context
+            .doc_visibility_factory
+            .as_ref()
+            .and_then(|factory| factory(reader));
+        AggregationsSegmentCtx {
+            context,
+            column_block_accessor: ColumnBlockAccessor::default(),
+            doc_visibility,
         }
     }
 }
@@ -274,6 +290,40 @@ pub(crate) fn build_aggregations_data_from_req(
         agg_tree.extend(nodes);
     }
     Ok(agg_tree)
+}
+
+/// Validates that `agg_tree` only contains top-level `cardinality` aggregations over `Str`
+/// fast fields when a per-segment doc visibility filter is active.
+pub(crate) fn validate_doc_visibility_support(agg_tree: &[AggNode]) -> crate::Result<()> {
+    for node in agg_tree {
+        if !node.children.is_empty() {
+            return Err(crate::TantivyError::InvalidArgument(
+                "doc_visibility_factory is only supported for requests containing exclusively \
+                 cardinality aggregations without sub-aggregations"
+                    .to_string(),
+            ));
+        }
+        match &node.data {
+            AggNodeData::Cardinality(req_data) => {
+                let column_type = req_data.accessor.column_type();
+                if column_type != ColumnType::Str {
+                    return Err(crate::TantivyError::InvalidArgument(format!(
+                        "doc_visibility_factory is only supported for cardinality aggregations \
+                         over str fast fields, field `{}` resolved to column type {:?}",
+                        req_data.req.field, column_type
+                    )));
+                }
+            }
+            _ => {
+                return Err(crate::TantivyError::InvalidArgument(
+                    "doc_visibility_factory is only supported for requests containing exclusively \
+                     cardinality aggregations without sub-aggregations"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolves the substitute value used for documents that have none.

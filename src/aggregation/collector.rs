@@ -5,7 +5,8 @@ use super::intermediate_agg_result::IntermediateAggregationResults;
 use super::AggContextParams;
 // group buffering strategy is chosen explicitly by callers; no need to hash-group on the fly.
 use crate::aggregation::agg_data::{
-    build_aggregations_data_from_req, build_segment_agg_collectors, AggregationsSegmentCtx,
+    build_aggregations_data_from_req, build_segment_agg_collectors,
+    validate_doc_visibility_support, AggregationsSegmentCtx,
 };
 use crate::collector::{Collector, SegmentCollector};
 use crate::index::SegmentReader;
@@ -150,7 +151,10 @@ impl AggregationSegmentCollector {
         context: &AggContextParams,
     ) -> crate::Result<Self> {
         let agg_tree = build_aggregations_data_from_req(agg, reader, segment_ordinal, context)?;
-        let mut agg_data = AggregationsSegmentCtx::new(context.clone());
+        let mut agg_data = AggregationsSegmentCtx::new_for_segment(context.clone(), reader);
+        if agg_data.doc_visibility.is_some() {
+            validate_doc_visibility_support(&agg_tree)?;
+        }
         let mut result =
             LowCardBufferedSubAggs::new(build_segment_agg_collectors(&mut agg_data, agg_tree)?);
         result
