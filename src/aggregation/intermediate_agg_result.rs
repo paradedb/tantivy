@@ -940,6 +940,20 @@ pub struct IntermediateTermBucketResult {
 }
 
 impl IntermediateTermBucketResult {
+    /// Buckets computed outside of tantivy, for a caller that finalizes through it.
+    pub fn new(
+        entries: impl IntoIterator<Item = (IntermediateKey, IntermediateTermBucketEntry)>,
+        sum_other_doc_count: u64,
+        doc_count_error_upper_bound: u64,
+    ) -> Self {
+        Self {
+            entries: entries.into_iter().collect(),
+            sum_other_doc_count,
+            doc_count_error_upper_bound,
+            key_to_idx_in_entries: FxHashMap::default(),
+        }
+    }
+
     /// Merge `other` into `self` in place.
     ///
     /// The first merge builds `self.key_to_idx_in_entries` (`key -> position`) once; subsequent
@@ -1066,9 +1080,12 @@ impl IntermediateTermBucketResult {
                     })
                     .collect::<crate::Result<Vec<_>>>()?;
 
-                buckets_with_val.sort_by(|(_, val1), (_, val2)| match &order {
-                    Order::Desc => val2.total_cmp(val1),
-                    Order::Asc => val1.total_cmp(val2),
+                buckets_with_val.sort_by(|(left, val1), (right, val2)| {
+                    let by_val = match &order {
+                        Order::Desc => val2.total_cmp(val1),
+                        Order::Asc => val1.total_cmp(val2),
+                    };
+                    by_val.then_with(|| left.key.cmp(&right.key))
                 });
                 buckets = buckets_with_val
                     .into_iter()
