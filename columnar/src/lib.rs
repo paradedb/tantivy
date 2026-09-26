@@ -34,7 +34,9 @@ mod iterable;
 pub(crate) mod utils;
 mod value;
 
-pub use column::{BytesColumn, Column, StrColumn};
+pub use column::{
+    BytesColumn, Column, StrColumn, open_column_u64, serialize_column_mappable_to_u64,
+};
 #[cfg(feature = "plain_codec")]
 pub use column::{PlainBytesColumn, PlainStrColumn, PlainValueReader};
 pub use column_index::ColumnIndex;
@@ -42,6 +44,7 @@ pub use column_values::{
     CodecType, ColumnStats, ColumnValues, EmptyColumnValues, MonotonicallyMappableToU64,
     MonotonicallyMappableToU128,
 };
+pub use iterable::Iterable;
 
 /// Default codec types used for u64-based column serialization.
 pub const DEFAULT_CODEC_TYPES: [CodecType; 2] = [CodecType::Bitpacked, CodecType::BlockwiseLinear];
