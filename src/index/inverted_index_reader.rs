@@ -652,12 +652,12 @@ impl InvertedIndexReader {
         let termdict = self.termdict.clone();
         let (mut automaton, (byte_ranges, first_ordinals), mut bitset) = executor
             .spawn_blocking(move || {
-                let candidate_blocks = termdict.candidate_block_ranges(&automaton);
+                let candidate_blocks = termdict.candidate_block_ranges(&automaton)?;
                 let bitset = BitSet::with_max_value(max_doc);
-                (automaton, candidate_blocks, bitset)
+                Ok::<_, io::Error>((automaton, candidate_blocks, bitset))
             })
             .await
-            .map_err(|_| io::Error::other("automaton candidate block task panicked"))?;
+            .map_err(|_| io::Error::other("automaton candidate block task panicked"))??;
         if byte_ranges.is_empty() {
             return Ok(bitset);
         }
