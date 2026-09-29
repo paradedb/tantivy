@@ -219,12 +219,15 @@ impl TermDictionary {
     pub(crate) fn candidate_block_ranges(
         &self,
         automaton: &impl Automaton,
-    ) -> (Vec<std::ops::Range<usize>>, Vec<TermOrdinal>) {
-        self.0
-            .sstable_index
-            .get_block_for_automaton(automaton)
-            .map(|(_, block)| (block.byte_range, block.first_ordinal))
-            .unzip()
+    ) -> io::Result<(Vec<std::ops::Range<usize>>, Vec<TermOrdinal>)> {
+        let mut byte_ranges = Vec::new();
+        let mut first_ordinals = Vec::new();
+        for entry in self.0.sstable_index.get_block_for_automaton(automaton)? {
+            let (_, block) = entry?;
+            byte_ranges.push(block.byte_range);
+            first_ordinals.push(block.first_ordinal);
+        }
+        Ok((byte_ranges, first_ordinals))
     }
 
     /// Streams the bytes of the requested dictionary blocks paired with their first term ordinal.
@@ -281,7 +284,7 @@ impl TermDictionary {
         &self,
         key_range: impl std::ops::RangeBounds<[u8]>,
         limit: Option<u64>,
-    ) -> FileSlice {
+    ) -> io::Result<FileSlice> {
         self.0.file_slice_for_range(key_range, limit)
     }
 
