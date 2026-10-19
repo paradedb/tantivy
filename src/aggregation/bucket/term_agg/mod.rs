@@ -1208,7 +1208,11 @@ fn fill_zero_doc_count_terms(
     intermediate_entry_map: &mut FxHashMap<IntermediateKey, IntermediateTermBucketEntry>,
 ) -> crate::Result<()> {
     // TODO: Handle rev streaming for descending sorting by keys
-    let mut stream = str_column.dictionary().stream()?;
+    let mut stream = str_column
+        .dictionary()
+        .range()
+        .interruptible()
+        .into_stream()?;
     let empty_sub_aggregation =
         IntermediateAggregationResults::empty_from_req(&term_req.sub_aggregations);
     while stream.advance() {
