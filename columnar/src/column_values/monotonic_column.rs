@@ -4,8 +4,8 @@ use std::marker::PhantomData;
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
-use crate::ColumnValues;
 use crate::column_values::monotonic_mapping::StrictlyMonotonicFn;
+use crate::{ColumnValueCache, ColumnValues};
 
 struct MonotonicMappingColumn<C, T, Input> {
     from_column: C,
@@ -73,6 +73,11 @@ where
             self.monotonic_mapping.mapping(first_val),
             self.monotonic_mapping.mapping(second_val),
         )
+    }
+
+    fn get_val_with_cache(&self, idx: u32, cache: &mut ColumnValueCache) -> Output {
+        self.monotonic_mapping
+            .mapping(self.from_column.get_val_with_cache(idx, cache))
     }
 
     fn min_value(&self) -> Output {
@@ -161,8 +166,13 @@ mod tests {
             StrictlyMonotonicMappingInverter::from(StrictlyMonotonicMappingToInternal::<i64>::new()),
         );
         let val_i64s: Vec<u64> = mapped.iter().collect();
+        let mut cache = ColumnValueCache::default();
         for i in 0..100 {
             assert_eq!(val_i64s[i as usize], mapped.get_val(i));
+            assert_eq!(
+                val_i64s[i as usize],
+                mapped.get_val_with_cache(i, &mut cache)
+            );
         }
     }
 }

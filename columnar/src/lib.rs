@@ -45,8 +45,8 @@ pub use column::{PlainBlock, encode_plain_block};
 pub use column::{PlainBytesColumn, PlainStrColumn, PlainValueReader};
 pub use column_index::ColumnIndex;
 pub use column_values::{
-    CodecType, ColumnStats, ColumnValues, EmptyColumnValues, MonotonicallyMappableToU64,
-    MonotonicallyMappableToU128,
+    CodecType, ColumnStats, ColumnValueCache, ColumnValues, EmptyColumnValues,
+    MonotonicallyMappableToU64, MonotonicallyMappableToU128,
 };
 pub use iterable::Iterable;
 
