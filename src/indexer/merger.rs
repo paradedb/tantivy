@@ -8,7 +8,7 @@ use crate::fastfield::{AliveBitSet, FastFieldNotAvailableError};
 use crate::index::{builtin_plugins, Segment, SegmentReader};
 use crate::indexer::doc_id_mapping::{MappingType, SegmentDocIdMapping};
 use crate::indexer::segment_updater::CancelSentinel;
-use crate::plugin::{PluginMergeContext, SegmentPlugin};
+use crate::plugin::{MergePhase, PluginMergeContext, SegmentPlugin};
 use crate::schema::{Schema, Type};
 use crate::termdict::TermOrdinal;
 use crate::vector::{VectorBuildReport, VectorRowsWriter};
@@ -534,7 +534,7 @@ impl IndexMerger {
     /// # Returns
     /// The number of documents in the resulting segment.
     pub fn write(&self, target_segment: &Segment) -> crate::Result<u32> {
-        self.write_plugins(target_segment, None)
+        self.write_with_progress(target_segment, None, &mut |_| {})
     }
 
     /// [`write`](Self::write) for a target whose vector rows were streamed: the vector plugin reads
@@ -546,14 +546,18 @@ impl IndexMerger {
         target_segment: &Segment,
         rows: VectorRowsWriter,
     ) -> crate::Result<u32> {
-        self.write_plugins(target_segment, Some(rows))
+        self.write_with_progress(target_segment, Some(rows), &mut |_| {})
     }
 
-    fn write_plugins(
+    /// Writes the merged segment, from streamed vector `rows` when given, reporting each phase
+    /// before it begins, on the calling thread.
+    pub fn write_with_progress(
         &self,
         target_segment: &Segment,
         vector_rows: Option<VectorRowsWriter>,
+        progress: &mut dyn FnMut(MergePhase<'_>),
     ) -> crate::Result<u32> {
+        progress(MergePhase::DocIdMapping);
         let doc_id_mapping = if let Some(sort_by_field) = self.index_settings.sort_by_field.as_ref()
         {
             if self.is_disjunct_and_sorted_on_sort_property(sort_by_field)? {
@@ -582,6 +586,7 @@ impl IndexMerger {
             .into_iter()
             .chain(self.custom_plugins.iter().cloned())
         {
+            progress(plugin.merge_phase());
             debug!("merge-plugin: {:?}", plugin.extensions());
             plugin.merge(PluginMergeContext {
                 readers: &self.readers,
