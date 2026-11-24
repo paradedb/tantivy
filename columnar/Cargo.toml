@@ -70,6 +70,7 @@ harness = false
 required-features = ["plain_codec"]
 
 [features]
+paradedb = []
 zstd-compression = ["sstable/zstd-compression"]
 # Compresses the blocks of plain-encoded Str and Bytes columns with OnPair16.
 # Without it, blocks are written raw, and reading an OnPair16 block returns an error.

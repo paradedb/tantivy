@@ -15,7 +15,7 @@ pub use merge_mapping::{MergeRowOrder, ShuffleMergeOrder, StackMergeOrder};
 
 use super::writer::ColumnarSerializer;
 use crate::column::{serialize_column_mappable_to_u64, serialize_column_mappable_to_u128};
-use crate::column_values::MergedColumnValues;
+use crate::column_values::{CodecType, MergedColumnValues};
 use crate::columnar::merge::merge_dict_column::merge_dict_column;
 use crate::columnar::writer::CompatibleNumericalTypes;
 use crate::columnar::{ColumnTypeAndCodec, ColumnarReader, StrColumnCodec};
@@ -81,6 +81,7 @@ pub fn merge_columnar(
     columnar_readers: &[&ColumnarReader],
     required_columns: &[(String, ColumnType)],
     merge_row_order: MergeRowOrder,
+    codec_types: &[CodecType],
     output: &mut impl io::Write,
     cancel: impl Fn() -> bool,
 ) -> io::Result<()> {
@@ -97,6 +98,7 @@ pub fn merge_columnar(
         columnar_readers,
         &required_columns_with_codecs,
         merge_row_order,
+        codec_types,
         output,
         cancel,
     )
@@ -111,6 +113,7 @@ pub fn merge_columnar_with_codecs(
     columnar_readers: &[&ColumnarReader],
     required_columns: &[(String, ColumnTypeAndCodec)],
     merge_row_order: MergeRowOrder,
+    codec_types: &[CodecType],
     output: &mut impl io::Write,
     cancel: impl Fn() -> bool,
 ) -> io::Result<()> {
@@ -193,6 +196,7 @@ pub fn merge_columnar_with_codecs(
             &num_docs_per_columnar,
             columns,
             &merge_row_order,
+            codec_types,
             &mut column_serializer,
         )?;
         column_serializer.finalize()?;
@@ -239,6 +243,7 @@ fn merge_column(
     num_docs_per_column: &[u32],
     columns_to_merge: Vec<Option<DynamicColumn>>,
     merge_row_order: &MergeRowOrder,
+    codec_types: &[CodecType],
     wrt: &mut impl io::Write,
 ) -> io::Result<()> {
     match column_type_and_codec {
@@ -271,7 +276,12 @@ fn merge_column(
                 column_values: &column_values[..],
                 merge_row_order,
             };
-            serialize_column_mappable_to_u64(merged_column_index, &merge_column_values, wrt)?;
+            serialize_column_mappable_to_u64(
+                merged_column_index,
+                &merge_column_values,
+                codec_types,
+                wrt,
+            )?;
         }
         ColumnTypeAndCodec::IpAddr => {
             let mut column_indexes: Vec<ColumnIndex> = Vec::with_capacity(columns_to_merge.len());
@@ -371,7 +381,13 @@ fn merge_column(
             }
             let merged_column_index =
                 crate::column_index::merge_column_index(&column_indexes[..], merge_row_order);
-            merge_dict_column(merged_column_index, &bytes_columns, merge_row_order, wrt)?;
+            merge_dict_column(
+                merged_column_index,
+                &bytes_columns,
+                merge_row_order,
+                codec_types,
+                wrt,
+            )?;
         }
     }
     Ok(())

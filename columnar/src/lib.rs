@@ -43,8 +43,12 @@ pub use column::{PlainBlock, encode_plain_block};
 pub use column::{PlainBytesColumn, PlainStrColumn, PlainValueReader};
 pub use column_index::ColumnIndex;
 pub use column_values::{
-    ColumnValues, EmptyColumnValues, MonotonicallyMappableToU64, MonotonicallyMappableToU128,
+    CodecType, ColumnStats, ColumnValues, EmptyColumnValues, MonotonicallyMappableToU64,
+    MonotonicallyMappableToU128,
 };
+
+/// Default codec types used for u64-based column serialization.
+pub const DEFAULT_CODEC_TYPES: [CodecType; 2] = [CodecType::Bitpacked, CodecType::BlockwiseLinear];
 pub use columnar::{
     CURRENT_VERSION, ColumnType, ColumnTypeAndCodec, ColumnarReader, ColumnarWriter,
     HasAssociatedColumnType, MergeRowOrder, ShuffleMergeOrder, StackMergeOrder, StrColumnCodec,

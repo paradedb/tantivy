@@ -238,7 +238,9 @@ mod tests {
         columnar_writer.record_column_type("col1", ColumnType::Str, false);
         columnar_writer.record_column_type("col2", ColumnType::U64, false);
         let mut buffer = Vec::new();
-        columnar_writer.serialize(1, None, &mut buffer).unwrap();
+        columnar_writer
+            .serialize(1, None, &crate::DEFAULT_CODEC_TYPES, &mut buffer)
+            .unwrap();
         let columnar = ColumnarReader::open(buffer).unwrap();
         let columns = columnar.list_columns().unwrap();
         assert_eq!(columns.len(), 2);
@@ -253,7 +255,9 @@ mod tests {
         let mut columnar_writer = ColumnarWriter::default();
         columnar_writer.record_tie_breaker_column("tie");
         let mut buffer = Vec::new();
-        columnar_writer.serialize(1_025, None, &mut buffer).unwrap();
+        columnar_writer
+            .serialize(1_025, None, &crate::DEFAULT_CODEC_TYPES, &mut buffer)
+            .unwrap();
 
         let columnar = ColumnarReader::open(buffer).unwrap();
         let handles = columnar.read_columns("tie").unwrap();
@@ -273,7 +277,9 @@ mod tests {
         columnar_writer.record_column_type("count", ColumnType::U64, false);
         columnar_writer.record_numerical(1, "count", 1u64);
         let mut buffer = Vec::new();
-        columnar_writer.serialize(2, None, &mut buffer).unwrap();
+        columnar_writer
+            .serialize(2, None, &crate::DEFAULT_CODEC_TYPES, &mut buffer)
+            .unwrap();
         let columnar = ColumnarReader::open(buffer).unwrap();
         let columns = columnar.list_columns().unwrap();
         assert_eq!(columns.len(), 1);
@@ -287,7 +293,9 @@ mod tests {
         columnar_writer.record_column_type("col", ColumnType::U64, false);
         columnar_writer.record_numerical(1, "col", 1u64);
         let mut buffer = Vec::new();
-        columnar_writer.serialize(2, None, &mut buffer).unwrap();
+        columnar_writer
+            .serialize(2, None, &crate::DEFAULT_CODEC_TYPES, &mut buffer)
+            .unwrap();
         let columnar = ColumnarReader::open(buffer).unwrap();
         {
             let columns = columnar.read_columns("col").unwrap();
@@ -316,7 +324,9 @@ mod tests {
         columnar_writer.record_str(1, "col1", "hello");
         columnar_writer.record_str(0, "col2", "hello");
         let mut buffer = Vec::new();
-        columnar_writer.serialize(2, None, &mut buffer).unwrap();
+        columnar_writer
+            .serialize(2, None, &crate::DEFAULT_CODEC_TYPES, &mut buffer)
+            .unwrap();
 
         let columnar = ColumnarReader::open(buffer).unwrap();
         {
