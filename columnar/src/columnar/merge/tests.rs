@@ -17,7 +17,12 @@ fn make_columnar<T: Into<NumericalValue> + HasAssociatedColumnType + Copy>(
     }
     let mut buffer: Vec<u8> = Vec::new();
     dataframe_writer
-        .serialize(vals.len() as RowId, None, &mut buffer)
+        .serialize(
+            vals.len() as RowId,
+            None,
+            &crate::DEFAULT_CODEC_TYPES,
+            &mut buffer,
+        )
         .unwrap();
     ColumnarReader::open(buffer).unwrap()
 }
@@ -76,7 +81,9 @@ fn test_merge_generated_tie_breaker_columns_stays_small() {
         let mut writer = ColumnarWriter::default();
         writer.record_tie_breaker_column("tie");
         let mut buffer = Vec::new();
-        writer.serialize(num_docs, None, &mut buffer).unwrap();
+        writer
+            .serialize(num_docs, None, &crate::DEFAULT_CODEC_TYPES, &mut buffer)
+            .unwrap();
         assert!(
             buffer.len() <= 128,
             "input columnar is {} bytes",
@@ -93,7 +100,9 @@ fn test_merge_generated_tie_breaker_columns_stays_small() {
         &columnar_refs,
         &[("tie".to_string(), ColumnType::I64)],
         StackMergeOrder::stack(&columnar_refs).into(),
+        &crate::DEFAULT_CODEC_TYPES,
         &mut buffer,
+        || false,
     )
     .unwrap();
 
@@ -189,7 +198,7 @@ fn make_numerical_columnar_multiple_columns(
         .unwrap_or(0u32);
     let mut buffer: Vec<u8> = Vec::new();
     dataframe_writer
-        .serialize(num_rows, None, &mut buffer)
+        .serialize(num_rows, None, &crate::DEFAULT_CODEC_TYPES, &mut buffer)
         .unwrap();
     ColumnarReader::open(buffer).unwrap()
 }
@@ -214,7 +223,7 @@ fn make_byte_columnar_multiple_columns(
     }
     let mut buffer: Vec<u8> = Vec::new();
     dataframe_writer
-        .serialize(num_rows, None, &mut buffer)
+        .serialize(num_rows, None, &crate::DEFAULT_CODEC_TYPES, &mut buffer)
         .unwrap();
     ColumnarReader::open(buffer).unwrap()
 }
@@ -235,7 +244,7 @@ fn make_text_columnar_multiple_columns(columns: &[(&str, &[&[&str]])]) -> Column
         .unwrap_or(0u32);
     let mut buffer: Vec<u8> = Vec::new();
     dataframe_writer
-        .serialize(num_rows, None, &mut buffer)
+        .serialize(num_rows, None, &crate::DEFAULT_CODEC_TYPES, &mut buffer)
         .unwrap();
     ColumnarReader::open(buffer).unwrap()
 }
@@ -255,6 +264,7 @@ fn test_merge_columnar_numbers() {
         columnars,
         &[],
         MergeRowOrder::Stack(stack_merge_order),
+        &crate::DEFAULT_CODEC_TYPES,
         &mut buffer,
         || false,
     )
@@ -284,6 +294,7 @@ fn test_merge_columnar_texts() {
         columnars,
         &[],
         MergeRowOrder::Stack(stack_merge_order),
+        &crate::DEFAULT_CODEC_TYPES,
         &mut buffer,
         || false,
     )
@@ -334,6 +345,7 @@ fn test_merge_columnar_byte() {
         columnars,
         &[],
         MergeRowOrder::Stack(stack_merge_order),
+        &crate::DEFAULT_CODEC_TYPES,
         &mut buffer,
         || false,
     )
@@ -391,6 +403,7 @@ fn test_merge_columnar_byte_with_missing() {
         columnars,
         &[],
         MergeRowOrder::Stack(stack_merge_order),
+        &crate::DEFAULT_CODEC_TYPES,
         &mut buffer,
         || false,
     )
@@ -444,6 +457,7 @@ fn test_merge_columnar_different_types() {
         columnars,
         &[],
         MergeRowOrder::Stack(stack_merge_order),
+        &crate::DEFAULT_CODEC_TYPES,
         &mut buffer,
         || false,
     )
@@ -510,6 +524,7 @@ fn test_merge_columnar_different_empty_cardinality() {
         columnars,
         &[],
         MergeRowOrder::Stack(stack_merge_order),
+        &crate::DEFAULT_CODEC_TYPES,
         &mut buffer,
         || false,
     )
@@ -601,7 +616,14 @@ fn build_columnar(spec: &ColumnarSpec) -> ColumnarReader {
     }
 
     let mut buffer = Vec::new();
-    writer.serialize(max_row_id + 1, None, &mut buffer).unwrap();
+    writer
+        .serialize(
+            max_row_id + 1,
+            None,
+            &crate::DEFAULT_CODEC_TYPES,
+            &mut buffer,
+        )
+        .unwrap();
     ColumnarReader::open(buffer).unwrap()
 }
 
@@ -621,7 +643,9 @@ proptest! {
             &columnar_refs,
             &[],
             MergeRowOrder::Stack(stack_merge_order),
+            &crate::DEFAULT_CODEC_TYPES,
             &mut out,
+            || false,
         ).unwrap();
 
         let merged_reader = ColumnarReader::open(out).unwrap();
@@ -638,7 +662,9 @@ proptest! {
             &columnar_refs,
             &[],
             MergeRowOrder::Stack(stack_merge_order),
+            &crate::DEFAULT_CODEC_TYPES,
             &mut out,
+            || false,
         ).unwrap();
 
     }

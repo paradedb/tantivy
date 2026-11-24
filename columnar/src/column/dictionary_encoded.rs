@@ -166,7 +166,9 @@ mod tests {
         let mut buffer = Vec::new();
         let mut columnar_writer = ColumnarWriter::default();
         columnar_writer.record_bytes(0, "bytes", b"\xff");
-        columnar_writer.serialize(1, None, &mut buffer).unwrap();
+        columnar_writer
+            .serialize(1, None, &crate::DEFAULT_CODEC_TYPES, &mut buffer)
+            .unwrap();
         let columnar_reader = ColumnarReader::open(buffer).unwrap();
         let column_handles = columnar_reader.read_columns("bytes").unwrap();
         let DynamicColumn::Bytes(bytes_column) = column_handles[0].open().unwrap() else {
