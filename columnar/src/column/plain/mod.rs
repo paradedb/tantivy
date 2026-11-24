@@ -370,7 +370,8 @@ mod tests {
     }
 
     fn open(buffer: Vec<u8>) -> PlainBytesColumn {
-        PlainBytesColumn::open(FileSlice::from(buffer), Version::V3).unwrap()
+        PlainBytesColumn::open(FileSlice::from(buffer), crate::columnar::PLAIN_CODEC_VERSION)
+            .unwrap()
     }
 
     fn values_for_test(num_values: usize) -> Vec<Vec<u8>> {
@@ -504,8 +505,8 @@ mod tests {
         let last = buffer.len() - 1;
         buffer[last] = 2;
         let file_slice = FileSlice::from(buffer);
-        assert!(PlainBytesColumn::open(file_slice, Version::V3).is_err());
+        assert!(PlainBytesColumn::open(file_slice, crate::columnar::PLAIN_CODEC_VERSION).is_err());
         let file_slice = FileSlice::from(vec![1u8, 2, 3]);
-        assert!(PlainBytesColumn::open(file_slice, Version::V3).is_err());
+        assert!(PlainBytesColumn::open(file_slice, crate::columnar::PLAIN_CODEC_VERSION).is_err());
     }
 }

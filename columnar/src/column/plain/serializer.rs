@@ -4,6 +4,7 @@ use super::block::encode_block;
 use super::block_index::PlainBlockIndexBuilder;
 use super::{PLAIN_FOOTER_NUM_BYTES, PLAIN_FORMAT_VERSION};
 use crate::column_index::{SerializableColumnIndex, serialize_column_index};
+use crate::columnar::PLAIN_CODEC_VERSION;
 
 /// A block is closed once it holds this many values.
 pub(crate) const PLAIN_BLOCK_MAX_NUM_VALUES: usize = 100_000;
@@ -109,7 +110,14 @@ impl<W: io::Write> PlainColumnSerializer<W> {
         let mut block_index_bytes = Vec::new();
         self.block_index.serialize(&mut block_index_bytes);
         self.wrt.write_all(&block_index_bytes)?;
-        let column_index_num_bytes = serialize_column_index(column_index, &mut self.wrt)?;
+        let column_index_num_bytes =
+            serialize_column_index(column_index, &mut self.wrt, PLAIN_CODEC_VERSION)?;
+        let column_index_num_bytes = u32::try_from(column_index_num_bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "plain column index exceeds u32::MAX bytes",
+            )
+        })?;
         let mut footer = [0u8; PLAIN_FOOTER_NUM_BYTES];
         footer[0..4].copy_from_slice(&(block_index_bytes.len() as u32).to_le_bytes());
         footer[4..8].copy_from_slice(&column_index_num_bytes.to_le_bytes());

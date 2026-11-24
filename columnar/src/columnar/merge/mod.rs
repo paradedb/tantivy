@@ -21,8 +21,8 @@ use crate::columnar::writer::CompatibleNumericalTypes;
 use crate::columnar::{ColumnTypeAndCodec, ColumnarReader, StrColumnCodec};
 use crate::dynamic_column::DynamicColumn;
 use crate::{
-    BytesColumn, Column, ColumnIndex, ColumnType, ColumnValues, DynamicColumnHandle, NumericalType,
-    NumericalValue,
+    BytesColumn, CURRENT_VERSION, Column, ColumnIndex, ColumnType, ColumnValues,
+    DynamicColumnHandle, NumericalType, NumericalValue,
 };
 
 /// Column types are grouped into different categories.
@@ -281,6 +281,7 @@ fn merge_column(
                 &merge_column_values,
                 codec_types,
                 wrt,
+                CURRENT_VERSION,
             )?;
         }
         ColumnTypeAndCodec::IpAddr => {
@@ -309,7 +310,12 @@ fn merge_column(
                 merge_row_order,
             };
 
-            serialize_column_mappable_to_u128(merged_column_index, &merge_column_values, wrt)?;
+            serialize_column_mappable_to_u128(
+                merged_column_index,
+                &merge_column_values,
+                wrt,
+                CURRENT_VERSION,
+            )?;
         }
         #[cfg(feature = "plain_codec")]
         ColumnTypeAndCodec::Bytes(StrColumnCodec::Plain)
