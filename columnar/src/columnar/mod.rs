@@ -7,6 +7,8 @@ mod writer;
 pub use column_type::{ColumnType, HasAssociatedColumnType, StrColumnCodec};
 pub(crate) use column_type::{column_key_code, parse_column_key_code};
 pub use format_version::{CURRENT_VERSION, Version};
+#[cfg(feature = "plain_codec")]
+pub(crate) use format_version::PLAIN_CODEC_VERSION;
 #[cfg(test)]
 pub(crate) use merge::ColumnTypeCategory;
 pub use merge::{
