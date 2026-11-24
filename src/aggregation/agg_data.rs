@@ -288,16 +288,22 @@ fn missing_value_for_source(
     field_name: &str,
 ) -> crate::Result<Option<u64>> {
     let column_type = accessor.column_type();
-    let column_max_value = match accessor.as_physical_column() {
-        Some(column) => column.max_value(),
+    let (column_max_value, column_value_count) = match accessor.as_physical_column() {
+        Some(column) => (column.max_value(), column.values.num_vals() as u64),
         None if column_type == ColumnType::Str => {
             return Err(crate::TantivyError::InvalidArgument(format!(
                 "`missing` is not supported for the computed text value source `{field_name}`"
             )));
         }
-        None => 0,
+        None => (0, 0),
     };
-    get_missing_val_as_u64_lenient(column_type, column_max_value, missing, field_name)
+    get_missing_val_as_u64_lenient(
+        column_type,
+        column_max_value,
+        column_value_count,
+        missing,
+        field_name,
+    )
 }
 
 /// Extracts the materialized column, rejecting a computed source.
@@ -765,7 +771,13 @@ fn prepare_multi_terms_missing(
     let (column, column_type) = &columns[column_idx];
     if !matches!(missing, Key::Str(_)) && *column_type != ColumnType::Str {
         // Validate the same lenient numeric coercions as a terms aggregation.
-        get_missing_val_as_u64_lenient(*column_type, column.max_value(), missing, field_name)?;
+        get_missing_val_as_u64_lenient(
+            *column_type,
+            column.max_value(),
+            column.values.num_vals() as u64,
+            missing,
+            field_name,
+        )?;
     }
 
     // Reuse an existing term ordinal so real and missing values enter the same bucket before the
