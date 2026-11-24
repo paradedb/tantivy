@@ -11,8 +11,8 @@ use super::FileHandle;
 use crate::core::META_FILEPATH;
 use crate::directory::error::{DeleteError, OpenReadError, OpenWriteError};
 use crate::directory::{
-    AntiCallToken, Directory, FileSlice, InnerWritePtr, TerminatingWrite, WatchCallback,
-    WatchCallbackList, WatchHandle,
+    AntiCallToken, Directory, FileSlice, InnerWritePtr, TempFilePtr, TerminatingWrite,
+    WatchCallback, WatchCallbackList, WatchHandle,
 };
 
 const MEMORY_USAGE_UPDATE_THRESHOLD: usize = 10_000;
@@ -257,6 +257,10 @@ impl Directory for RamDirectory {
         drop(fs);
         let vec_writer = VecWriter::new(path_buf, self.clone());
         Ok(Box::new(vec_writer))
+    }
+
+    fn open_temp_file(&self) -> io::Result<TempFilePtr> {
+        Ok(Box::new(Cursor::new(Vec::new())))
     }
 
     fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
