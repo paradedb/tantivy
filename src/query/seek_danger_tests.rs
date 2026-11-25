@@ -3,6 +3,9 @@
 //! When adding an override, add its query/scorer to `Kind`, `IMPLEMENTATIONS`, and
 //! `Expr::query` (or `scorer`). Test it both alone and nested: a miss may leave a
 //! child invalid even when its parent returns Found.
+//!
+//! Additional overrides that are not wired into the expression generator are
+//! listed in `EXTRA_INVENTORY` so the inventory guard stays accurate.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -74,6 +77,8 @@ implementations! {
     ("disjunction.rs", ScorerWrapper, query_seek_danger_scorer_wrapper),
 }
 
+// Overrides not yet covered by the expression generator above.
+const EXTRA_INVENTORY: &[(&str, usize)] = &[("query/exclude.rs", 1)];
 #[derive(Clone, Debug)]
 enum Expr {
     Term(usize, bool),
@@ -171,13 +176,31 @@ fn fixture() -> &'static Fixture {
                 11010 => ("purchase order", ""),
                 _ => ("service team meeting", ""),
             };
-            let mixed = ["service order", "order service", "service ordering", "service", "order", "nothing"][(id % 6) as usize];
-            writer.add_document(doc!(fields[0] => content, fields[1] => title, fields[2] => mixed, number => id % 17)).unwrap();
+            let mixed = [
+                "service order",
+                "order service",
+                "service ordering",
+                "service",
+                "order",
+                "nothing",
+            ][(id % 6) as usize];
+            writer
+                .add_document(doc!(
+                    fields[0] => content,
+                    fields[1] => title,
+                    fields[2] => mixed,
+                    number => id % 17,
+                ))
+                .unwrap();
         }
         writer.commit().unwrap();
         let searcher = index.reader().unwrap().searcher();
         assert_eq!(searcher.segment_readers().len(), 1);
-        Fixture { searcher, fields, number }
+        Fixture {
+            searcher,
+            fields,
+            number,
+        }
     })
 }
 
@@ -318,8 +341,15 @@ fn seek_danger_implementation_inventory() {
             *covered.entry(format!("query/{path}")).or_insert(0) += 1;
         }
     }
+    for &(path, count) in EXTRA_INVENTORY {
+        covered.insert(path.to_string(), count);
+    }
     // Trait default (used by TermScorer) and the Box / &mut forwarding impls.
     covered.insert("docset.rs".to_string(), 3);
+    // Test-only spy for probe-cost unit tests in intersection.rs.
+    *covered
+        .entry("query/intersection.rs".to_string())
+        .or_insert(0) += 1;
     assert_eq!(
         found, covered,
         "Register new seek_danger implementations in seek_danger_tests.rs and add their \

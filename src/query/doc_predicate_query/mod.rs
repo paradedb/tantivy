@@ -182,14 +182,20 @@ impl<TSegmentDocPredicate: SegmentDocPredicate> DocSet
         self.necessary_condition.size_hint()
     }
 
-    fn cost(&self) -> u64 {
-        // `cost` is the method used to tell  how costly it is to consume a DocSet entirely.
+    fn cost(&self) -> crate::DocSetCost {
+        // `cost` models how expensive it is to drive or probe this DocSet.
         //
-        // This is used in intersection to have cheaper docset "lead" the intersection.
-        //
-        // Here, we naturally use a model where we use the cost of the necessary condition
-        // multiplied by some factor expressing how slow it is to evaluate an expression.
-        self.necessary_condition.cost() * self.doc_predicate.cost()
+        // Drive scales the necessary condition's drive cost by the predicate's per-doc evaluation
+        // cost; probe adds the predicate's per-doc evaluation cost on top of probing the necessary
+        // condition.
+        let necessary = self.necessary_condition.cost();
+        let pred_cost = self.doc_predicate.cost();
+        crate::DocSetCost::new(
+            necessary.drive.saturating_mul(pred_cost),
+            necessary
+                .probe
+                .saturating_add(crate::ProbeCost::per_doc(pred_cost)),
+        )
     }
 }
 
@@ -468,13 +474,13 @@ pub(crate) mod tests {
             .unwrap();
         let scorer = weight.scorer(searcher.segment_reader(0), 1.0).unwrap();
         assert_eq!(scorer.size_hint(), 6);
-        assert_eq!(scorer.cost(), 600);
+        assert_eq!(scorer.cost().drive, crate::DriveCost(600));
         // Without a necessary condition, all docs are candidates.
         let scorer = even_doc_id_query()
             .scorer(searcher.segment_reader(0), 1.0)
             .unwrap();
         assert_eq!(scorer.size_hint(), 10);
-        assert_eq!(scorer.cost(), 1000);
+        assert_eq!(scorer.cost().drive, crate::DriveCost(1000));
     }
 
     #[test]
