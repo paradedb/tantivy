@@ -925,6 +925,8 @@ Survey in 2016, 2017, and 2018."#;
             text,
             &terms,
             20,
+            None,
+            None,
         );
         assert_eq!(fragments.len(), 2);
         for fragment in &fragments {
@@ -1007,8 +1009,14 @@ Survey in 2016, 2017, and 2018."#;
         terms.insert(String::from("a"), 1.0);
         terms.insert(String::from("b"), 1.0);
 
-        let fragments =
-            search_fragments(&mut From::from(SimpleTokenizer::default()), text, &terms, 3);
+        let fragments = search_fragments(
+            &mut From::from(SimpleTokenizer::default()),
+            text,
+            &terms,
+            3,
+            None,
+            None,
+        );
 
         let snippet = select_best_fragment_combination(&fragments[..], text);
         assert_eq!(snippet.fragment, "a b");

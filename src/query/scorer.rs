@@ -213,13 +213,6 @@ pub trait PruningScorer: Scorer {
 
 impl_downcast!(PruningScorer);
 
-impl Scorer for Box<dyn PruningScorer> {
-    #[inline]
-    fn score(&mut self) -> Score {
-        self.deref_mut().score()
-    }
-}
-
 impl PruningScorer for Box<dyn PruningScorer> {
     #[inline]
     fn set_threshold(&mut self, score: Score) {

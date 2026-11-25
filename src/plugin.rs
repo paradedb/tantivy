@@ -537,7 +537,7 @@ mod tests {
             .create_in_ram()?;
 
         let segment = index.new_segment();
-        let mut segment_writer = SegmentWriter::for_segment(15_000_000, segment)?;
+        let mut segment_writer = SegmentWriter::for_segment(15_000_000, segment, false)?;
 
         // A custom (non-`TantivyDocument`) document type indexes fine even with a custom plugin
         // registered: built-ins take it generically, and the custom plugin receives it
@@ -626,7 +626,11 @@ mod tests {
         let with_marker = build(true)?;
         let without_marker = build(false)?;
 
-        let Err(err) = merge_indices(&[with_marker, without_marker], RamDirectory::create()) else {
+        let Err(err) = merge_indices(
+            &[with_marker, without_marker],
+            RamDirectory::create(),
+            Box::new(|| false),
+        ) else {
             panic!("merge should fail when source indices register different plugin sets");
         };
         assert!(

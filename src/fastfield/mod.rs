@@ -173,7 +173,9 @@ mod tests {
             writer.add_document(&TantivyDocument::default()).unwrap();
         }
         let mut bytes = Vec::new();
-        writer.serialize(&mut bytes, None).unwrap();
+        writer
+            .serialize(&columnar::DEFAULT_CODEC_TYPES, &mut bytes, None)
+            .unwrap();
 
         let readers = FastFieldReaders::open(bytes.into(), schema).unwrap();
         let values = readers.i64("tie").unwrap().first_or_default_col(0);
