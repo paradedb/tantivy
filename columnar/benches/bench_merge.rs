@@ -44,6 +44,7 @@ fn main() {
                     &columnar_readers,
                     &[],
                     merge_row_order.into(),
+                    &tantivy_columnar::DEFAULT_CODEC_TYPES,
                     &mut out,
                     || false,
                 )

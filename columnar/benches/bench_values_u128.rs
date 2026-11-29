@@ -2,7 +2,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use binggan::{InputGroup, black_box};
-use common::OwnedBytes;
+use common::file_slice::FileSlice;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng, random};
@@ -26,7 +26,7 @@ fn get_u128_column_random() -> Arc<dyn ColumnValues<u128>> {
 fn get_u128_column_from_data(data: &[u128]) -> Arc<dyn ColumnValues<u128>> {
     let mut out = vec![];
     tantivy_columnar::column_values::serialize_column_values_u128(&data, &mut out).unwrap();
-    let out = OwnedBytes::new(out);
+    let out = FileSlice::from(out);
     tantivy_columnar::column_values::open_u128_mapped::<u128>(out).unwrap()
 }
 
