@@ -154,6 +154,9 @@ pub trait Weight: Send + Sync + 'static {
     /// pruning (such as `TermSetWeight`) override this to pick candidate-probing strategies (e.g.
     /// fast-field point lookups via `seek_danger` or lazy SSTable block caching) instead of
     /// full-segment bitset construction or an eager scan to the first matching document.
+    ///
+    /// TODO: explore unifying `scorer_for_candidates_unpositioned` / `UnpositionedScorer` with
+    /// upstream `Weight::scorer_danger` (`quickwit-oss/tantivy#3070`) when upstreaming.
     fn scorer_for_candidates_unpositioned(
         &self,
         reader: &SegmentReader,

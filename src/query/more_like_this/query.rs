@@ -303,7 +303,7 @@ mod tests {
             .with_max_word_length(5)
             .with_stop_words(vec!["old".to_string()])
             .with_document(DocAddress::new(0, 0));
-        let query = ConstScoreQuery::new(Box::new(more_like_this_query), 2.0);
+        let query = ConstScoreQuery::new(more_like_this_query, 2.0);
 
         let top_docs = searcher.search(&query, &TopDocs::with_limit(5).order_by_score())?;
         assert_eq!(top_docs.len(), 3);

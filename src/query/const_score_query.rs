@@ -266,10 +266,10 @@ mod tests {
         let reader = index.reader()?;
         let searcher = reader.searcher();
         let query = ConstScoreQuery::new(
-            Box::new(TermQuery::new(
+            TermQuery::new(
                 Term::from_field_text(text_field, "rust"),
                 IndexRecordOption::WithFreqs,
-            )),
+            ),
             0.42,
         );
 
@@ -297,10 +297,10 @@ mod tests {
         let reader = index.reader()?;
         let searcher = reader.searcher();
         let query = ConstScoreQuery::new(
-            Box::new(TermQuery::new(
+            TermQuery::new(
                 Term::from_field_u64(number_field, 42u64),
                 IndexRecordOption::Basic,
-            )),
+            ),
             1.5,
         );
 
@@ -324,7 +324,7 @@ mod tests {
         let searcher = reader.searcher();
         let term = Term::from_field_text(text_field, "rust");
         let query = ConstScoreQuery::new(
-            Box::new(TermQuery::new(term.clone(), IndexRecordOption::WithFreqs)),
+            TermQuery::new(term.clone(), IndexRecordOption::WithFreqs),
             0.42,
         );
 
@@ -338,10 +338,10 @@ mod tests {
         );
 
         let nested_query = BoostQuery::new(
-            Box::new(ConstScoreQuery::new(
-                Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)),
+            ConstScoreQuery::new(
+                TermQuery::new(term, IndexRecordOption::WithFreqs),
                 0.42,
-            )),
+            ),
             2.0,
         );
         let nested_explanation = nested_query.explain(&searcher, DocAddress::new(0, 0))?;
@@ -375,10 +375,10 @@ mod tests {
         let reader = index.reader()?;
         let searcher = reader.searcher();
         let query = ConstScoreQuery::new(
-            Box::new(TermQuery::new(
+            TermQuery::new(
                 Term::from_field_text(text_field, "beta"),
                 IndexRecordOption::Basic,
-            )),
+            ),
             0.42,
         );
 
