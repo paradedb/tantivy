@@ -40,7 +40,8 @@ pub const CURRENT_VERSION: Version = Version::V3;
 ///
 /// Readers that do not know `V4` fail cleanly when opening such a columnar.
 ///
-/// Note: upstream Tantivy assigned version 3 to the plain codec (`quickwit-oss/tantivy#3179`)
+/// TODO(https://github.com/paradedb/paradedb/issues/7723): reconcile `V3`/`V4` numbering with
+/// upstream Tantivy. Upstream assigned version 3 to the plain codec (`quickwit-oss/tantivy#3179`)
 /// while keeping `u32` section lengths, whereas ParadeDB had already shipped version 3 with `u64`
 /// section lengths (`paradedb/tantivy#412`, `#418`). To keep shipped ParadeDB V3 indexes
 /// compatible, plain-encoded columnars use `V4` here (with `u64` section lengths).

@@ -256,6 +256,7 @@ impl CompositeFile {
 #[cfg(test)]
 mod test {
 
+    use std::io::Write;
     use std::path::Path;
 
     use common::{BinarySerializable, HasLen, VInt};

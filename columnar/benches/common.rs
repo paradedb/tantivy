@@ -54,6 +54,8 @@ pub fn generate_columnar_with_name(card: Card, num_docs: u32, column_name: &str)
     }
 
     let mut wrt: Vec<u8> = Vec::new();
-    columnar_writer.serialize(num_docs, None, &mut wrt).unwrap();
+    columnar_writer
+        .serialize(num_docs, None, &tantivy_columnar::DEFAULT_CODEC_TYPES, &mut wrt)
+        .unwrap();
     ColumnarReader::open(wrt).unwrap()
 }

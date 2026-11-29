@@ -20,7 +20,12 @@ fn generate_multivalued_column(fill_percent: u32) -> Column {
     }
     let mut buffer: Vec<u8> = Vec::new();
     columnar_writer
-        .serialize(NUM_DOCS, None, &mut buffer)
+        .serialize(
+            NUM_DOCS,
+            None,
+            &tantivy_columnar::DEFAULT_CODEC_TYPES,
+            &mut buffer,
+        )
         .unwrap();
     let reader = ColumnarReader::open(buffer).unwrap();
     reader.read_columns("field").unwrap()[0]
