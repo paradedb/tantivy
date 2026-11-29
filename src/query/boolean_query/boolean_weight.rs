@@ -1680,8 +1680,9 @@ mod tests {
     use crate::query::bitmap_combination::BitmapCombination;
     use crate::query::{
         AllQuery, Bm25Weight, BooleanQuery, CandidateHint, DisjunctionPruning, EmptyScorer,
-        EnableScoring, ExactPostings, ExcludedDocSet, FastFieldTermSetQuery, Occur, Query,
-        RangeQuery, SumCombiner, TermPredicate, TermPredicateQuery, TermQuery, TermScorer, Weight,
+        EnableScoring, ExactPostings, ExcludedDocSet, ExclusionSet, FastFieldTermSetQuery, Occur,
+        Query, RangeQuery, SumCombiner, TermPredicate, TermPredicateQuery, TermQuery, TermScorer,
+        Weight,
     };
     use crate::schema::{Field, IndexRecordOption, Schema, TextOptions, FAST, TEXT};
     use crate::{Bm25Params, DocId, Index, Score, Searcher, Term, TERMINATED};

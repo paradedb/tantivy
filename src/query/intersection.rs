@@ -111,6 +111,7 @@ fn go_to_first_unpositioned(scorers: &mut [UnpositionedScorer]) -> DocId {
 fn box_intersection_pair(
     mut scorers: Vec<Box<dyn Scorer>>,
     segment_num_docs: u32,
+    state: IntersectionState,
 ) -> Box<dyn Scorer> {
     let left = scorers.remove(0);
     let right = scorers.remove(0);
@@ -123,6 +124,7 @@ fn box_intersection_pair(
             right: *(right.downcast::<TermScorer>().map_err(|_| ()).unwrap()),
             others: scorers,
             segment_num_docs,
+            state,
         });
     }
     Box::new(Intersection {
@@ -130,6 +132,7 @@ fn box_intersection_pair(
         right,
         others: scorers,
         segment_num_docs,
+        state,
     })
 }
 
@@ -154,7 +157,7 @@ fn intersect_scalar_positioned(
         .into_iter()
         .map(UnpositionedScorer::into_positioned)
         .collect();
-    box_intersection_pair(positioned, segment_num_docs)
+    box_intersection_pair(positioned, segment_num_docs, IntersectionState::Positioned)
 }
 
 fn intersect_scalar_unpositioned(
@@ -175,7 +178,11 @@ fn intersect_scalar_unpositioned(
         .into_iter()
         .map(UnpositionedScorer::into_raw_unpositioned)
         .collect();
-    UnpositionedScorer::from_unpositioned(box_intersection_pair(raw, segment_num_docs))
+    UnpositionedScorer::from_unpositioned(box_intersection_pair(
+        raw,
+        segment_num_docs,
+        IntersectionState::Unpositioned,
+    ))
 }
 
 fn split_batch_filters(
@@ -291,12 +298,26 @@ pub(crate) fn intersect_scorers_unpositioned(
     }
 }
 
+/// TODO: revisit `IntersectionState` if `UnpositionedScorer` is unified with upstream
+/// `Weight::scorer_danger` (`quickwit-oss/tantivy#3070`); upstream's `Intersection::seek`
+/// (`quickwit-oss/tantivy#3164`) assumes children are already aligned on `left.doc()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntersectionState {
+    /// Children have not been aligned or probed yet; each child's `doc()` is a valid lower bound.
+    Unpositioned,
+    /// At least one danger-state probe has occurred; children may be unaligned or in danger state.
+    Danger,
+    /// All children are aligned on `left.doc()`.
+    Positioned,
+}
+
 /// Creates a `DocSet` that iterate through the intersection of two or more `DocSet`s.
 pub struct Intersection<TDocSet: DocSet, TOtherDocSet: DocSet = Box<dyn Scorer>> {
     left: TDocSet,
     right: TDocSet,
     others: Vec<TOtherDocSet>,
     segment_num_docs: u32,
+    state: IntersectionState,
 }
 
 fn go_to_first_doc<TDocSet: DocSet>(docsets: &mut [TDocSet]) -> DocId {
@@ -359,6 +380,7 @@ impl<TDocSet: DocSet> Intersection<TDocSet, TDocSet> {
             right,
             others: docsets,
             segment_num_docs,
+            state: IntersectionState::Unpositioned,
         }
     }
 
@@ -376,6 +398,7 @@ impl<TDocSet: DocSet> Intersection<TDocSet, TDocSet> {
             right,
             others: docsets,
             segment_num_docs: num_docs,
+            state: IntersectionState::Positioned,
         }
     }
 }
@@ -479,13 +502,30 @@ impl<TDocSet: DocSet, TOtherDocSet: DocSet> DocSet for Intersection<TDocSet, TOt
     fn seek(&mut self, target: DocId) -> DocId {
         let doc = self.left.doc();
         debug_assert!(target >= doc);
-        // `right` and `others` are aligned on `doc`. We need `target > doc` before calling
-        // `seek_danger(target)` on them.
-        // This also covers the terminated case, as `target <= TERMINATED`.
-        if target <= doc {
-            return doc;
-        }
-        let doc = self.seek_from_candidate(target);
+        let candidate = match self.state {
+            IntersectionState::Positioned => {
+                // `right` and `others` are aligned on `doc`. We need `target > doc` before
+                // calling `seek_danger(target)` on them.
+                // This also covers the terminated case, as `target <= TERMINATED`.
+                if target <= doc {
+                    return doc;
+                }
+                target
+            }
+            IntersectionState::Unpositioned => {
+                self.state = IntersectionState::Positioned;
+                let mut candidate = target.max(doc).max(self.right.doc());
+                for other in &self.others {
+                    candidate = candidate.max(other.doc());
+                }
+                candidate
+            }
+            IntersectionState::Danger => {
+                self.state = IntersectionState::Positioned;
+                target
+            }
+        };
+        let doc = self.seek_from_candidate(candidate);
         debug_assert!(doc >= target);
         doc
     }
@@ -495,17 +535,30 @@ impl<TDocSet: DocSet, TOtherDocSet: DocSet> DocSet for Intersection<TDocSet, TOt
     /// Some implementations may choose to advance past the target if beneficial for performance.
     /// The return value is `true` if the target is in the docset, and `false` otherwise.
     fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
+        if self.state == IntersectionState::Unpositioned {
+            let mut lower_bound = self.left.doc().max(self.right.doc());
+            for other in &self.others {
+                lower_bound = lower_bound.max(other.doc());
+            }
+            if lower_bound > target {
+                return SeekDangerResult::SeekLowerBound(lower_bound);
+            }
+        }
         if let SeekDangerResult::SeekLowerBound(new_target) = self.left.seek_danger(target) {
+            self.state = IntersectionState::Danger;
             return SeekDangerResult::SeekLowerBound(new_target);
         }
         if let SeekDangerResult::SeekLowerBound(new_target) = self.right.seek_danger(target) {
+            self.state = IntersectionState::Danger;
             return SeekDangerResult::SeekLowerBound(new_target);
         }
         for docset in &mut self.others {
             if let SeekDangerResult::SeekLowerBound(new_target) = docset.seek_danger(target) {
+                self.state = IntersectionState::Danger;
                 return SeekDangerResult::SeekLowerBound(new_target);
             }
         }
+        self.state = IntersectionState::Positioned;
         SeekDangerResult::Found
     }
 
@@ -513,6 +566,7 @@ impl<TDocSet: DocSet, TOtherDocSet: DocSet> DocSet for Intersection<TDocSet, TOt
         if docs.is_empty() {
             return 0;
         }
+        self.state = IntersectionState::Danger;
         let words = docs.len().div_ceil(64);
         let mut next_bound = self.left.seek_danger_batch(docs, mask);
         if mask[..words].iter().all(|w| w.is_empty()) {
@@ -535,6 +589,7 @@ impl<TDocSet: DocSet, TOtherDocSet: DocSet> DocSet for Intersection<TDocSet, TOt
         if start > end {
             return true;
         }
+        self.state = IntersectionState::Danger;
         self.left.is_empty_in_range(start, end)
             || self.right.is_empty_in_range(start, end)
             || self
