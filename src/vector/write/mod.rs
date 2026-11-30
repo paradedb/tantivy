@@ -22,6 +22,7 @@
 
 pub(crate) mod flat;
 pub(crate) mod ivf;
+pub(crate) mod report;
 pub(crate) mod rows;
 
 use std::sync::Arc;

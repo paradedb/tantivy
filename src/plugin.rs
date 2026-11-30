@@ -19,7 +19,7 @@ use crate::indexer::segment_updater::CancelSentinel;
 use crate::schema::document::ErasedDocument;
 use crate::schema::Schema;
 use crate::space_usage::ComponentSpaceUsage;
-use crate::vector::VectorRowsWriter;
+use crate::vector::{VectorBuildReport, VectorRowsWriter};
 use crate::{DocId, Segment};
 
 /// A pluggable segment component that participates in writing and merging.
@@ -156,6 +156,8 @@ pub struct PluginMergeContext<'a> {
     pub cancel: &'a dyn CancelSentinel,
     /// The rows a build streamed into the target's `.vec`, for the vector plugin to take.
     pub(crate) vector_rows: Option<&'a Mutex<Option<VectorRowsWriter>>>,
+    /// Where the vector plugin leaves the report of the IVF build it ran, for the merger.
+    pub(crate) vector_build_report: Option<&'a Mutex<Option<VectorBuildReport>>>,
 }
 
 #[cfg(test)]

@@ -50,6 +50,7 @@ use crate::vector::storage::metadata::Assignment;
 use crate::vector::storage::metadata::VectorColMetadata;
 use crate::vector::storage::reader::VectorIndexReader;
 use crate::vector::write::flat::{write_flat_rows, RowBytes};
+use crate::vector::write::report::VectorBuildReport;
 use crate::vector::write::rows::StreamedRows;
 use crate::vector::write::{merge_source_rows, RowAddress};
 use crate::vector::{VectorQuantizationConfig, ENTRY_ALIGN};
@@ -163,7 +164,8 @@ fn quantization_runtime(
 
 /// Writes `ctx`'s target segment as IVF: centroids trained by `clusterer`, every vector assigned,
 /// and a new `router` over the centroids. With `streamed` rows, the target's `.vec` already holds
-/// the field's ExactRows entry, and its rows stand in for the sources' vectors.
+/// the field's ExactRows entry, and its rows stand in for the sources' vectors. A build that runs
+/// leaves its [`VectorBuildReport`] in `ctx`.
 pub(crate) fn merge_ivf(
     ctx: &PluginMergeContext,
     clusterer: &dyn IvfClusterer,
@@ -400,32 +402,44 @@ pub(crate) fn merge_ivf(
     vec_write.close()?;
     centroids_write.close()?;
     timings.other += finish_stage(&mut stage_start);
+    let report = VectorBuildReport {
+        vectors: vectors as u64,
+        lists: centroids as u64,
+        bytes: timings.vec_bytes,
+        train: timings.train,
+        route: timings.router,
+        assign: timings.assign,
+        write: timings.other,
+    };
     log::info!(
         target: "paradedb::ivf_build",
         "ivf_build timings_ms train={} router={} assign={} other={} total={} \
          fields={} centroids={} vectors={} train_reads={} assign_reads={} \
          encode_reads={} exact_reads={} replica_bytes={} vec_bytes={} pad_bytes={} \
          encode_read_ms={} encode_ms={} data_write_ms={} exact_ms={}",
-        timings.train.as_millis(),
-        timings.router.as_millis(),
-        timings.assign.as_millis(),
-        timings.other.as_millis(),
+        report.train.as_millis(),
+        report.route.as_millis(),
+        report.assign.as_millis(),
+        report.write.as_millis(),
         stage_start.duration_since(build_start).as_millis(),
         fields,
-        centroids,
-        vectors,
+        report.lists,
+        report.vectors,
         timings.train_reads,
         timings.assign_reads,
         timings.encode_reads,
         timings.exact_reads,
         timings.replica_bytes,
-        timings.vec_bytes,
+        report.bytes,
         timings.pad_bytes,
         timings.encode_read.as_millis(),
         timings.encode.as_millis(),
         timings.data_write.as_millis(),
         timings.exact.as_millis(),
     );
+    if let Some(slot) = ctx.vector_build_report {
+        *slot.lock().unwrap() = Some(report);
+    }
     Ok(())
 }
 

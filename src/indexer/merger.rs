@@ -11,7 +11,7 @@ use crate::indexer::segment_updater::CancelSentinel;
 use crate::plugin::{PluginMergeContext, SegmentPlugin};
 use crate::schema::{Schema, Type};
 use crate::termdict::TermOrdinal;
-use crate::vector::VectorRowsWriter;
+use crate::vector::{VectorBuildReport, VectorRowsWriter};
 use crate::{DocAddress, DocId, IndexSettings, IndexSortByField, Order, SegmentOrdinal};
 
 /// Per-segment accessor for Str/Bytes sort fields during index merging.
@@ -61,6 +61,8 @@ pub struct IndexMerger {
     custom_plugins: Vec<Arc<dyn SegmentPlugin>>,
     cancel: Box<dyn CancelSentinel>,
     ignore_store: bool,
+    /// The report of the IVF build the last write ran, until taken.
+    vector_build_report: Mutex<Option<VectorBuildReport>>,
 }
 
 impl IndexMerger {
@@ -189,7 +191,13 @@ impl IndexMerger {
             custom_plugins,
             cancel,
             ignore_store,
+            vector_build_report: Mutex::new(None),
         })
+    }
+
+    /// The vector build's report for the last write. `None` when no IVF build ran.
+    pub fn take_vector_build_report(&self) -> Option<VectorBuildReport> {
+        self.vector_build_report.lock().unwrap().take()
     }
 
     /// The custom (non-built-in) plugins of the segments being merged.
@@ -566,6 +574,7 @@ impl IndexMerger {
             ));
         }
         let vector_rows = vector_rows.map(|rows| Mutex::new(Some(rows)));
+        *self.vector_build_report.lock().unwrap() = None;
 
         // Merge plugins in write order (matching `Index::all_plugins`):
         // inverted index, then fast_fields, store, and custom plugins.
@@ -583,6 +592,7 @@ impl IndexMerger {
                 ignore_store: self.ignore_store,
                 cancel: &*self.cancel,
                 vector_rows: vector_rows.as_ref(),
+                vector_build_report: Some(&self.vector_build_report),
             })?;
         }
         if vector_rows.is_some_and(|rows| rows.into_inner().unwrap().is_some()) {
