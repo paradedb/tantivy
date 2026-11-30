@@ -1401,7 +1401,7 @@ fn filtered_cluster_reads_only_doc_ids() -> crate::Result<()> {
             assert_eq!(stats.candidates_scored, 0, "{case}");
             assert_eq!(stats.layer0_eligible, 0, "{case}");
             assert!(
-                (stats.work_charged - open as f32).abs() <= f32::EPSILON,
+                (stats.work_charged as f32 - open as f32).abs() <= f32::EPSILON,
                 "{case}: only the open is charged ({stats:?})"
             );
             let mut log = fixture.reads();
@@ -2017,12 +2017,9 @@ fn located_path_charges_the_work_meter() -> crate::Result<()> {
     assert_eq!(hits.len(), 3, "every match is scored");
     assert_eq!(stats.candidates_scored, 3);
     let charged = stats.located_clusters as f64 * x + 3.0 * (1.0 - x) / n_avg;
-    assert!(
-        (f64::from(stats.work_charged) - charged).abs() <= 1e-6,
-        "{stats:?}"
-    );
-    assert_eq!(stats.work_budget, budget as f32);
-    assert!(f64::from(stats.work_charged) > budget);
+    assert!((stats.work_charged - charged).abs() <= 1e-6, "{stats:?}");
+    assert_eq!(stats.work_budget, f64::from(budget as f32));
+    assert!(stats.work_charged > budget);
     Ok(())
 }
 
