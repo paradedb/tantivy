@@ -1578,13 +1578,18 @@ mod tests {
 
     use super::{PagedTermMap, TermAggregationMap, VecTermBucketsWithLanes, PAGE_SIZE};
     use crate::aggregation::agg_req::Aggregations;
+    use crate::aggregation::agg_result::{AggregationResult, BucketResult};
     use crate::aggregation::intermediate_agg_result::IntermediateAggregationResults;
     use crate::aggregation::segment_agg_result::BucketIdProvider;
     use crate::aggregation::tests::{
         exec_request, exec_request_with_query, exec_request_with_query_and_memory_limit,
-        get_test_index_from_terms, get_test_index_from_values_and_terms,
+        get_test_index_from_terms, get_test_index_from_values,
+        get_test_index_from_values_and_terms,
     };
-    use crate::aggregation::{AggregationLimitsGuard, BucketId, DistributedAggregationCollector};
+    use crate::aggregation::{
+        AggregationCollector, AggregationLimitsGuard, BucketId, DistributedAggregationCollector,
+        Key,
+    };
     use crate::indexer::NoMergePolicy;
     use crate::query::AllQuery;
     use crate::schema::{IntoIpv6Addr, Schema, FAST, INDEXED, STRING, TEXT};
@@ -1846,6 +1851,39 @@ mod tests {
         );
         // TODO sum_other_doc_count with min_doc_count
         assert_eq!(res["my_texts"]["sum_other_doc_count"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn terms_aggregation_test_order_key_nan() -> crate::Result<()> {
+        // Every value gets its own segment.
+        let index = get_test_index_from_values(false, &[2.5, f64::NAN, 1.5, f64::INFINITY])?;
+        let top_keys = |order: &str| -> crate::Result<Vec<Key>> {
+            let agg_req: Aggregations = serde_json::from_value(json!({
+                "by_score": {
+                    "terms": {"field": "score_f64", "size": 3, "order": {"_key": order}}
+                }
+            }))?;
+            let collector = AggregationCollector::from_aggs(agg_req, Default::default());
+            let agg_res = index.reader()?.searcher().search(&AllQuery, &collector)?;
+            let AggregationResult::BucketResult(BucketResult::Terms { buckets, .. }) =
+                &agg_res.0["by_score"]
+            else {
+                panic!("expected a terms result");
+            };
+            Ok(buckets.iter().map(|bucket| bucket.key.clone()).collect())
+        };
+
+        // `NaN` is greater than `Infinity`.
+        assert_eq!(
+            top_keys("asc")?,
+            vec![Key::F64(1.5), Key::F64(2.5), Key::F64(f64::INFINITY)]
+        );
+        assert_eq!(
+            top_keys("desc")?,
+            vec![Key::F64(f64::NAN), Key::F64(f64::INFINITY), Key::F64(2.5)]
+        );
+
         Ok(())
     }
 
