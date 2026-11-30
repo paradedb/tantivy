@@ -85,8 +85,17 @@ pub struct NaturalComparator;
 impl<T: PartialOrd> Comparator<T> for NaturalComparator {
     #[inline(always)]
     fn compare(&self, lhs: &T, rhs: &T) -> Ordering {
-        lhs.partial_cmp(rhs).unwrap_or(Ordering::Equal)
+        lhs.partial_cmp(rhs)
+            .unwrap_or_else(|| compare_unordered(lhs, rhs))
     }
+}
+
+/// Orders a pair that `PartialOrd` leaves unordered, which only a float `NaN` causes. The top K
+/// needs a total order, so `NaN` is greater than every other value and equal to itself.
+#[cold]
+fn compare_unordered<T: PartialOrd>(lhs: &T, rhs: &T) -> Ordering {
+    let is_nan = |value: &T| value.partial_cmp(value).is_none();
+    is_nan(lhs).cmp(&is_nan(rhs))
 }
 
 /// A (partial) implementation of comparison for OwnedValue.

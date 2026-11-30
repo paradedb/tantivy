@@ -885,13 +885,13 @@ pub struct IntermediateTermBucketResult {
     pub(crate) doc_count_error_upper_bound: u64,
 }
 
-/// A total order over bucket keys for the tie-break of a sort: keys of one
-/// type order by value, `NaN` included, and keys of different types by type.
+/// A total order over bucket keys: keys of one type order by value, `NaN`
+/// included, and keys of different types by type.
 ///
-/// Every bucket sort falls back to this, the way Elasticsearch adds `_key`
-/// ascending as the tie-breaker of any order, so the result does not depend
-/// on the order the segments were merged in. The comparison only runs when
-/// the sort keys tie; an order without ties pays nothing.
+/// A sort by `_key` uses it directly. Every other bucket sort falls back to
+/// it, the way Elasticsearch adds `_key` ascending as the tie-breaker of any
+/// order, so the result does not depend on the order the segments were
+/// merged in.
 fn cmp_keys(left: &Key, right: &Key) -> Ordering {
     match (left, right) {
         (Key::F64(left), Key::F64(right)) => left.total_cmp(right),
@@ -963,11 +963,10 @@ impl IntermediateTermBucketResult {
             OrderTarget::Key => {
                 buckets.sort_by(|left, right| {
                     if req.order.order == Order::Asc {
-                        left.key.partial_cmp(&right.key)
+                        cmp_keys(&left.key, &right.key)
                     } else {
-                        right.key.partial_cmp(&left.key)
+                        cmp_keys(&right.key, &left.key)
                     }
-                    .expect("expected type string, which is always sortable")
                 });
             }
             OrderTarget::Count => {
@@ -1077,15 +1076,9 @@ impl IntermediateTermBucketResult {
                             .map(|entry| (entry.0.clone().into(), entry))
                             .collect();
                     if req_internal.order.order == Order::Desc {
-                        keyed.select_nth_unstable_by(size, |(k1, _), (k2, _)| {
-                            k2.partial_cmp(k1)
-                                .expect("expected type string, which is always sortable")
-                        });
+                        keyed.select_nth_unstable_by(size, |(k1, _), (k2, _)| cmp_keys(k2, k1));
                     } else {
-                        keyed.select_nth_unstable_by(size, |(k1, _), (k2, _)| {
-                            k1.partial_cmp(k2)
-                                .expect("expected type string, which is always sortable")
-                        });
+                        keyed.select_nth_unstable_by(size, |(k1, _), (k2, _)| cmp_keys(k1, k2));
                     }
                     entries = keyed.into_iter().map(|(_, entry)| entry).collect();
                 }
