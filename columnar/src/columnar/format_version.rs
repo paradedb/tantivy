@@ -129,9 +129,7 @@ impl Version {
             Version::V1 | Version::V2 => {
                 u64::from(u32::from_le_bytes(footer.as_slice().try_into().unwrap()))
             }
-            Version::V3 | Version::V4 => {
-                u64::from_le_bytes(footer.as_slice().try_into().unwrap())
-            }
+            Version::V3 | Version::V4 => u64::from_le_bytes(footer.as_slice().try_into().unwrap()),
         };
         let len = usize::try_from(len)
             .ok()
