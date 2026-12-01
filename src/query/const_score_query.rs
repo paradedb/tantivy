@@ -339,10 +339,7 @@ mod tests {
         );
 
         let nested_query = BoostQuery::new(
-            ConstScoreQuery::new(
-                TermQuery::new(term, IndexRecordOption::WithFreqs),
-                0.42,
-            ),
+            ConstScoreQuery::new(TermQuery::new(term, IndexRecordOption::WithFreqs), 0.42),
             2.0,
         );
         let nested_explanation = nested_query.explain(&searcher, DocAddress::new(0, 0))?;
