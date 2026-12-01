@@ -850,6 +850,7 @@ fn merge_source_addresses_case(schedule: &[u8]) -> crate::Result<()> {
         cancel: &|| false,
         vector_rows: None,
         vector_build_report: None,
+        progress: None,
     };
     directory.reads.lock().unwrap().clear();
     let rows = crate::vector::write::merge_source_rows(&context, &[Arc::clone(&vectors)])?;

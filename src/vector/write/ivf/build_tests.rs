@@ -1151,3 +1151,74 @@ fn streamed_rows_write_the_bytes_of_staged_rows() -> crate::Result<()> {
     }
     Ok(())
 }
+
+/// A merge reports `Vectors`, then, for a target at or over the clustering threshold, the IVF
+/// build's training, assignment and writing, each on the calling thread. A flat target reports
+/// `Vectors` alone.
+#[test]
+fn merge_reports_vector_phases() -> crate::Result<()> {
+    use crate::MergePhase;
+
+    let options = VectorOptions::new(64, Metric::Cosine);
+    for clustered in [true, false] {
+        let mut schema = Schema::builder();
+        let field = schema.add_vector_field("embedding", options.clone());
+        let index = Index::builder()
+            .schema(schema.build())
+            .settings(IndexSettings {
+                vector_clustering_threshold: if clustered { 1 } else { usize::MAX },
+                vector_quantization: vec![VectorQuantizationConfig::materialize(
+                    "embedding".to_string(),
+                    &options,
+                    vec![VectorQuantizationLayer { bits: 1, seed: 7 }],
+                )?],
+                ..IndexSettings::default()
+            })
+            .ivf_clusterer(Arc::new(NearestClusterer {
+                centroids: (0..4).map(rows_once_vector).collect(),
+                pairs: false,
+            }))
+            .ivf_router(RouterKind::Exact)
+            .create_in_ram()?;
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        for docs in [0..40, 40..80] {
+            for doc in docs {
+                let mut document = TantivyDocument::new();
+                document.add_vector(field, &rows_once_vector(doc));
+                writer.add_document(document)?;
+            }
+            writer.commit()?;
+        }
+        let segment_ids = index.searchable_segment_ids()?;
+        assert_eq!(segment_ids.len(), 2);
+
+        let ivf: &[MergePhase] = if clustered {
+            &[
+                MergePhase::VectorTrain,
+                MergePhase::VectorAssign,
+                MergePhase::VectorWrite,
+            ]
+        } else {
+            &[]
+        };
+        let mut expected = [
+            MergePhase::DocIdMapping,
+            MergePhase::InvertedIndex,
+            MergePhase::FastFields,
+            MergePhase::Store,
+            MergePhase::Vectors,
+        ]
+        .iter()
+        .chain(ivf)
+        .copied();
+        let caller = std::thread::current().id();
+        let merged = writer.merge_foreground_with_progress(&segment_ids, false, &mut |phase| {
+            assert_eq!(std::thread::current().id(), caller, "clustered {clustered}");
+            assert_eq!(Some(phase), expected.next(), "clustered {clustered}");
+        })?;
+        assert_eq!(expected.next(), None, "clustered {clustered}");
+        assert_eq!(merged.map(|meta| meta.num_docs()), Some(80));
+    }
+    Ok(())
+}

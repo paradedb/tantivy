@@ -32,7 +32,7 @@ use quant::model::Grid;
 
 use crate::directory::{CompositeWrite, Directory};
 use crate::index::SegmentComponent;
-use crate::plugin::PluginMergeContext;
+use crate::plugin::{MergePhase, PluginMergeContext};
 #[cfg(test)]
 use crate::schema::Metric;
 use crate::schema::{Field, FieldType, VectorDType, VectorOptions};
@@ -296,6 +296,7 @@ pub(crate) fn merge_ivf(
         match opts.dtype() {
             VectorDType::F32 => {
                 timings.other += finish_stage(&mut stage_start);
+                ctx.report_phase(MergePhase::VectorTrain);
                 let trained =
                     train::train(&merge, clusterer, &source_rows, vector_count, &mut timings)?;
                 timings.train += finish_stage(&mut stage_start);
@@ -308,6 +309,7 @@ pub(crate) fn merge_ivf(
                     id_maps.push(write::FieldIdMaps::empty(&merge));
                     continue;
                 };
+                ctx.report_phase(MergePhase::VectorAssign);
                 centroids += trained.num_centroids;
                 let mut centroids = trained.centroids;
                 let router = train::build_router(router, opts, &mut centroids)?;
@@ -327,6 +329,7 @@ pub(crate) fn merge_ivf(
                     &mut timings,
                 )?;
                 timings.end_assign(finish_stage(&mut stage_start), assigned.encode_and_write);
+                ctx.report_phase(MergePhase::VectorWrite);
                 // The assign pass encoded a quantized field's rows, so the entries written from
                 // here read no streamed row.
                 merge.close_streamed_reader();

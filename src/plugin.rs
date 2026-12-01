@@ -36,6 +36,12 @@ pub enum MergePhase<'a> {
     Store,
     /// Merge vector data and build its index.
     Vectors,
+    /// Train a vector field's IVF centroids.
+    VectorTrain,
+    /// Route and assign a vector field's rows to the trained centroids.
+    VectorAssign,
+    /// Write a vector field's clusters and its remaining entries.
+    VectorWrite,
     /// Merge a custom plugin, identified by its file extensions.
     Custom(&'a [&'a str]),
 }
@@ -181,6 +187,17 @@ pub struct PluginMergeContext<'a> {
     pub(crate) vector_rows: Option<&'a Mutex<Option<VectorRowsWriter>>>,
     /// Where the vector plugin leaves the report of the IVF build it ran, for the merger.
     pub(crate) vector_build_report: Option<&'a Mutex<Option<VectorBuildReport>>>,
+    /// The merge caller's phase callback, for a plugin to report phases inside its merge.
+    pub(crate) progress: Option<&'a dyn Fn(MergePhase<'_>)>,
+}
+
+impl PluginMergeContext<'_> {
+    /// Reports a phase inside this plugin's merge to the merge's caller, on the calling thread.
+    pub(crate) fn report_phase(&self, phase: MergePhase<'_>) {
+        if let Some(progress) = self.progress {
+            progress(phase);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 use columnar::{compute_merged_term_ord_mapping, BytesColumn, Column};
@@ -557,6 +558,9 @@ impl IndexMerger {
         vector_rows: Option<VectorRowsWriter>,
         progress: &mut dyn FnMut(MergePhase<'_>),
     ) -> crate::Result<u32> {
+        // The plugins share the context by reference, so they reach the callback through a cell.
+        let progress = RefCell::new(progress);
+        let progress = |phase: MergePhase<'_>| (progress.borrow_mut())(phase);
         progress(MergePhase::DocIdMapping);
         let doc_id_mapping = if let Some(sort_by_field) = self.index_settings.sort_by_field.as_ref()
         {
@@ -598,6 +602,7 @@ impl IndexMerger {
                 cancel: &*self.cancel,
                 vector_rows: vector_rows.as_ref(),
                 vector_build_report: Some(&self.vector_build_report),
+                progress: Some(&progress),
             })?;
         }
         if vector_rows.is_some_and(|rows| rows.into_inner().unwrap().is_some()) {
