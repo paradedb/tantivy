@@ -14,7 +14,7 @@ common = {version= "0.27", path="../common", package="tantivy-common"}
 futures-util = "0.3.30"
 itertools = "0.14.0"
 tantivy-bitpacker = { version= "0.27", path="../bitpacker" }
-tantivy-fst = { git = "https://github.com/paradedb/fst.git", rev = "1d2e473c6de63d17749030eb8538ba4d647f3430" }
+tantivy-fst = { git = "https://github.com/paradedb/fst.git", rev = "d725da8b9aa979351ca08e1f4b064cbecb12e359" }
 # experimental gives us access to Decompressor::upper_bound
 zstd = { version = "0.14", optional = true, features = ["experimental"] }
 

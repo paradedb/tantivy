@@ -2312,7 +2312,7 @@ dependencies = [
 [[package]]
 name = "tantivy-fst"
 version = "0.5.0"
-source = "git+https://github.com/paradedb/fst.git?rev=1d2e473c6de63d17749030eb8538ba4d647f3430#1d2e473c6de63d17749030eb8538ba4d647f3430"
+source = "git+https://github.com/paradedb/fst.git?rev=d725da8b9aa979351ca08e1f4b064cbecb12e359#d725da8b9aa979351ca08e1f4b064cbecb12e359"
 dependencies = [
  "byteorder",
  "regex-syntax",
