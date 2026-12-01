@@ -145,6 +145,7 @@ mod value_source;
 use std::cmp::Ordering;
 use std::fmt::Display;
 use std::sync::Arc;
+
 #[cfg(feature = "jitexpr")]
 pub(crate) use value_source::jitexpr_value_source;
 pub(crate) use value_source::ColumnBlockAccessor;

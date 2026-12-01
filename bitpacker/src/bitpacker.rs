@@ -209,7 +209,8 @@ impl BitUnpacker {
         let start_idx = start_idx as usize;
 
         // Fall back for ranges overlapping the end, where an eight-byte load would be partial.
-        let last_bit_addr: u64 = (start_idx as u64 + output.len() as u64 - 1) * self.num_bits as u64
+        let last_bit_addr: u64 = (start_idx as u64 + output.len() as u64 - 1)
+            * self.num_bits as u64
             - (data_offset as u64 * 8);
         // The optimization happening below requires reading full 8 bytes word.
         // We check that data is long enough to allow for the last read, and if not, fall back for

@@ -693,7 +693,9 @@ impl<TScoreCombiner: ScoreCombiner> BooleanWeight<TScoreCombiner> {
             );
         }
 
-        per_occur_scorers.should.reserve(self.per_occur_weights.get(Occur::Should).len());
+        per_occur_scorers
+            .should
+            .reserve(self.per_occur_weights.get(Occur::Should).len());
         for subweight in self.per_occur_weights.get(Occur::Should) {
             per_occur_scorers
                 .should

@@ -253,7 +253,9 @@ fn fixture() -> &'static Fixture {
         let number = schema.add_u64_field("number", FAST);
         let dict_str = schema.add_text_field("dict_str", crate::schema::STRING | FAST);
         let index = Index::create_in_ram(schema.build());
-        let mut writer = index.writer_with_num_threads::<crate::TantivyDocument>(1, 50_000_000).unwrap();
+        let mut writer = index
+            .writer_with_num_threads::<crate::TantivyDocument>(1, 50_000_000)
+            .unwrap();
         for id in 0..11102u64 {
             // Preserve the issue #3086 layout in content/title. A third field
             // supplies dense matches, phrase misses, and prefix expansions.
