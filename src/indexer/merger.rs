@@ -538,20 +538,12 @@ impl IndexMerger {
         self.write_with_progress(target_segment, None, &mut |_| {})
     }
 
-    /// [`write`](Self::write) for a target whose vector rows were streamed: the vector plugin reads
-    /// `rows` in place of the sources' vectors and finishes the `.vec` they opened.
-    ///
-    /// The sources must stack in the order the rows' documents were numbered, without deletes.
-    pub fn write_with_vector_rows(
-        &self,
-        target_segment: &Segment,
-        rows: VectorRowsWriter,
-    ) -> crate::Result<u32> {
-        self.write_with_progress(target_segment, Some(rows), &mut |_| {})
-    }
-
     /// Writes the merged segment, from streamed vector `rows` when given, reporting each phase
     /// before it begins, on the calling thread.
+    ///
+    /// With `vector_rows`, the vector plugin reads them in place of the sources' vectors and
+    /// finishes the `.vec` they opened; the sources must stack in the order the rows' documents
+    /// were numbered, without deletes.
     pub fn write_with_progress(
         &self,
         target_segment: &Segment,

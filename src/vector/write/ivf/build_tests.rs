@@ -1048,10 +1048,7 @@ fn rows_once_build(
         Box::new(|| false),
         true,
     )?;
-    let num_docs = match rows {
-        Some(rows) => merger.write_with_vector_rows(&target, rows)?,
-        None => merger.write(&target)?,
-    };
+    let num_docs = merger.write_with_progress(&target, rows, &mut |_| {})?;
     assert_eq!(num_docs as usize, DOCS);
     let report = merger.take_vector_build_report();
     let vectors = if missing { 135 } else { DOCS };
