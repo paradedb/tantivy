@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 use columnar::{compute_merged_term_ord_mapping, BytesColumn, Column};
@@ -8,10 +9,10 @@ use crate::fastfield::{AliveBitSet, FastFieldNotAvailableError};
 use crate::index::{builtin_plugins, Segment, SegmentReader};
 use crate::indexer::doc_id_mapping::{MappingType, SegmentDocIdMapping};
 use crate::indexer::segment_updater::CancelSentinel;
-use crate::plugin::{PluginMergeContext, SegmentPlugin};
+use crate::plugin::{MergePhase, PluginMergeContext, SegmentPlugin};
 use crate::schema::{Schema, Type};
 use crate::termdict::TermOrdinal;
-use crate::vector::VectorRowsWriter;
+use crate::vector::{VectorBuildReport, VectorRowsWriter};
 use crate::{DocAddress, DocId, IndexSettings, IndexSortByField, Order, SegmentOrdinal};
 
 /// Per-segment accessor for Str/Bytes sort fields during index merging.
@@ -61,6 +62,8 @@ pub struct IndexMerger {
     custom_plugins: Vec<Arc<dyn SegmentPlugin>>,
     cancel: Box<dyn CancelSentinel>,
     ignore_store: bool,
+    /// The report of the IVF build the last write ran, until taken.
+    vector_build_report: Mutex<Option<VectorBuildReport>>,
 }
 
 impl IndexMerger {
@@ -189,7 +192,13 @@ impl IndexMerger {
             custom_plugins,
             cancel,
             ignore_store,
+            vector_build_report: Mutex::new(None),
         })
+    }
+
+    /// The vector build's report for the last write. `None` when no IVF build ran.
+    pub fn take_vector_build_report(&self) -> Option<VectorBuildReport> {
+        self.vector_build_report.lock().unwrap().take()
     }
 
     /// The custom (non-built-in) plugins of the segments being merged.
@@ -526,26 +535,25 @@ impl IndexMerger {
     /// # Returns
     /// The number of documents in the resulting segment.
     pub fn write(&self, target_segment: &Segment) -> crate::Result<u32> {
-        self.write_plugins(target_segment, None)
+        self.write_with_progress(target_segment, None, &mut |_| {})
     }
 
-    /// [`write`](Self::write) for a target whose vector rows were streamed: the vector plugin reads
-    /// `rows` in place of the sources' vectors and finishes the `.vec` they opened.
+    /// Writes the merged segment, from streamed vector `rows` when given, reporting each phase
+    /// before it begins, on the calling thread.
     ///
-    /// The sources must stack in the order the rows' documents were numbered, without deletes.
-    pub fn write_with_vector_rows(
-        &self,
-        target_segment: &Segment,
-        rows: VectorRowsWriter,
-    ) -> crate::Result<u32> {
-        self.write_plugins(target_segment, Some(rows))
-    }
-
-    fn write_plugins(
+    /// With `vector_rows`, the vector plugin reads them in place of the sources' vectors and
+    /// finishes the `.vec` they opened; the sources must stack in the order the rows' documents
+    /// were numbered, without deletes.
+    pub fn write_with_progress(
         &self,
         target_segment: &Segment,
         vector_rows: Option<VectorRowsWriter>,
+        progress: &mut dyn FnMut(MergePhase<'_>),
     ) -> crate::Result<u32> {
+        // The plugins share the context by reference, so they reach the callback through a cell.
+        let progress = RefCell::new(progress);
+        let progress = |phase: MergePhase<'_>| (progress.borrow_mut())(phase);
+        progress(MergePhase::DocIdMapping);
         let doc_id_mapping = if let Some(sort_by_field) = self.index_settings.sort_by_field.as_ref()
         {
             if self.is_disjunct_and_sorted_on_sort_property(sort_by_field)? {
@@ -566,6 +574,7 @@ impl IndexMerger {
             ));
         }
         let vector_rows = vector_rows.map(|rows| Mutex::new(Some(rows)));
+        *self.vector_build_report.lock().unwrap() = None;
 
         // Merge plugins in write order (matching `Index::all_plugins`):
         // inverted index, then fast_fields, store, and custom plugins.
@@ -573,6 +582,7 @@ impl IndexMerger {
             .into_iter()
             .chain(self.custom_plugins.iter().cloned())
         {
+            progress(plugin.merge_phase());
             debug!("merge-plugin: {:?}", plugin.extensions());
             plugin.merge(PluginMergeContext {
                 readers: &self.readers,
@@ -583,6 +593,8 @@ impl IndexMerger {
                 ignore_store: self.ignore_store,
                 cancel: &*self.cancel,
                 vector_rows: vector_rows.as_ref(),
+                vector_build_report: Some(&self.vector_build_report),
+                progress: Some(&progress),
             })?;
         }
         if vector_rows.is_some_and(|rows| rows.into_inner().unwrap().is_some()) {
