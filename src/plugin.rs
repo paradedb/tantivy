@@ -19,8 +19,32 @@ use crate::indexer::segment_updater::CancelSentinel;
 use crate::schema::document::ErasedDocument;
 use crate::schema::Schema;
 use crate::space_usage::ComponentSpaceUsage;
-use crate::vector::VectorRowsWriter;
+use crate::vector::{VectorBuildReport, VectorRowsWriter};
 use crate::{DocId, Segment};
+
+/// A phase of a segment merge, reported before its work begins.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum MergePhase<'a> {
+    /// Build the mapping from source to merged document IDs.
+    DocIdMapping,
+    /// Merge field norms, terms, postings, and positions.
+    InvertedIndex,
+    /// Merge columnar fast fields.
+    FastFields,
+    /// Merge stored documents.
+    Store,
+    /// Merge vector data and build its index.
+    Vectors,
+    /// Train a vector field's IVF centroids.
+    VectorTrain,
+    /// Route and assign a vector field's rows to the trained centroids.
+    VectorAssign,
+    /// Write a vector field's clusters and its remaining entries.
+    VectorWrite,
+    /// Merge a custom plugin, identified by its file extensions.
+    Custom(&'a [&'a str]),
+}
 
 /// A pluggable segment component that participates in writing and merging.
 ///
@@ -48,6 +72,11 @@ pub trait SegmentPlugin: Send + Sync + 'static {
     /// type when it needs to call component-specific APIs (e.g., feeding terms to
     /// the postings writer).
     fn create_writer(&self, ctx: &PluginWriterContext) -> crate::Result<Box<dyn PluginWriter>>;
+
+    /// Identify this plugin in merge progress callbacks.
+    fn merge_phase(&self) -> MergePhase<'_> {
+        MergePhase::Custom(self.extensions())
+    }
 
     /// Merge data from multiple source segments into a target segment.
     fn merge(&self, ctx: PluginMergeContext) -> crate::Result<()>;
@@ -156,6 +185,19 @@ pub struct PluginMergeContext<'a> {
     pub cancel: &'a dyn CancelSentinel,
     /// The rows a build streamed into the target's `.vec`, for the vector plugin to take.
     pub(crate) vector_rows: Option<&'a Mutex<Option<VectorRowsWriter>>>,
+    /// Where the vector plugin leaves the report of the IVF build it ran, for the merger.
+    pub(crate) vector_build_report: Option<&'a Mutex<Option<VectorBuildReport>>>,
+    /// The merge caller's phase callback, for a plugin to report phases inside its merge.
+    pub(crate) progress: Option<&'a dyn Fn(MergePhase<'_>)>,
+}
+
+impl PluginMergeContext<'_> {
+    /// Reports a phase inside this plugin's merge to the merge's caller, on the calling thread.
+    pub(crate) fn report_phase(&self, phase: MergePhase<'_>) {
+        if let Some(progress) = self.progress {
+            progress(phase);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -166,11 +208,13 @@ mod tests {
     //! full lifecycle: write → read → merge → read.
 
     use std::sync::Arc;
+    use std::thread;
 
     use serde_json::json;
 
     use super::*;
     use crate::index::SegmentComponent;
+    use crate::indexer::NoMergePolicy;
     use crate::schema::document::{ErasedDocument, Value};
     use crate::schema::{Field, FieldType, Schema, STORED, TEXT};
     use crate::{Index, IndexWriter, TantivyDocument};
@@ -289,8 +333,6 @@ mod tests {
 
     #[test]
     fn test_plugin_full_lifecycle() -> crate::Result<()> {
-        use crate::indexer::NoMergePolicy;
-
         let mut schema_builder = Schema::builder();
         let text_field = schema_builder.add_text_field("text", TEXT | STORED);
         // A plugin-defined field type. Only the type name is declared here; no plugin is named.
@@ -375,6 +417,41 @@ mod tests {
             MARKER
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_foreground_merge_reports_phases() -> crate::Result<()> {
+        let mut schema = Schema::builder();
+        let text = schema.add_text_field("text", TEXT | STORED);
+        let index = Index::builder()
+            .schema(schema.build())
+            .register_plugin(Arc::new(MarkerPlugin))
+            .create_in_ram()?;
+        let mut writer = index.writer_for_tests()?;
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        for value in ["hello", "world"] {
+            writer.add_document(doc!(text => value))?;
+            writer.commit()?;
+        }
+        let segment_ids = index.searchable_segment_ids()?;
+        assert_eq!(segment_ids.len(), 2);
+        let mut expected = [
+            MergePhase::DocIdMapping,
+            MergePhase::InvertedIndex,
+            MergePhase::FastFields,
+            MergePhase::Store,
+            MergePhase::Vectors,
+            MergePhase::Custom(&["marker"]),
+        ]
+        .into_iter();
+        let caller = thread::current().id();
+        let merged = writer.merge_foreground_with_progress(&segment_ids, false, &mut |phase| {
+            assert_eq!(thread::current().id(), caller);
+            assert_eq!(Some(phase), expected.next());
+        })?;
+        assert!(expected.next().is_none());
+        assert_eq!(merged.unwrap().num_docs(), 2);
         Ok(())
     }
 
