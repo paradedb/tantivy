@@ -20,7 +20,9 @@ use crate::vector::test_support::{Fixture, FixtureSpec, NearestClusterer};
 use crate::vector::tests::{
     exhaustive_params, ground_truth, routed_exhaustive_params, TestVectorIndex,
 };
-use crate::vector::{RouterKind, VectorQuantizationConfig, VectorQuantizationLayer};
+use crate::vector::{
+    RouterKind, VectorBuildReport, VectorQuantizationConfig, VectorQuantizationLayer,
+};
 use crate::{Index, IndexWriter, Result, TantivyDocument};
 
 const DOCS_PER_CLUSTER: usize = 6;
@@ -293,6 +295,35 @@ impl log::Log for CaptureLogger {
 }
 
 static CAPTURE_LOGGER: CaptureLogger = CaptureLogger;
+
+/// The number `key` holds in an `ivf_build` line.
+fn line_value(line: &str, key: &str) -> u128 {
+    line.split_whitespace()
+        .find_map(|part| part.strip_prefix(key)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("no {key} in {line}"))
+        .parse()
+        .unwrap()
+}
+
+/// `report` carries the counts and stage times its merge's `ivf_build` line printed.
+fn assert_report_matches_line(report: &VectorBuildReport, line: &str) {
+    for (value, key) in [
+        (report.lists, "centroids"),
+        (report.vectors, "vectors"),
+        (report.bytes, "vec_bytes"),
+    ] {
+        assert_eq!(u128::from(value), line_value(line, key), "{key}: {line}");
+    }
+    for (duration, key) in [
+        (report.train, "train"),
+        (report.route, "router"),
+        (report.assign, "assign"),
+        (report.write, "other"),
+        (report.total(), "total"),
+    ] {
+        assert_eq!(duration.as_millis(), line_value(line, key), "{key}: {line}");
+    }
+}
 
 /// The merge emits one parseable `ivf_build timings_ms ...` line per merge, printed under
 /// `--nocapture`.
@@ -904,6 +935,8 @@ struct BuiltVectorFiles {
     centroids: Option<Vec<u8>>,
     /// The merge's `ivf_build` line, when it clustered.
     build_line: Option<String>,
+    /// The merger's report of the same build.
+    report: Option<VectorBuildReport>,
 }
 
 /// Row `doc` of the streamed-rows fixture: four entries of one magnitude, so cosine normalization
@@ -1015,11 +1048,9 @@ fn rows_once_build(
         Box::new(|| false),
         true,
     )?;
-    let num_docs = match rows {
-        Some(rows) => merger.write_with_vector_rows(&target, rows)?,
-        None => merger.write(&target)?,
-    };
+    let num_docs = merger.write_with_progress(&target, rows, &mut |_| {})?;
     assert_eq!(num_docs as usize, DOCS);
+    let report = merger.take_vector_build_report();
     let vectors = if missing { 135 } else { DOCS };
     let build_line = CAPTURED_IVF_BUILD.lock().unwrap()[before..]
         .iter()
@@ -1053,12 +1084,15 @@ fn rows_once_build(
         entries,
         centroids,
         build_line,
+        report,
     })
 }
 
 /// A build that streams its rows writes, entry for entry, the bytes of a build that stages them:
 /// a clustered target's four `.vec` entries and its `.centroids`, and a flat target's whole
-/// `.vec`. The streamed merge reads no row for an exact-rows pass and counts the same bytes.
+/// `.vec`. The streamed merge reads no row for an exact-rows pass and counts the same bytes. The
+/// merger reports what each clustered build's `ivf_build` line printed, and nothing for a flat
+/// target.
 #[test]
 fn streamed_rows_write_the_bytes_of_staged_rows() -> crate::Result<()> {
     let key = |line: &str, key: &str| -> usize {
@@ -1079,9 +1113,19 @@ fn streamed_rows_write_the_bytes_of_staged_rows() -> crate::Result<()> {
             assert_eq!(staged.entries[3].is_some(), clustered, "{case}");
             if !clustered {
                 assert_eq!(staged.vec, streamed.vec, "{case}: .vec");
+                assert_eq!((staged.report, streamed.report), (None, None), "{case}");
                 continue;
             }
             assert_ne!(staged.vec, streamed.vec, "{case}: entry order");
+            for build in [&staged, &streamed] {
+                assert_report_matches_line(
+                    build.report.as_ref().expect("a clustered build's report"),
+                    build
+                        .build_line
+                        .as_ref()
+                        .expect("a clustered build's ivf_build line"),
+                );
+            }
             let (staged, streamed) = (
                 staged.build_line.expect("staged ivf_build line"),
                 streamed.build_line.expect("streamed ivf_build line"),
@@ -1101,6 +1145,77 @@ fn streamed_rows_write_the_bytes_of_staged_rows() -> crate::Result<()> {
                 );
             }
         }
+    }
+    Ok(())
+}
+
+/// A merge reports `Vectors`, then, for a target at or over the clustering threshold, the IVF
+/// build's training, assignment and writing, each on the calling thread. A flat target reports
+/// `Vectors` alone.
+#[test]
+fn merge_reports_vector_phases() -> crate::Result<()> {
+    use crate::MergePhase;
+
+    let options = VectorOptions::new(64, Metric::Cosine);
+    for clustered in [true, false] {
+        let mut schema = Schema::builder();
+        let field = schema.add_vector_field("embedding", options.clone());
+        let index = Index::builder()
+            .schema(schema.build())
+            .settings(IndexSettings {
+                vector_clustering_threshold: if clustered { 1 } else { usize::MAX },
+                vector_quantization: vec![VectorQuantizationConfig::materialize(
+                    "embedding".to_string(),
+                    &options,
+                    vec![VectorQuantizationLayer { bits: 1, seed: 7 }],
+                )?],
+                ..IndexSettings::default()
+            })
+            .ivf_clusterer(Arc::new(NearestClusterer {
+                centroids: (0..4).map(rows_once_vector).collect(),
+                pairs: false,
+            }))
+            .ivf_router(RouterKind::Exact)
+            .create_in_ram()?;
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        for docs in [0..40, 40..80] {
+            for doc in docs {
+                let mut document = TantivyDocument::new();
+                document.add_vector(field, &rows_once_vector(doc));
+                writer.add_document(document)?;
+            }
+            writer.commit()?;
+        }
+        let segment_ids = index.searchable_segment_ids()?;
+        assert_eq!(segment_ids.len(), 2);
+
+        let ivf: &[MergePhase] = if clustered {
+            &[
+                MergePhase::VectorTrain,
+                MergePhase::VectorAssign,
+                MergePhase::VectorWrite,
+            ]
+        } else {
+            &[]
+        };
+        let mut expected = [
+            MergePhase::DocIdMapping,
+            MergePhase::InvertedIndex,
+            MergePhase::FastFields,
+            MergePhase::Store,
+            MergePhase::Vectors,
+        ]
+        .iter()
+        .chain(ivf)
+        .copied();
+        let caller = std::thread::current().id();
+        let merged = writer.merge_foreground_with_progress(&segment_ids, false, &mut |phase| {
+            assert_eq!(std::thread::current().id(), caller, "clustered {clustered}");
+            assert_eq!(Some(phase), expected.next(), "clustered {clustered}");
+        })?;
+        assert_eq!(expected.next(), None, "clustered {clustered}");
+        assert_eq!(merged.map(|meta| meta.num_docs()), Some(80));
     }
     Ok(())
 }
