@@ -138,7 +138,7 @@ pub use search::input::{
     ClusterRef, PreparedVectorSearch, VectorScanInputs, VectorSearchBudget, VectorSegment,
 };
 pub use search::source::controller::{AtomicVectorWork, ProbeTermination, SharedVectorWork};
-pub use stats::ProbeStats;
+pub use stats::{ProbeField, ProbeStats, ProbeSummary, ProbeValue, SegmentScanKind};
 pub use storage::blocks::BlockAddress;
 pub use storage::io::{current_vector_read_kind, VectorReadKind};
 pub use storage::{VectorIndexReader, VectorIoStats};

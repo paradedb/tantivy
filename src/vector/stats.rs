@@ -1,5 +1,6 @@
 //! Per-segment probe statistics: assembled once from the stage reports and the stage clock, and
-//! serialized flat for EXPLAIN.
+//! serialized flat for EXPLAIN. [`ProbeStats::absorb`] folds repeat probes of one segment and
+//! [`ProbeSummary`] sums segments under named counters.
 
 use crate::vector::router::RouterMetrics;
 use crate::vector::search::scan::bound::ExactMerge;
@@ -241,12 +242,29 @@ pub(crate) enum AccessPath {
     Located,
 }
 
+/// Which kind of segment search produced a [`ProbeStats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SegmentScanKind {
+    /// An IVF segment whose clusters were probed.
+    Ivf,
+    /// An IVF segment the global ranking gave no cluster.
+    Unplanned,
+    /// A segment without an IVF index, scanned row by row.
+    Flat,
+    /// A segment where nothing could match.
+    #[default]
+    Empty,
+}
+
 // --- Probe stats ---
 
-/// One segment's vector search statistics. Counters sum across segments; `termination` and the
-/// `segment_*` fields are per segment.
+/// One segment's vector search statistics. [`ProbeStats::absorb`] folds a repeat probe of the
+/// segment in; [`ProbeSummary::add`] sums segments.
 #[derive(Debug, Default, serde::Serialize)]
 pub struct ProbeStats {
+    /// Which kind of segment search reported these statistics.
+    #[serde(skip)]
+    pub kind: SegmentScanKind,
     /// Rows shortlisted from the source, including replica copies dropped before scoring.
     pub candidates_scored: usize,
     /// Rows the routed source admitted and charged, a replicated document's second copy included.
@@ -325,10 +343,11 @@ pub struct ProbeStats {
     pub routing_visited_count: usize,
     /// How the routed probe loop stopped.
     pub termination: ProbeTermination,
-    /// Work units the probe loop charged.
-    pub work_charged: f32,
+    /// Work units the probe loop charged. Held in `f64` so repeat probes sum without rounding
+    /// back to the loop's `f32`.
+    pub work_charged: f64,
     /// The work budget the probe loop ran against, in work units; 0 when no loop ran.
-    pub work_budget: f32,
+    pub work_budget: f64,
     /// Routed clusters assigned to this segment before probing; 0 for flat or located scans.
     pub planned_clusters: usize,
     /// Exact scores of this segment's results offered to the query's shared bound.
@@ -372,6 +391,7 @@ impl ProbeStats {
         let mut stats = match report {
             SegmentReport::Flat { rows_read } => {
                 let mut stats = Self {
+                    kind: SegmentScanKind::Flat,
                     exact_rows: rows_read,
                     exact_scan_ns: Some(0),
                     ..Self::default()
@@ -380,11 +400,13 @@ impl ProbeStats {
                 stats
             }
             SegmentReport::Empty { located_cap } => Self {
+                kind: SegmentScanKind::Empty,
                 located_cap,
                 ..Self::default()
             },
             SegmentReport::Unplanned { plan, routing } => {
                 let mut stats = Self {
+                    kind: SegmentScanKind::Unplanned,
                     segment_rows: Some(plan.segment_rows),
                     segment_clusters: Some(plan.segment_clusters),
                     planned_clusters: plan.planned_clusters,
@@ -408,6 +430,7 @@ impl ProbeStats {
     fn ivf(plan: PlanReport, source: SourceReport, scan: ScanReport, totals: &StageTotals) -> Self {
         let full_precision = scan.layers.is_empty();
         let mut stats = Self {
+            kind: SegmentScanKind::Ivf,
             candidates_scored: scan.candidates_scored,
             exact_rows: scan.exact_rows,
             exact_recheck_dropped: scan.exact_recheck_dropped,
@@ -470,8 +493,8 @@ impl ProbeStats {
         self.postings_skipped = counters.postings_skipped;
         self.record_routing(routing);
         self.termination = probe.termination;
-        self.work_charged = probe.work_charged;
-        self.work_budget = probe.work_budget;
+        self.work_charged = f64::from(probe.work_charged);
+        self.work_budget = f64::from(probe.work_budget);
     }
 
     fn record_routing(&mut self, routing: RouterMetrics) {
@@ -495,8 +518,8 @@ impl ProbeStats {
         self.vectors_visited = report.matches + report.dead;
         self.pruned_dead = report.dead;
         self.postings_row = report.clusters;
-        self.work_charged = report.work_charged;
-        self.work_budget = report.work_budget;
+        self.work_charged = f64::from(report.work_charged);
+        self.work_budget = f64::from(report.work_budget);
     }
 
     fn record_io(&mut self, totals: &StageTotals) {
@@ -560,6 +583,649 @@ impl ProbeStats {
     #[inline]
     pub fn clusters_probed(&self) -> usize {
         self.postings_row + self.postings_skipped
+    }
+
+    /// Nanoseconds across every stage the segment search timed.
+    pub fn elapsed_ns(&self) -> u64 {
+        let layers = self.layers.0.iter().fold(0u64, |total, layer| {
+            total
+                .saturating_add(layer.scan_ns)
+                .saturating_add(layer.boundary_ns)
+        });
+        [
+            self.scan_init_ns,
+            self.non_vector_search_ns,
+            self.query_prep_ns,
+            self.routing_ns,
+            self.locate_ns,
+            self.centroid_ns,
+            self.exact_fetch_ns,
+            self.exact_score_ns,
+            self.exact_scan_ns.unwrap_or(0),
+            self.result_assembly_ns.unwrap_or(0),
+        ]
+        .into_iter()
+        .fold(layers, u64::saturating_add)
+    }
+}
+
+// --- Repeat probes ---
+
+/// Folding a later value of one counter into an earlier one.
+trait Absorb {
+    fn absorb(&mut self, later: Self);
+}
+
+impl Absorb for usize {
+    fn absorb(&mut self, later: Self) {
+        *self = self.saturating_add(later);
+    }
+}
+
+impl Absorb for u64 {
+    fn absorb(&mut self, later: Self) {
+        *self = self.saturating_add(later);
+    }
+}
+
+impl Absorb for f64 {
+    fn absorb(&mut self, later: Self) {
+        *self += later;
+    }
+}
+
+/// An optional timing is present once either probe measured it.
+impl Absorb for Option<u64> {
+    fn absorb(&mut self, later: Self) {
+        *self = match (*self, later) {
+            (Some(earlier), Some(later)) => Some(earlier.saturating_add(later)),
+            (earlier, None) => earlier,
+            (None, later) => later,
+        };
+    }
+}
+
+impl Absorb for VectorIoStats {
+    fn absorb(&mut self, later: Self) {
+        self.reads.absorb(later.reads);
+        self.bytes_read.absorb(later.bytes_read);
+        self.storage_blocks.absorb(later.storage_blocks);
+    }
+}
+
+impl Absorb for LayerProbeStats {
+    fn absorb(&mut self, later: Self) {
+        let LayerProbeStats {
+            sign_word_fallbacks,
+            io,
+            scan_ns,
+            boundary_ns,
+            scored,
+            admission_pruned,
+            survivors,
+            sparse_clusters,
+            full_clusters,
+            exact_clusters,
+            exact_rows,
+            recheck_dropped,
+        } = later;
+        self.sign_word_fallbacks.absorb(sign_word_fallbacks);
+        self.io.absorb(io);
+        self.scan_ns.absorb(scan_ns);
+        self.boundary_ns.absorb(boundary_ns);
+        self.scored.absorb(scored);
+        self.admission_pruned.absorb(admission_pruned);
+        self.survivors.absorb(survivors);
+        self.sparse_clusters.absorb(sparse_clusters);
+        self.full_clusters.absorb(full_clusters);
+        self.exact_clusters.absorb(exact_clusters);
+        self.exact_rows.absorb(exact_rows);
+        self.recheck_dropped.absorb(recheck_dropped);
+    }
+}
+
+/// Layers both probes reached add; layers only the later probe reached are appended.
+impl Absorb for LayerProbeStatsSet {
+    fn absorb(&mut self, later: Self) {
+        for (index, layer) in later.0.into_iter().enumerate() {
+            match self.0.get_mut(index) {
+                Some(earlier) => earlier.absorb(layer),
+                None => self.0.push(layer),
+            }
+        }
+    }
+}
+
+/// Router counters add when both probes routed. A segment's router kind is fixed by its index,
+/// so two probes of one segment never report different kinds; the later report wins if they do.
+impl Absorb for Option<RouterMetrics> {
+    fn absorb(&mut self, later: Self) {
+        use RouterMetrics::{Exact, QuantizedStacked, Stacked};
+        *self = match (*self, later) {
+            (
+                Some(Stacked {
+                    candidate_count,
+                    lists_scanned,
+                    members_scored,
+                }),
+                Some(Stacked {
+                    candidate_count: later_candidates,
+                    lists_scanned: later_lists,
+                    members_scored: later_members,
+                }),
+            ) => Some(Stacked {
+                candidate_count: candidate_count.saturating_add(later_candidates),
+                lists_scanned: lists_scanned.saturating_add(later_lists),
+                members_scored: members_scored.saturating_add(later_members),
+            }),
+            (
+                Some(QuantizedStacked {
+                    candidate_count,
+                    lists_scanned,
+                    approximate_scored,
+                    approximate_members_scored,
+                    exact_scored,
+                }),
+                Some(QuantizedStacked {
+                    candidate_count: later_candidates,
+                    lists_scanned: later_lists,
+                    approximate_scored: later_approximate,
+                    approximate_members_scored: later_members,
+                    exact_scored: later_exact,
+                }),
+            ) => Some(QuantizedStacked {
+                candidate_count: candidate_count.saturating_add(later_candidates),
+                lists_scanned: lists_scanned.saturating_add(later_lists),
+                approximate_scored: approximate_scored.saturating_add(later_approximate),
+                approximate_members_scored: approximate_members_scored
+                    .saturating_add(later_members),
+                exact_scored: exact_scored.saturating_add(later_exact),
+            }),
+            (
+                Some(Exact { visited_count }),
+                Some(Exact {
+                    visited_count: later,
+                }),
+            ) => Some(Exact {
+                visited_count: visited_count.saturating_add(later),
+            }),
+            (earlier, None) => earlier,
+            (_, later) => later,
+        };
+    }
+}
+
+impl ProbeStats {
+    /// Folds a later probe of the same segment into this one.
+    ///
+    /// Counters and timings add; `segment_rows` and `segment_clusters` describe the segment and
+    /// keep the larger value; `termination` and `access_path` take the later probe's. The kind
+    /// is `Ivf` once either probe searched clusters, otherwise the later probe's.
+    pub fn absorb(&mut self, later: ProbeStats) {
+        let ProbeStats {
+            kind,
+            candidates_scored,
+            layer0_eligible,
+            replication_dropped,
+            clusters_skipped_empty,
+            exact_io,
+            located_cap,
+            access_path,
+            located_matches,
+            located_absent,
+            located_clusters,
+            locate_ns,
+            locate_io,
+            centroid_ns,
+            centroid_io,
+            layers,
+            #[cfg(test)]
+            quantized_trace,
+            exact_rows,
+            exact_recheck_dropped,
+            cross_bound_publishes,
+            scan_init_ns,
+            non_vector_search_ns,
+            query_prep_ns,
+            routing_ns,
+            exact_scan_ns,
+            result_assembly_ns,
+            exact_fetch_ns,
+            exact_score_ns,
+            vectors_visited,
+            pruned_filter,
+            pruned_dead,
+            postings_row,
+            postings_skipped,
+            routing,
+            routing_visited_count,
+            termination,
+            work_charged,
+            work_budget,
+            planned_clusters,
+            shared_bound_offers,
+            shared_bound_tightenings,
+            segment_rows,
+            segment_clusters,
+        } = later;
+        if self.kind != SegmentScanKind::Ivf {
+            self.kind = kind;
+        }
+        self.candidates_scored.absorb(candidates_scored);
+        self.layer0_eligible.absorb(layer0_eligible);
+        self.replication_dropped.absorb(replication_dropped);
+        self.clusters_skipped_empty.absorb(clusters_skipped_empty);
+        self.exact_io.absorb(exact_io);
+        self.located_cap.absorb(located_cap);
+        self.access_path = access_path;
+        self.located_matches.absorb(located_matches);
+        self.located_absent.absorb(located_absent);
+        self.located_clusters.absorb(located_clusters);
+        self.locate_ns.absorb(locate_ns);
+        self.locate_io.absorb(locate_io);
+        self.centroid_ns.absorb(centroid_ns);
+        self.centroid_io.absorb(centroid_io);
+        self.layers.absorb(layers);
+        #[cfg(test)]
+        {
+            self.quantized_trace = quantized_trace;
+        }
+        self.exact_rows.absorb(exact_rows);
+        self.exact_recheck_dropped.absorb(exact_recheck_dropped);
+        self.cross_bound_publishes.absorb(cross_bound_publishes);
+        self.scan_init_ns.absorb(scan_init_ns);
+        self.non_vector_search_ns.absorb(non_vector_search_ns);
+        self.query_prep_ns.absorb(query_prep_ns);
+        self.routing_ns.absorb(routing_ns);
+        self.exact_scan_ns.absorb(exact_scan_ns);
+        self.result_assembly_ns.absorb(result_assembly_ns);
+        self.exact_fetch_ns.absorb(exact_fetch_ns);
+        self.exact_score_ns.absorb(exact_score_ns);
+        self.vectors_visited.absorb(vectors_visited);
+        self.pruned_filter.absorb(pruned_filter);
+        self.pruned_dead.absorb(pruned_dead);
+        self.postings_row.absorb(postings_row);
+        self.postings_skipped.absorb(postings_skipped);
+        self.routing.absorb(routing);
+        self.routing_visited_count.absorb(routing_visited_count);
+        self.termination = termination;
+        self.work_charged.absorb(work_charged);
+        self.work_budget.absorb(work_budget);
+        self.planned_clusters.absorb(planned_clusters);
+        self.shared_bound_offers.absorb(shared_bound_offers);
+        self.shared_bound_tightenings
+            .absorb(shared_bound_tightenings);
+        self.segment_rows = self.segment_rows.max(segment_rows);
+        self.segment_clusters = self.segment_clusters.max(segment_clusters);
+    }
+}
+
+// --- Summary across segments ---
+
+/// One quantized layer's share of a [`ProbeSummary`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+struct LayerSummary {
+    scored: u64,
+    scan_ns: u64,
+}
+
+/// Vector search statistics summed over segments, each segment added once.
+///
+/// [`ProbeSummary::fields`] names every counter; displays and transports are built from it.
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProbeSummary {
+    segments_ivf: u64,
+    segments_flat: u64,
+    segments_empty: u64,
+    clusters_probed: u64,
+    clusters_total: u64,
+    stop_recall: u64,
+    stop_budget: u64,
+    stop_exhausted: u64,
+    layers: Vec<LayerSummary>,
+    rows_full_precision: u64,
+    rows_flat: u64,
+    rows_visited: u64,
+    rows_pruned_filter: u64,
+    rows_pruned_deleted: u64,
+    access_routed: u64,
+    access_located: u64,
+    work_charged: f64,
+    work_budget: f64,
+    time_filter_ns: u64,
+    time_routing_ns: u64,
+    time_full_precision_fetch_ns: u64,
+    time_full_precision_score_ns: u64,
+    time_flat_scan_ns: u64,
+}
+
+/// A summed counter's value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProbeValue {
+    /// A count of segments, clusters or rows.
+    Count(u64),
+    /// Probe work, in average-cluster units.
+    Work(f64),
+    /// Elapsed time in nanoseconds.
+    Nanos(u64),
+}
+
+/// One named counter of a [`ProbeSummary`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeField {
+    /// The counter's group, in title case, such as `Rows Scored`.
+    pub group: &'static str,
+    /// The counter's name within its group, in snake case, such as `quantized_layer_0`.
+    pub name: String,
+    /// The counter's value.
+    pub value: ProbeValue,
+    /// Whether the counter is a detail shown only on request.
+    pub detail: bool,
+}
+
+const SEGMENTS: &str = "Segments";
+const CLUSTERS: &str = "Clusters";
+const STOP: &str = "Stop";
+const ROWS_SCORED: &str = "Rows Scored";
+const ROWS_VISITED: &str = "Rows Visited";
+const ACCESS: &str = "Access";
+const WORK: &str = "Work";
+const TIME: &str = "Time";
+const QUANTIZED_LAYER: &str = "quantized_layer_";
+
+fn count(value: usize) -> u64 {
+    value as u64
+}
+
+impl ProbeSummary {
+    /// The group holding rows scored per layer, where a display shows the quantization schedule.
+    pub const ROWS_SCORED: &'static str = ROWS_SCORED;
+
+    /// Every group [`ProbeSummary::fields`] uses, in display order.
+    pub const GROUPS: [&'static str; 8] = [
+        SEGMENTS,
+        CLUSTERS,
+        STOP,
+        ROWS_SCORED,
+        ROWS_VISITED,
+        ACCESS,
+        WORK,
+        TIME,
+    ];
+
+    /// Adds one segment's final stats. A segment is added once.
+    ///
+    /// `Unplanned` segments count as IVF segments; stop reasons count `Ivf` searches only, since an
+    /// unplanned segment ran no probe loop.
+    pub fn add(&mut self, stats: &ProbeStats) {
+        let ivf = match stats.kind {
+            SegmentScanKind::Ivf | SegmentScanKind::Unplanned => {
+                self.segments_ivf += 1;
+                true
+            }
+            SegmentScanKind::Flat => {
+                self.segments_flat += 1;
+                false
+            }
+            SegmentScanKind::Empty => {
+                self.segments_empty += 1;
+                false
+            }
+        };
+        if stats.kind == SegmentScanKind::Ivf {
+            match stats.termination {
+                ProbeTermination::QuantizedRecall => self.stop_recall += 1,
+                ProbeTermination::Ceiling => self.stop_budget += 1,
+                ProbeTermination::Exhausted => self.stop_exhausted += 1,
+            }
+        }
+        if ivf {
+            match stats.access_path {
+                AccessPath::Routed => self.access_routed += 1,
+                AccessPath::Located => self.access_located += 1,
+            }
+            self.rows_full_precision += count(stats.exact_rows);
+        }
+        if stats.kind == SegmentScanKind::Flat {
+            self.rows_flat += count(stats.exact_rows);
+            self.time_flat_scan_ns += stats.exact_scan_ns.unwrap_or(0);
+        }
+        self.clusters_probed += count(stats.clusters_probed());
+        self.clusters_total += count(stats.segment_clusters.unwrap_or(0));
+        self.ensure_layers(stats.layers.0.len());
+        for (summary, layer) in self.layers.iter_mut().zip(&stats.layers.0) {
+            summary.scored += count(layer.scored);
+            summary.scan_ns += layer.scan_ns;
+        }
+        self.rows_visited += count(stats.vectors_visited);
+        self.rows_pruned_filter += count(stats.pruned_filter);
+        self.rows_pruned_deleted += count(stats.pruned_dead);
+        self.work_charged += stats.work_charged;
+        self.work_budget += stats.work_budget;
+        self.time_filter_ns += stats.non_vector_search_ns;
+        self.time_routing_ns += stats.routing_ns;
+        self.time_full_precision_fetch_ns += stats.exact_fetch_ns;
+        self.time_full_precision_score_ns += stats.exact_score_ns;
+    }
+
+    /// Adds a summary of other segments.
+    pub fn merge(&mut self, other: &ProbeSummary) {
+        for field in other.fields() {
+            self.add_field(&field);
+        }
+    }
+
+    /// Lists at least `layers` quantized layers in [`ProbeSummary::fields`], zero where no segment
+    /// reached them.
+    pub fn ensure_layers(&mut self, layers: usize) {
+        if self.layers.len() < layers {
+            self.layers.resize(layers, LayerSummary::default());
+        }
+    }
+
+    /// Whether no segment was added.
+    pub fn is_empty(&self) -> bool {
+        self.segments_ivf + self.segments_flat + self.segments_empty == 0
+    }
+
+    /// Every counter with its group and name, in display order.
+    pub fn fields(&self) -> Vec<ProbeField> {
+        let field = |group, name: &str, value, detail| ProbeField {
+            group,
+            name: name.to_string(),
+            value,
+            detail,
+        };
+        let layer = |index: usize| format!("{QUANTIZED_LAYER}{index}");
+        let mut fields = vec![
+            field(SEGMENTS, "ivf", ProbeValue::Count(self.segments_ivf), false),
+            field(
+                SEGMENTS,
+                "flat",
+                ProbeValue::Count(self.segments_flat),
+                false,
+            ),
+            field(
+                SEGMENTS,
+                "empty",
+                ProbeValue::Count(self.segments_empty),
+                false,
+            ),
+            field(
+                CLUSTERS,
+                "probed",
+                ProbeValue::Count(self.clusters_probed),
+                false,
+            ),
+            field(
+                CLUSTERS,
+                "total",
+                ProbeValue::Count(self.clusters_total),
+                false,
+            ),
+            field(STOP, "recall", ProbeValue::Count(self.stop_recall), false),
+            field(STOP, "budget", ProbeValue::Count(self.stop_budget), false),
+            field(
+                STOP,
+                "exhausted",
+                ProbeValue::Count(self.stop_exhausted),
+                false,
+            ),
+        ];
+        for (index, summary) in self.layers.iter().enumerate() {
+            fields.push(field(
+                ROWS_SCORED,
+                &layer(index),
+                ProbeValue::Count(summary.scored),
+                false,
+            ));
+        }
+        fields.extend([
+            field(
+                ROWS_SCORED,
+                "full_precision",
+                ProbeValue::Count(self.rows_full_precision),
+                false,
+            ),
+            field(
+                ROWS_SCORED,
+                "flat",
+                ProbeValue::Count(self.rows_flat),
+                false,
+            ),
+            field(
+                ROWS_VISITED,
+                "total",
+                ProbeValue::Count(self.rows_visited),
+                true,
+            ),
+            field(
+                ROWS_VISITED,
+                "filter",
+                ProbeValue::Count(self.rows_pruned_filter),
+                true,
+            ),
+            field(
+                ROWS_VISITED,
+                "deleted",
+                ProbeValue::Count(self.rows_pruned_deleted),
+                true,
+            ),
+            field(
+                ACCESS,
+                "routed",
+                ProbeValue::Count(self.access_routed),
+                true,
+            ),
+            field(
+                ACCESS,
+                "located",
+                ProbeValue::Count(self.access_located),
+                true,
+            ),
+            field(WORK, "charged", ProbeValue::Work(self.work_charged), true),
+            field(WORK, "budget", ProbeValue::Work(self.work_budget), true),
+            field(TIME, "filter", ProbeValue::Nanos(self.time_filter_ns), true),
+            field(
+                TIME,
+                "routing",
+                ProbeValue::Nanos(self.time_routing_ns),
+                true,
+            ),
+        ]);
+        for (index, summary) in self.layers.iter().enumerate() {
+            fields.push(field(
+                TIME,
+                &layer(index),
+                ProbeValue::Nanos(summary.scan_ns),
+                true,
+            ));
+        }
+        fields.extend([
+            field(
+                TIME,
+                "full_precision_fetch",
+                ProbeValue::Nanos(self.time_full_precision_fetch_ns),
+                true,
+            ),
+            field(
+                TIME,
+                "full_precision_score",
+                ProbeValue::Nanos(self.time_full_precision_score_ns),
+                true,
+            ),
+            field(
+                TIME,
+                "flat_scan",
+                ProbeValue::Nanos(self.time_flat_scan_ns),
+                true,
+            ),
+        ]);
+        fields
+    }
+
+    /// The summary whose [`ProbeSummary::fields`] are `fields`, adding fields that repeat.
+    /// Unknown fields are ignored.
+    pub fn from_fields(fields: impl IntoIterator<Item = ProbeField>) -> Self {
+        let mut summary = Self::default();
+        for field in fields {
+            summary.add_field(&field);
+        }
+        summary
+    }
+
+    /// Adds one named counter's value to the matching counter.
+    fn add_field(&mut self, field: &ProbeField) {
+        let (count, work, nanos) = match field.value {
+            ProbeValue::Count(value) => (value, 0.0, 0),
+            ProbeValue::Work(value) => (0, value, 0),
+            ProbeValue::Nanos(value) => (0, 0.0, value),
+        };
+        let layer = field
+            .name
+            .strip_prefix(QUANTIZED_LAYER)
+            .and_then(|index| index.parse::<usize>().ok());
+        if let Some(index) = layer {
+            self.ensure_layers(index + 1);
+            match field.group {
+                ROWS_SCORED => self.layers[index].scored += count,
+                TIME => self.layers[index].scan_ns += nanos,
+                _ => {}
+            }
+            return;
+        }
+        let target = match (field.group, field.name.as_str()) {
+            (SEGMENTS, "ivf") => &mut self.segments_ivf,
+            (SEGMENTS, "flat") => &mut self.segments_flat,
+            (SEGMENTS, "empty") => &mut self.segments_empty,
+            (CLUSTERS, "probed") => &mut self.clusters_probed,
+            (CLUSTERS, "total") => &mut self.clusters_total,
+            (STOP, "recall") => &mut self.stop_recall,
+            (STOP, "budget") => &mut self.stop_budget,
+            (STOP, "exhausted") => &mut self.stop_exhausted,
+            (ROWS_SCORED, "full_precision") => &mut self.rows_full_precision,
+            (ROWS_SCORED, "flat") => &mut self.rows_flat,
+            (ROWS_VISITED, "total") => &mut self.rows_visited,
+            (ROWS_VISITED, "filter") => &mut self.rows_pruned_filter,
+            (ROWS_VISITED, "deleted") => &mut self.rows_pruned_deleted,
+            (ACCESS, "routed") => &mut self.access_routed,
+            (ACCESS, "located") => &mut self.access_located,
+            (WORK, "charged") => {
+                self.work_charged += work;
+                return;
+            }
+            (WORK, "budget") => {
+                self.work_budget += work;
+                return;
+            }
+            (TIME, "filter") => &mut self.time_filter_ns,
+            (TIME, "routing") => &mut self.time_routing_ns,
+            (TIME, "full_precision_fetch") => &mut self.time_full_precision_fetch_ns,
+            (TIME, "full_precision_score") => &mut self.time_full_precision_score_ns,
+            (TIME, "flat_scan") => &mut self.time_flat_scan_ns,
+            _ => return,
+        };
+        *target += count + nanos;
     }
 }
 
@@ -789,5 +1455,299 @@ mod tests {
         assert_eq!(json["routing_approximate_pruned"], 0);
         assert_eq!(json["routing_exact_scored"], 96);
         assert_eq!(json["routing_exact_pruned"], 93);
+    }
+
+    // --- Repeat probes and summaries ---
+
+    fn plan() -> PlanReport {
+        PlanReport {
+            segment_rows: 100,
+            segment_clusters: 5,
+            planned_clusters: 3,
+            located_cap: 0,
+        }
+    }
+
+    /// A quantized IVF probe that opened `opened` clusters, one of them empty, and stopped on
+    /// `termination`.
+    fn ivf(opened: usize, termination: ProbeTermination) -> ProbeStats {
+        let layer = |scored| LayerReport {
+            scored,
+            survivors: scored / 2,
+            ..LayerReport::default()
+        };
+        let source = SourceReport::Router(RouterReport {
+            counters: RouterCounters {
+                postings_row: opened - 1,
+                postings_skipped: 1,
+                clusters_skipped_empty: 1,
+                vectors_visited: 40,
+                pruned_filter: 7,
+                pruned_dead: 2,
+                eligible: 31,
+            },
+            routing: RouterMetrics::QuantizedStacked {
+                candidate_count: 3,
+                lists_scanned: 2,
+                approximate_scored: 30,
+                approximate_members_scored: 20,
+                exact_scored: 6,
+            },
+            probe: ProbeOutcome {
+                termination,
+                work_charged: 0.1,
+                work_budget: 0.2,
+            },
+        });
+        let scan = ScanReport {
+            candidates_scored: 31,
+            recall_reached: termination == ProbeTermination::QuantizedRecall,
+            layers: vec![layer(31), layer(12)],
+            exact_rows: 4,
+            ..ScanReport::default()
+        };
+        let mut stats = ProbeStats::new(
+            SegmentReport::Ivf {
+                plan: plan(),
+                source,
+                scan: Box::new(scan),
+            },
+            StageTotals::default(),
+        );
+        stats.non_vector_search_ns = 11;
+        stats.routing_ns = 13;
+        stats.exact_fetch_ns = 17;
+        stats.exact_score_ns = 19;
+        stats.layers.0[0].scan_ns = 23;
+        stats.layers.0[1].scan_ns = 29;
+        stats
+    }
+
+    fn flat(rows_read: usize) -> ProbeStats {
+        let mut stats = ProbeStats::new(SegmentReport::Flat { rows_read }, StageTotals::default());
+        stats.exact_scan_ns = Some(31);
+        stats
+    }
+
+    fn empty() -> ProbeStats {
+        ProbeStats::new(
+            SegmentReport::Empty { located_cap: 0 },
+            StageTotals::default(),
+        )
+    }
+
+    fn unplanned() -> ProbeStats {
+        ProbeStats::new(
+            SegmentReport::Unplanned {
+                plan: PlanReport {
+                    planned_clusters: 0,
+                    ..plan()
+                },
+                routing: Some(RouterMetrics::Exact { visited_count: 5 }),
+            },
+            StageTotals::default(),
+        )
+    }
+
+    fn located() -> ProbeStats {
+        let mut stats = ProbeStats::new(
+            SegmentReport::Ivf {
+                plan: plan(),
+                source: SourceReport::Matches(MatchReport {
+                    matches: 6,
+                    absent: 1,
+                    clusters: 2,
+                    dead: 1,
+                    work_charged: 0.5,
+                    work_budget: 1.0,
+                }),
+                scan: Box::new(ScanReport {
+                    exact_rows: 6,
+                    ..ScanReport::default()
+                }),
+            },
+            StageTotals::default(),
+        );
+        stats.termination = ProbeTermination::Ceiling;
+        stats
+    }
+
+    fn value(fields: &[ProbeField], group: &str, name: &str) -> ProbeValue {
+        fields
+            .iter()
+            .find(|field| field.group == group && field.name == name)
+            .unwrap_or_else(|| panic!("{group} {name}"))
+            .value
+    }
+
+    /// Each kind of segment search lands in its own counters.
+    #[test]
+    fn summary_adds_each_kind() {
+        let mut summary = ProbeSummary::default();
+        for stats in [
+            ivf(4, ProbeTermination::QuantizedRecall),
+            flat(9),
+            empty(),
+            unplanned(),
+            located(),
+        ] {
+            summary.add(&stats);
+        }
+        let fields = summary.fields();
+        let count = |group, name| value(&fields, group, name);
+        use ProbeValue::{Count, Nanos, Work};
+        assert_eq!(count("Segments", "ivf"), Count(3));
+        assert_eq!(count("Segments", "flat"), Count(1));
+        assert_eq!(count("Segments", "empty"), Count(1));
+        assert_eq!(count("Clusters", "probed"), Count(4 + 2));
+        assert_eq!(count("Clusters", "total"), Count(5 * 3));
+        assert_eq!(count("Stop", "recall"), Count(1));
+        assert_eq!(count("Stop", "budget"), Count(1));
+        assert_eq!(count("Stop", "exhausted"), Count(0));
+        assert_eq!(count("Rows Scored", "quantized_layer_0"), Count(31));
+        assert_eq!(count("Rows Scored", "quantized_layer_1"), Count(12));
+        assert_eq!(count("Rows Scored", "full_precision"), Count(4 + 6));
+        assert_eq!(count("Rows Scored", "flat"), Count(9));
+        assert_eq!(count("Rows Visited", "total"), Count(40 + 7));
+        assert_eq!(count("Rows Visited", "filter"), Count(7));
+        assert_eq!(count("Rows Visited", "deleted"), Count(2 + 1));
+        assert_eq!(count("Access", "routed"), Count(2));
+        assert_eq!(count("Access", "located"), Count(1));
+        assert_eq!(
+            count("Work", "charged"),
+            Work(f64::from(0.1f32) + f64::from(0.5f32))
+        );
+        assert_eq!(count("Time", "filter"), Nanos(11));
+        assert_eq!(count("Time", "quantized_layer_1"), Nanos(29));
+        assert_eq!(count("Time", "full_precision_fetch"), Nanos(17));
+        assert_eq!(count("Time", "flat_scan"), Nanos(31));
+        assert!(!summary.is_empty());
+        assert!(ProbeSummary::default().is_empty());
+    }
+
+    /// A repeat probe adds counters, keeps the segment's size and takes the later stop reason.
+    #[test]
+    fn absorb_folds_repeat_probes() {
+        let mut stats = unplanned();
+        stats.absorb(ivf(4, ProbeTermination::Ceiling));
+        stats.absorb(ivf(3, ProbeTermination::QuantizedRecall));
+        assert_eq!(stats.kind, SegmentScanKind::Ivf);
+        assert_eq!(stats.termination, ProbeTermination::QuantizedRecall);
+        assert_eq!(stats.clusters_probed(), 4 + 3);
+        assert_eq!(stats.candidates_scored, 62);
+        assert_eq!(stats.layers.get(1).unwrap().scored(), 24);
+        assert_eq!(stats.layers.get(0).unwrap().scan_ns(), 46);
+        assert_eq!(stats.segment_clusters, Some(5));
+        assert_eq!(stats.planned_clusters, 6);
+        assert_eq!(stats.work_charged, 2.0 * f64::from(0.1f32));
+        assert_eq!(stats.result_assembly_ns, Some(0));
+        assert_eq!(stats.elapsed_ns(), 2 * (11 + 13 + 17 + 19 + 23 + 29));
+        let json = serde_json::to_value(&stats).unwrap();
+        assert_eq!(json["routing_kind"], "quantized_stacked");
+        assert_eq!(json["routing_approximate_pruned"], 28);
+        assert_eq!(json["routing_exact_pruned"], 6);
+
+        let mut flat = flat(9);
+        flat.absorb(self::flat(2));
+        assert_eq!(flat.kind, SegmentScanKind::Flat);
+        assert_eq!((flat.exact_rows, flat.exact_scan_ns), (11, Some(62)));
+        assert_eq!(flat.segment_rows, None);
+
+        let mut saturated = ProbeStats {
+            candidates_scored: usize::MAX,
+            ..ProbeStats::default()
+        };
+        saturated.absorb(ProbeStats {
+            candidates_scored: 1,
+            ..ProbeStats::default()
+        });
+        assert_eq!(saturated.candidates_scored, usize::MAX);
+    }
+
+    /// Summing two halves and merging them equals summing every segment at once.
+    #[test]
+    fn merge_of_halves_equals_adding_all() {
+        let segments = [
+            flat(9),
+            ivf(4, ProbeTermination::Exhausted),
+            empty(),
+            located(),
+            unplanned(),
+            ivf(2, ProbeTermination::Ceiling),
+        ];
+        let mut all = ProbeSummary::default();
+        segments.iter().for_each(|stats| all.add(stats));
+        let (left, right) = segments.split_at(2);
+        let mut merged = ProbeSummary::default();
+        left.iter().for_each(|stats| merged.add(stats));
+        let mut other = ProbeSummary::default();
+        right.iter().for_each(|stats| other.add(stats));
+        merged.merge(&other);
+        assert_eq!(merged, all);
+    }
+
+    /// The counter names, in display order, with their detail flag.
+    #[test]
+    fn fields_are_named() {
+        let mut summary = ProbeSummary::default();
+        summary.ensure_layers(2);
+        let names: Vec<_> = summary
+            .fields()
+            .into_iter()
+            .map(|field| (field.group, field.name, field.detail))
+            .collect();
+        let expected = [
+            ("Segments", "ivf", false),
+            ("Segments", "flat", false),
+            ("Segments", "empty", false),
+            ("Clusters", "probed", false),
+            ("Clusters", "total", false),
+            ("Stop", "recall", false),
+            ("Stop", "budget", false),
+            ("Stop", "exhausted", false),
+            ("Rows Scored", "quantized_layer_0", false),
+            ("Rows Scored", "quantized_layer_1", false),
+            ("Rows Scored", "full_precision", false),
+            ("Rows Scored", "flat", false),
+            ("Rows Visited", "total", true),
+            ("Rows Visited", "filter", true),
+            ("Rows Visited", "deleted", true),
+            ("Access", "routed", true),
+            ("Access", "located", true),
+            ("Work", "charged", true),
+            ("Work", "budget", true),
+            ("Time", "filter", true),
+            ("Time", "routing", true),
+            ("Time", "quantized_layer_0", true),
+            ("Time", "quantized_layer_1", true),
+            ("Time", "full_precision_fetch", true),
+            ("Time", "full_precision_score", true),
+            ("Time", "flat_scan", true),
+        ]
+        .map(|(group, name, detail)| (group, name.to_string(), detail));
+        assert_eq!(names, expected);
+        let groups: Vec<_> = names.iter().map(|(group, ..)| *group).collect();
+        assert!(ProbeSummary::GROUPS
+            .iter()
+            .all(|group| groups.contains(group)));
+    }
+
+    /// A summary rebuilt from its fields equals the summary.
+    #[test]
+    fn fields_round_trip() {
+        let mut summary = ProbeSummary::default();
+        for stats in [
+            ivf(4, ProbeTermination::QuantizedRecall),
+            flat(9),
+            empty(),
+            located(),
+        ] {
+            summary.add(&stats);
+        }
+        assert_eq!(ProbeSummary::from_fields(summary.fields()), summary);
+        assert_eq!(
+            ProbeSummary::from_fields(ProbeSummary::default().fields()),
+            ProbeSummary::default()
+        );
     }
 }

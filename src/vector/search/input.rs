@@ -400,13 +400,7 @@ mod tests {
                 2048
             );
             assert!(
-                (work.charged()
-                    - fruit
-                        .stats
-                        .iter()
-                        .map(|s| f64::from(s.work_charged))
-                        .sum::<f64>())
-                .abs()
+                (work.charged() - fruit.stats.iter().map(|s| s.work_charged).sum::<f64>()).abs()
                     < 1e-5
             );
             assert!(work.charged() < max_probe as f64);
