@@ -1910,7 +1910,6 @@ fn is_include_occur(occur: Occur) -> bool {
 #[cfg(test)]
 mod tests {
     use std::ops::Bound;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     use columnar::ColumnType;
@@ -2305,12 +2304,13 @@ mod tests {
         writer.commit()?;
         let searcher = index.reader()?.searcher();
         let reader = searcher.segment_reader(0);
-        let hit_bitmap_with_deferred_fast_must = AtomicBool::new(false);
 
-        proptest!(ProptestConfig::with_cases(128), |(
-            clauses in prop::collection::vec(arb_clause(DOCUMENTS), 2..=5),
-            min_should in 0usize..=2,
-        )| {
+        // Checks one query against the oracle. Returns whether its no-score bitmap scorer is a
+        // `BitmapCombination` with a fast-field Must clause deferred into it.
+        let check_case = |clauses: &[(Occur, ClauseLeaf)],
+                          min_should: usize|
+         -> Result<bool, TestCaseError> {
+            let mut hit_bitmap_with_deferred_fast_must = false;
             let query = BooleanQuery::with_minimum_required_clauses(
                 clauses
                     .iter()
@@ -2318,7 +2318,7 @@ mod tests {
                     .collect(),
                 min_should,
             );
-            let expected_docs = expected_boolean_matches(&clauses, min_should, DOCUMENTS);
+            let expected_docs = expected_boolean_matches(clauses, min_should, DOCUMENTS);
             let has_fast_must = clauses
                 .iter()
                 .any(|(o, leaf)| *o == Occur::Must && leaf.is_fast_field());
@@ -2335,7 +2335,7 @@ mod tests {
                     && has_fast_must
                     && ordinary.is::<BitmapCombination>()
                 {
-                    hit_bitmap_with_deferred_fast_must.store(true, Ordering::Relaxed);
+                    hit_bitmap_with_deferred_fast_must = true;
                 }
                 let mut ordinary_results = Vec::new();
                 while ordinary.doc() != TERMINATED {
@@ -2400,12 +2400,31 @@ mod tests {
                     prop_assert_eq!(candidate.score(), score);
                 }
             }
-        });
+            Ok(hit_bitmap_with_deferred_fast_must)
+        };
 
+        // 128 random cases miss this path in some runs, so it gets a fixed case.
+        let bitmap_with_deferred_fast_must = [
+            (
+                Occur::Must,
+                ClauseLeaf::Term {
+                    kind: TermKind::Div7,
+                    with_freqs: false,
+                },
+            ),
+            (Occur::Must, ClauseLeaf::Range { lo: 54, hi: 466 }),
+        ];
         assert!(
-            hit_bitmap_with_deferred_fast_must.load(Ordering::Relaxed),
-            "proptest should cover BitmapCombination with deferred fast-field Must clauses"
+            check_case(&bitmap_with_deferred_fast_must, 0).unwrap(),
+            "the fixed case should take BitmapCombination with a deferred fast-field Must clause"
         );
+
+        proptest!(ProptestConfig::with_cases(128), |(
+            clauses in prop::collection::vec(arb_clause(DOCUMENTS), 2..=5),
+            min_should in 0usize..=2,
+        )| {
+            check_case(&clauses, min_should)?;
+        });
         Ok(())
     }
 
