@@ -394,8 +394,9 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarity<T, S> {
 pub struct VectorSimilarityFruit {
     /// Global results in descending-similarity order.
     pub results: Vec<(Score, DocAddress)>,
-    /// One entry per collected segment, in segment order. Counters sum across segments;
-    /// `termination` is per segment.
+    /// One entry per collected segment, in segment order; [`ProbeSummary`] sums them.
+    ///
+    /// [`ProbeSummary`]: crate::vector::ProbeSummary
     pub stats: Vec<ProbeStats>,
 }
 
@@ -1906,7 +1907,7 @@ mod ivf_e2e_tests {
             assert_eq!(recall(&serial), 1.0);
             assert_eq!(recall(&parallel), recall(&serial));
             let work = |fruit: &VectorSimilarityFruit| {
-                fruit.stats.iter().map(|s| s.work_charged).sum::<f32>()
+                fruit.stats.iter().map(|s| s.work_charged).sum::<f64>()
             };
             assert!(
                 (work(&parallel) - work(&serial)).abs() < 1e-5,
@@ -2106,9 +2107,9 @@ mod ivf_e2e_tests {
             |_| {},
         )?)?;
         assert!(!fixture.reads().is_empty());
-        let charged = fruit.stats.iter().map(|s| s.work_charged).sum::<f32>();
+        let charged = fruit.stats.iter().map(|s| s.work_charged).sum::<f64>();
         assert!((3.0..=4.0).contains(&charged));
-        assert!((shared_work.as_ref().unwrap().charged() - f64::from(charged)).abs() < 1e-5);
+        assert!((shared_work.as_ref().unwrap().charged() - charged).abs() < 1e-5);
         assert!(fruit.stats.iter().any(|s| s.pruned_filter > 0));
         assert!(fruit
             .stats
@@ -2275,13 +2276,8 @@ mod ivf_e2e_tests {
                 &segments,
                 |_| {},
             )?)?;
-            assert!(fruit
-                .stats
-                .iter()
-                .all(|s| f64::from(s.work_budget) <= total + 1e-5));
-            assert!(
-                f64::from(fruit.stats.iter().map(|s| s.work_charged).sum::<f32>()) <= total + 1.0
-            );
+            assert!(fruit.stats.iter().all(|s| s.work_budget <= total + 1e-5));
+            assert!(fruit.stats.iter().map(|s| s.work_charged).sum::<f64>() <= total + 1.0);
         }
         Ok(())
     }
@@ -2525,7 +2521,7 @@ mod ivf_e2e_tests {
         assert_eq!(fruit.stats[0].candidates_scored, 0);
         assert_eq!(fruit.stats[0].work_budget, 0.0);
         assert_eq!(fruit.stats[1].work_budget, 3.0);
-        assert!(fruit.stats.iter().map(|s| s.work_charged).sum::<f32>() < 4.1);
+        assert!(fruit.stats.iter().map(|s| s.work_charged).sum::<f64>() < 4.1);
         let budget = VectorSearchBudget::for_segments(near.field, &params, &readers)?;
         let prepared = builder().prepare(weight.as_ref(), &readers, budget, |_| {})?;
         let inputs = prepared.with_candidates(candidates, None)?;
@@ -2575,8 +2571,8 @@ mod ivf_e2e_tests {
             &readers,
             |_| {},
         )?)?;
-        assert_eq!(fruit.stats.iter().map(|s| s.work_budget).sum::<f32>(), 16.0);
-        assert!(fruit.stats.iter().map(|s| s.work_charged).sum::<f32>() < 18.0);
+        assert_eq!(fruit.stats.iter().map(|s| s.work_budget).sum::<f64>(), 16.0);
+        assert!(fruit.stats.iter().map(|s| s.work_charged).sum::<f64>() < 18.0);
         let centroid = vec![0.0; 32];
         let single = [VectorSegment {
             partition_centroid: Some(centroid.into()),
@@ -2644,10 +2640,10 @@ mod ivf_e2e_tests {
                     collector.collect_segments(weight.as_ref(), &readers, |_| {})?
                 };
                 let result = collector.merge_fruits(fruits)?;
-                let charged = result.stats.iter().map(|s| s.work_charged).sum::<f32>();
+                let charged = result.stats.iter().map(|s| s.work_charged).sum::<f64>();
                 assert_eq!(result.results.len(), 10);
                 assert!(charged >= patience);
-                assert!(charged < max_probe as f32);
+                assert!(charged < f64::from(max_probe as f32));
                 assert!(result
                     .stats
                     .iter()
@@ -2703,8 +2699,8 @@ mod ivf_e2e_tests {
                 &readers,
                 |_| {},
             )?)?;
-            assert_eq!(result.stats.iter().map(|s| s.work_budget).sum::<f32>(), 8.0);
-            assert!(result.stats.iter().map(|s| s.work_charged).sum::<f32>() < 10.0);
+            assert_eq!(result.stats.iter().map(|s| s.work_budget).sum::<f64>(), 8.0);
+            assert!(result.stats.iter().map(|s| s.work_charged).sum::<f64>() < 10.0);
             results.push(result.results);
         }
         assert_eq!(results[0].len(), 20);
