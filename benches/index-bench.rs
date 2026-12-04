@@ -1,6 +1,7 @@
 use criterion::{criterion_group, criterion_main, BatchSize, Bencher, Criterion, Throughput};
 use tantivy::schema::{
-    JsonLeafType, JsonObjectOptions, TantivyDocument, FAST, INDEXED, STORED, STRING, TEXT,
+    JsonLeafType, JsonObjectOptions, JsonPathPattern, TantivyDocument, FAST, INDEXED, STORED,
+    STRING, TEXT,
 };
 use tantivy::{tokenizer, Index, IndexWriter};
 
@@ -173,8 +174,9 @@ pub fn gh_index_benchmark(c: &mut Criterion) {
     // rule, and `nomatch` has a rule matching no path (cost of the rule machinery alone).
     let json_rules_schema = |rules: &[(&str, JsonLeafType)], fallback: Option<JsonLeafType>| {
         let mut options = JsonObjectOptions::from(TEXT | FAST);
-        for (glob, leaf_type) in rules {
-            options = options.add_dynamic_rule(glob, leaf_type.clone());
+        for (pattern, leaf_type) in rules {
+            options =
+                options.add_dynamic_rule(JsonPathPattern::path_match(pattern), leaf_type.clone());
         }
         if let Some(fallback) = fallback {
             options = options.set_dynamic_fallback(fallback);

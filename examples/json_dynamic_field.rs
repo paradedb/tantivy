@@ -11,16 +11,21 @@
 
 use tantivy::collector::Count;
 use tantivy::query::QueryParser;
-use tantivy::schema::{JsonLeafType, JsonObjectOptions, Schema, FAST, STORED, TEXT};
+use tantivy::schema::{
+    JsonLeafType, JsonObjectOptions, JsonPathPattern, Schema, FAST, STORED, TEXT,
+};
 use tantivy::{Index, IndexWriter, TantivyDocument};
 
 fn main() -> tantivy::Result<()> {
     // # Defining the schema
     let mut schema_builder = Schema::builder();
     let attributes_options = JsonObjectOptions::from(STORED | TEXT | FAST)
-        .add_dynamic_rule("*_str", JsonLeafType::text("raw"))
-        .add_dynamic_rule("*_date", JsonLeafType::Date)
-        .add_dynamic_rule("*_int", JsonLeafType::I64)
+        .add_dynamic_rule(
+            JsonPathPattern::leaf_match("*_str"),
+            JsonLeafType::text("raw"),
+        )
+        .add_dynamic_rule(JsonPathPattern::leaf_match("*_date"), JsonLeafType::Date)
+        .add_dynamic_rule(JsonPathPattern::leaf_match("*_int"), JsonLeafType::I64)
         .set_dynamic_fallback(JsonLeafType::text("default"));
     let attributes = schema_builder.add_json_field("attributes", attributes_options);
     let schema = schema_builder.build();

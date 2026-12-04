@@ -4,7 +4,8 @@ mod tests {
     use crate::indexer::NoMergePolicy;
     use crate::query::{ExistsQuery, QueryParser};
     use crate::schema::{
-        JsonLeafType, JsonObjectOptions, OwnedValue, Schema, Value, FAST, STORED, TEXT,
+        JsonLeafType, JsonObjectOptions, JsonPathPattern, OwnedValue, Schema, Value, FAST, STORED,
+        TEXT,
     };
     use crate::{DateTime, Index, IndexWriter, Searcher, TantivyDocument};
 
@@ -22,9 +23,12 @@ mod tests {
 
     fn json_options() -> JsonObjectOptions {
         JsonObjectOptions::from(STORED | TEXT | FAST)
-            .add_dynamic_rule("*_str", JsonLeafType::text("raw"))
-            .add_dynamic_rule("*_date", JsonLeafType::Date)
-            .add_dynamic_rule("*_int", JsonLeafType::I64)
+            .add_dynamic_rule(
+                JsonPathPattern::leaf_match("*_str"),
+                JsonLeafType::text("raw"),
+            )
+            .add_dynamic_rule(JsonPathPattern::leaf_match("*_date"), JsonLeafType::Date)
+            .add_dynamic_rule(JsonPathPattern::leaf_match("*_int"), JsonLeafType::I64)
             .set_dynamic_fallback(JsonLeafType::text("default"))
     }
 
@@ -203,8 +207,8 @@ mod shape_tests {
     use crate::collector::{Count, DocSetCollector};
     use crate::query::{ExistsQuery, QueryParser, QueryParserError};
     use crate::schema::{
-        Field, IndexRecordOption, JsonLeafType, JsonObjectOptions, OwnedValue, Schema,
-        TextFieldIndexing, FAST, STORED, STRING, TEXT,
+        Field, IndexRecordOption, JsonLeafType, JsonObjectOptions, JsonPathPattern, OwnedValue,
+        Schema, TextFieldIndexing, FAST, STORED, STRING, TEXT,
     };
     use crate::{DocAddress, Index, IndexWriter};
 
@@ -241,8 +245,11 @@ mod shape_tests {
     #[test]
     fn test_arrays() {
         let options = JsonObjectOptions::from(TEXT | FAST)
-            .add_dynamic_rule("*_int", JsonLeafType::I64)
-            .add_dynamic_rule("*_str", JsonLeafType::text("raw"));
+            .add_dynamic_rule(JsonPathPattern::leaf_match("*_int"), JsonLeafType::I64)
+            .add_dynamic_rule(
+                JsonPathPattern::leaf_match("*_str"),
+                JsonLeafType::text("raw"),
+            );
         let (index, field) = build(
             options,
             vec![
@@ -279,11 +286,76 @@ mod shape_tests {
     }
 
     #[test]
+    fn test_pattern_kinds() {
+        let options = JsonObjectOptions::from(TEXT | FAST)
+            .add_dynamic_rule(JsonPathPattern::leaf_match("id"), JsonLeafType::I64)
+            .add_dynamic_rule(
+                JsonPathPattern::path_regex(r"user\.[a-z]+\.name"),
+                JsonLeafType::text("raw"),
+            )
+            .add_dynamic_rule(
+                JsonPathPattern::leaf_regex(".*_(ts|at)"),
+                JsonLeafType::Date,
+            );
+        let (index, field) = build(
+            options,
+            vec![
+                obj(json!({
+                    "id": "07",
+                    "user": {"id": "08", "profile": {"name": "Jane Doe"}},
+                    "created_at": "2024-01-01T00:00:00Z",
+                    "nested": {"seen_ts": "2024-02-01T00:00:00Z"},
+                })),
+                obj(json!({"user": {"a": {"b": {"name": "Jane Doe"}}}, "created_att": "x"})),
+            ],
+        );
+        // leaf match applies at any depth, values are coerced to i64.
+        assert_eq!(count(&index, field, "attributes.id:7"), 1);
+        assert_eq!(count(&index, field, "attributes.user.id:8"), 1);
+        // path regex: `user.profile.name` is raw, `user.a.b.name` is not matched (default
+        // tokenizer).
+        assert_eq!(
+            count(&index, field, r#"attributes.user.profile.name:"Jane Doe""#),
+            1
+        );
+        assert_eq!(count(&index, field, "attributes.user.profile.name:jane"), 0);
+        assert_eq!(count(&index, field, "attributes.user.a.b.name:jane"), 1);
+        // leaf regex, anchored: `created_att` is not a date.
+        assert_eq!(
+            count(
+                &index,
+                field,
+                "attributes.created_at:[2023-12-31T00:00:00Z TO 2024-01-02T00:00:00Z]"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &index,
+                field,
+                "attributes.nested.seen_ts:[2024-01-31T00:00:00Z TO 2024-02-02T00:00:00Z]"
+            ),
+            1
+        );
+        assert_eq!(count(&index, field, "attributes.created_att:x"), 1);
+    }
+
+    #[test]
+    fn test_invalid_regex_pattern() {
+        assert!(JsonObjectOptions::from(TEXT)
+            .try_add_dynamic_rule(JsonPathPattern::leaf_regex("("), JsonLeafType::I64)
+            .is_err());
+    }
+
+    #[test]
     fn test_expand_dots() {
         let rules = |options: JsonObjectOptions| {
             options
-                .add_dynamic_rule("k8s.*_id", JsonLeafType::text("raw"))
-                .add_dynamic_rule("*_int", JsonLeafType::I64)
+                .add_dynamic_rule(
+                    JsonPathPattern::path_match("k8s.*_id"),
+                    JsonLeafType::text("raw"),
+                )
+                .add_dynamic_rule(JsonPathPattern::leaf_match("*_int"), JsonLeafType::I64)
         };
         let docs = || {
             vec![obj(json!({
@@ -320,8 +392,14 @@ mod shape_tests {
             .set_index_option(IndexRecordOption::Basic);
         // The field itself only records doc ids: the text rule upgrades the postings.
         let options = JsonObjectOptions::from(STRING)
-            .add_dynamic_rule("*_text", JsonLeafType::text("default"))
-            .add_dynamic_rule("*_kw", JsonLeafType::text_with_indexing(basic));
+            .add_dynamic_rule(
+                JsonPathPattern::leaf_match("*_text"),
+                JsonLeafType::text("default"),
+            )
+            .add_dynamic_rule(
+                JsonPathPattern::leaf_match("*_kw"),
+                JsonLeafType::text_with_indexing(basic),
+            );
         let (index, field) = build(
             options,
             vec![
@@ -386,9 +464,9 @@ mod shape_tests {
     #[test]
     fn test_u64_f64_bool() {
         let options = JsonObjectOptions::from(TEXT | FAST)
-            .add_dynamic_rule("*_u64", JsonLeafType::U64)
-            .add_dynamic_rule("*_f64", JsonLeafType::F64)
-            .add_dynamic_rule("*_bool", JsonLeafType::Bool);
+            .add_dynamic_rule(JsonPathPattern::leaf_match("*_u64"), JsonLeafType::U64)
+            .add_dynamic_rule(JsonPathPattern::leaf_match("*_f64"), JsonLeafType::F64)
+            .add_dynamic_rule(JsonPathPattern::leaf_match("*_bool"), JsonLeafType::Bool);
         let (index, field) = build(
             options,
             vec![
@@ -443,7 +521,7 @@ mod shape_tests {
     fn test_root_leaves() {
         // Text fallback.
         let options = JsonObjectOptions::from(STRING)
-            .add_dynamic_rule("*_int", JsonLeafType::I64)
+            .add_dynamic_rule(JsonPathPattern::leaf_match("*_int"), JsonLeafType::I64)
             .set_dynamic_fallback(JsonLeafType::text("default"));
         let (index, field) = build(
             options,
@@ -485,9 +563,12 @@ mod shape_tests {
     #[test]
     fn test_fast_only() {
         let options = JsonObjectOptions::from(FAST)
-            .add_dynamic_rule("*_date", JsonLeafType::Date)
-            .add_dynamic_rule("*_int", JsonLeafType::I64)
-            .add_dynamic_rule("*_str", JsonLeafType::text("raw"));
+            .add_dynamic_rule(JsonPathPattern::leaf_match("*_date"), JsonLeafType::Date)
+            .add_dynamic_rule(JsonPathPattern::leaf_match("*_int"), JsonLeafType::I64)
+            .add_dynamic_rule(
+                JsonPathPattern::leaf_match("*_str"),
+                JsonLeafType::text("raw"),
+            );
         let (index, field) = build(
             options,
             vec![
@@ -532,9 +613,12 @@ mod shape_tests {
     #[test]
     fn test_aggregations() {
         let options = JsonObjectOptions::from(STORED | TEXT | FAST)
-            .add_dynamic_rule("*_date", JsonLeafType::Date)
-            .add_dynamic_rule("*_int", JsonLeafType::I64)
-            .add_dynamic_rule("*_str", JsonLeafType::text("raw"));
+            .add_dynamic_rule(JsonPathPattern::leaf_match("*_date"), JsonLeafType::Date)
+            .add_dynamic_rule(JsonPathPattern::leaf_match("*_int"), JsonLeafType::I64)
+            .add_dynamic_rule(
+                JsonPathPattern::leaf_match("*_str"),
+                JsonLeafType::text("raw"),
+            );
         let (index, _field) = build(
             options,
             vec![
@@ -726,9 +810,12 @@ mod shape_tests {
         fn check_equivalence(docs: Vec<TestDoc>) {
             // json field with rules.
             let options = JsonObjectOptions::from(TEXT | FAST)
-                .add_dynamic_rule("*_str", JsonLeafType::text("raw"))
-                .add_dynamic_rule("*_int", JsonLeafType::I64)
-                .add_dynamic_rule("*_date", JsonLeafType::Date)
+                .add_dynamic_rule(
+                    JsonPathPattern::leaf_match("*_str"),
+                    JsonLeafType::text("raw"),
+                )
+                .add_dynamic_rule(JsonPathPattern::leaf_match("*_int"), JsonLeafType::I64)
+                .add_dynamic_rule(JsonPathPattern::leaf_match("*_date"), JsonLeafType::Date)
                 .set_dynamic_fallback(JsonLeafType::text("default"));
             let (json_index, json_field) =
                 build(options, docs.iter().map(|doc| obj(json_doc(doc))).collect());

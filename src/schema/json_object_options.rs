@@ -2,7 +2,7 @@ use std::ops::BitOr;
 
 use serde::{Deserialize, Serialize};
 
-use super::json_dynamic::{JsonDynamicMapping, JsonLeafType};
+use super::json_dynamic::{JsonDynamicMapping, JsonLeafType, JsonPathPattern};
 use super::text_options::{merge_fast_field_options, FastFieldTextOptions};
 use crate::schema::flags::{FastFlag, SchemaFlagList, StoredFlag};
 use crate::schema::{IndexRecordOption, TextFieldIndexing, TextOptions};
@@ -165,31 +165,48 @@ impl JsonObjectOptions {
         self
     }
 
-    /// Adds a rule forcing json leaves whose dotted path matches `glob` to be
-    /// indexed (and recorded in fast fields) as `leaf_type`.
+    /// Adds a rule forcing json leaves matching `pattern` to be indexed (and recorded in fast
+    /// fields) as `leaf_type`.
     ///
-    /// `*` matches any sequence of characters, including `.`. Rules are evaluated in order,
-    /// the first matching rule wins. Values that cannot be coerced to `leaf_type` are not
-    /// indexed (they are still stored if the field is stored).
+    /// See [`JsonPathPattern`] for the pattern syntax: patterns match either the leaf name or
+    /// the full dotted path, as simple `*` patterns or regular expressions. Rules are evaluated
+    /// in order, the first matching rule wins. Values that cannot be coerced to `leaf_type` are
+    /// not indexed (they are still stored if the field is stored).
     ///
     /// Rules apply to the inverted index and to fast fields: the json field itself still needs
     /// to be indexed (e.g. `TEXT`) and/or fast for them to have an effect. The query parser
     /// uses the rules to build queries with the right type and tokenizer.
     ///
     /// ```rust
-    /// use tantivy::schema::{JsonLeafType, JsonObjectOptions, STORED, TEXT};
+    /// use tantivy::schema::{JsonLeafType, JsonObjectOptions, JsonPathPattern, STORED, TEXT};
     /// let opts = JsonObjectOptions::from(STORED | TEXT)
-    ///     .add_dynamic_rule("*_str", JsonLeafType::text("raw"))
-    ///     .add_dynamic_rule("*_date", JsonLeafType::Date)
-    ///     .add_dynamic_rule("*_int", JsonLeafType::I64)
+    ///     .add_dynamic_rule(JsonPathPattern::leaf_match("*_str"), JsonLeafType::text("raw"))
+    ///     .add_dynamic_rule(JsonPathPattern::leaf_match("*_date"), JsonLeafType::Date)
+    ///     .add_dynamic_rule(JsonPathPattern::path_regex(r"metrics\..*_int"), JsonLeafType::I64)
     ///     .set_dynamic_fallback(JsonLeafType::text("default"));
     /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pattern` is an invalid regular expression. See
+    /// [`JsonObjectOptions::try_add_dynamic_rule`] for a fallible version.
     #[must_use]
-    pub fn add_dynamic_rule(mut self, glob: &str, leaf_type: JsonLeafType) -> Self {
+    pub fn add_dynamic_rule(self, pattern: JsonPathPattern, leaf_type: JsonLeafType) -> Self {
+        self.try_add_dynamic_rule(pattern, leaf_type)
+            .unwrap_or_else(|err| panic!("invalid json dynamic rule pattern: {err}"))
+    }
+
+    /// Same as [`JsonObjectOptions::add_dynamic_rule`], but returns an error if `pattern` is an
+    /// invalid regular expression.
+    pub fn try_add_dynamic_rule(
+        mut self,
+        pattern: JsonPathPattern,
+        leaf_type: JsonLeafType,
+    ) -> Result<Self, regex::Error> {
         self.dynamic
             .get_or_insert_with(JsonDynamicMapping::default)
-            .add_rule(glob, leaf_type);
-        self
+            .add_rule(pattern, leaf_type)?;
+        Ok(self)
     }
 
     /// Sets the type used for json leaves that do not match any dynamic rule.

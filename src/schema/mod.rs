@@ -149,7 +149,7 @@ pub use self::flags::{COERCE, FAST, INDEXED, STORED};
 pub use self::index_record_option::IndexRecordOption;
 pub use self::ip_options::{IntoIpv6Addr, IpAddrOptions};
 pub use self::json_dynamic::{
-    JsonDynamicMapping, JsonDynamicRule, JsonLeafType, JsonPathGlob, ResolvedLeaf,
+    JsonDynamicMapping, JsonDynamicRule, JsonLeafType, JsonPathPattern, ResolvedLeaf,
 };
 pub use self::json_object_options::JsonObjectOptions;
 pub use self::named_field_document::NamedFieldDocument;

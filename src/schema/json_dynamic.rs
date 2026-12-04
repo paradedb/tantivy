@@ -5,18 +5,17 @@
 //! makes it possible to force the type (and the tokenizer for text) of the leaves of a json
 //! object, depending on their path.
 //!
-//! Rules are expressed as globs over the full dotted json path (e.g. `*_date`, `user.*.id`).
-//! `*` matches any sequence of characters, including `.`. The first matching rule wins.
+//! Rules select leaves with a [`JsonPathPattern`]: a simple `*` pattern or a regular expression,
+//! over either the leaf name (e.g. `*_date`) or the full dotted path (e.g. `user.*.id`), as in
+//! Elasticsearch dynamic templates. The first matching rule wins.
 //! Leaves that do not match any rule use the fallback type, or, if no fallback is configured,
 //! the default json behavior (the type is inferred from the value).
 //!
 //! Values that cannot be coerced into their target type are not indexed (they are still stored
 //! if the field is stored).
 
-use std::fmt;
-
 use common::json_path_writer::JSON_PATH_SEGMENT_SEP;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 use crate::schema::{IndexRecordOption, TextFieldIndexing, Type};
 
@@ -89,93 +88,219 @@ impl JsonLeafType {
     }
 }
 
-/// A glob over a json path.
+/// Pattern selecting the json leaves a [`JsonDynamicRule`] applies to.
 ///
-/// `*` matches any sequence of characters (including path separators),
-/// `.` matches a path separator (or a literal dot in a key).
-#[derive(Clone)]
-pub struct JsonPathGlob {
-    glob: String,
-    regex: regex::Regex,
+/// Mirrors Elasticsearch dynamic templates:
+/// - `Leaf*` variants match the leaf name only (the last key of the path), like `match`.
+/// - `Path*` variants match the full dotted path (e.g. `user.address.city`), like `path_match`.
+/// - `*Match` variants are simple patterns: `*` matches any sequence of characters (including `.`
+///   for path patterns), everything else is literal.
+/// - `*Regex` variants are regular expressions, which must match the whole leaf name / path (they
+///   are implicitly anchored), like `match_pattern: regex`.
+///
+/// Since object keys may contain literal dots (when `expand_dots` is disabled), path patterns
+/// do not distinguish a `.` within a key from a path separator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JsonPathPattern {
+    /// Simple pattern over the full dotted path, e.g. `user.*.id`.
+    PathMatch(String),
+    /// Regular expression over the full dotted path, e.g. `user\.[a-z]+\.id`.
+    PathRegex(String),
+    /// Simple pattern over the leaf name, e.g. `*_id`.
+    LeafMatch(String),
+    /// Regular expression over the leaf name, e.g. `.*_(id|key)`.
+    LeafRegex(String),
 }
 
-impl JsonPathGlob {
-    /// Compiles a glob.
-    pub fn new(glob: &str) -> JsonPathGlob {
-        let sep = regex::escape(&(JSON_PATH_SEGMENT_SEP as char).to_string());
-        let mut pattern = String::from("(?s)^");
-        let mut literal = String::new();
-        let flush = |literal: &mut String, pattern: &mut String| {
-            pattern.push_str(&regex::escape(literal));
-            literal.clear();
-        };
-        for ch in glob.chars() {
-            match ch {
-                '*' => {
-                    flush(&mut literal, &mut pattern);
-                    pattern.push_str(".*");
-                }
-                '.' => {
-                    flush(&mut literal, &mut pattern);
-                    pattern.push_str(&format!("(?:{sep}|\\.)"));
-                }
-                _ => literal.push(ch),
-            }
-        }
-        flush(&mut literal, &mut pattern);
-        pattern.push('$');
-        let regex = regex::Regex::new(&pattern).expect("escaped glob should be a valid regex");
-        JsonPathGlob {
-            glob: glob.to_string(),
-            regex,
+impl JsonPathPattern {
+    /// Simple pattern over the full dotted path.
+    pub fn path_match(pattern: &str) -> JsonPathPattern {
+        JsonPathPattern::PathMatch(pattern.to_string())
+    }
+
+    /// Regular expression over the full dotted path.
+    pub fn path_regex(regex: &str) -> JsonPathPattern {
+        JsonPathPattern::PathRegex(regex.to_string())
+    }
+
+    /// Simple pattern over the leaf name.
+    pub fn leaf_match(pattern: &str) -> JsonPathPattern {
+        JsonPathPattern::LeafMatch(pattern.to_string())
+    }
+
+    /// Regular expression over the leaf name.
+    pub fn leaf_regex(regex: &str) -> JsonPathPattern {
+        JsonPathPattern::LeafRegex(regex.to_string())
+    }
+
+    /// The pattern source.
+    pub fn as_str(&self) -> &str {
+        match self {
+            JsonPathPattern::PathMatch(pattern)
+            | JsonPathPattern::PathRegex(pattern)
+            | JsonPathPattern::LeafMatch(pattern)
+            | JsonPathPattern::LeafRegex(pattern) => pattern,
         }
     }
 
-    /// The glob source.
-    pub fn as_str(&self) -> &str {
-        &self.glob
+    fn compile(&self) -> Result<CompiledPattern, regex::Error> {
+        let sep = JSON_PATH_SEGMENT_SEP as char;
+        let (regex, target) = match self {
+            JsonPathPattern::PathMatch(pattern) => {
+                // `.` matches a path separator or a literal dot in a key.
+                let dot = format!("(?:{}|\\.)", regex::escape(&sep.to_string()));
+                (
+                    simple_pattern_to_regex(pattern, Some(&dot)),
+                    MatchTarget::InternalPath,
+                )
+            }
+            JsonPathPattern::LeafMatch(pattern) => {
+                (simple_pattern_to_regex(pattern, None), MatchTarget::Leaf)
+            }
+            JsonPathPattern::PathRegex(regex) => (anchored(regex), MatchTarget::DottedPath),
+            JsonPathPattern::LeafRegex(regex) => (anchored(regex), MatchTarget::Leaf),
+        };
+        Ok(CompiledPattern {
+            regex: regex::Regex::new(&regex)?,
+            target,
+        })
+    }
+}
+
+fn anchored(regex: &str) -> String {
+    format!("^(?:{regex})$")
+}
+
+/// Converts a simple pattern (`*` wildcards) to an anchored regex. If `dot` is set, `.` is
+/// replaced by it.
+fn simple_pattern_to_regex(pattern: &str, dot: Option<&str>) -> String {
+    let mut regex = String::from("(?s)^");
+    let mut literal = String::new();
+    for ch in pattern.chars() {
+        let replacement = match (ch, dot) {
+            ('*', _) => ".*",
+            ('.', Some(dot)) => dot,
+            _ => {
+                literal.push(ch);
+                continue;
+            }
+        };
+        regex.push_str(&regex::escape(&literal));
+        literal.clear();
+        regex.push_str(replacement);
+    }
+    regex.push_str(&regex::escape(&literal));
+    regex.push('$');
+    regex
+}
+
+/// What a compiled pattern is matched against.
+#[derive(Clone, Copy, Debug)]
+enum MatchTarget {
+    /// The internal path, segments separated by `JSON_PATH_SEGMENT_SEP`.
+    InternalPath,
+    /// The path with segments separated by `.`.
+    DottedPath,
+    /// The last segment of the path.
+    Leaf,
+}
+
+#[derive(Clone, Debug)]
+struct CompiledPattern {
+    regex: regex::Regex,
+    target: MatchTarget,
+}
+
+impl CompiledPattern {
+    fn is_match(&self, internal_json_path: &str) -> bool {
+        let sep = JSON_PATH_SEGMENT_SEP as char;
+        match self.target {
+            MatchTarget::InternalPath => self.regex.is_match(internal_json_path),
+            MatchTarget::DottedPath => {
+                if internal_json_path.contains(sep) {
+                    self.regex.is_match(&internal_json_path.replace(sep, "."))
+                } else {
+                    self.regex.is_match(internal_json_path)
+                }
+            }
+            MatchTarget::Leaf => {
+                let leaf = internal_json_path.rsplit(sep).next().unwrap_or("");
+                self.regex.is_match(leaf)
+            }
+        }
+    }
+}
+
+/// A rule mapping json leaves matching a [`JsonPathPattern`] to a leaf type.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "JsonDynamicRuleRepr", into = "JsonDynamicRuleRepr")]
+pub struct JsonDynamicRule {
+    pattern: JsonPathPattern,
+    leaf_type: JsonLeafType,
+    compiled: CompiledPattern,
+}
+
+#[derive(Serialize, Deserialize)]
+struct JsonDynamicRuleRepr {
+    #[serde(flatten)]
+    pattern: JsonPathPattern,
+    #[serde(flatten)]
+    leaf_type: JsonLeafType,
+}
+
+impl TryFrom<JsonDynamicRuleRepr> for JsonDynamicRule {
+    type Error = regex::Error;
+
+    fn try_from(repr: JsonDynamicRuleRepr) -> Result<Self, Self::Error> {
+        JsonDynamicRule::new(repr.pattern, repr.leaf_type)
+    }
+}
+
+impl From<JsonDynamicRule> for JsonDynamicRuleRepr {
+    fn from(rule: JsonDynamicRule) -> Self {
+        JsonDynamicRuleRepr {
+            pattern: rule.pattern,
+            leaf_type: rule.leaf_type,
+        }
+    }
+}
+
+impl PartialEq for JsonDynamicRule {
+    fn eq(&self, other: &Self) -> bool {
+        self.pattern == other.pattern && self.leaf_type == other.leaf_type
+    }
+}
+
+impl JsonDynamicRule {
+    /// Creates a rule. Fails if the pattern is an invalid regular expression.
+    pub fn new(
+        pattern: JsonPathPattern,
+        leaf_type: JsonLeafType,
+    ) -> Result<JsonDynamicRule, regex::Error> {
+        let compiled = pattern.compile()?;
+        Ok(JsonDynamicRule {
+            pattern,
+            leaf_type,
+            compiled,
+        })
+    }
+
+    /// The pattern selecting the leaves this rule applies to.
+    pub fn pattern(&self) -> &JsonPathPattern {
+        &self.pattern
+    }
+
+    /// Type used for matching leaves.
+    pub fn leaf_type(&self) -> &JsonLeafType {
+        &self.leaf_type
     }
 
     /// Returns true if the internal json path (segments separated by
-    /// `JSON_PATH_SEGMENT_SEP`) matches the glob.
+    /// `JSON_PATH_SEGMENT_SEP`) matches the rule pattern.
     pub fn is_match(&self, internal_json_path: &str) -> bool {
-        self.regex.is_match(internal_json_path)
+        self.compiled.is_match(internal_json_path)
     }
-}
-
-impl PartialEq for JsonPathGlob {
-    fn eq(&self, other: &Self) -> bool {
-        self.glob == other.glob
-    }
-}
-
-impl fmt::Debug for JsonPathGlob {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "JsonPathGlob({:?})", self.glob)
-    }
-}
-
-impl Serialize for JsonPathGlob {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.glob)
-    }
-}
-
-impl<'de> Deserialize<'de> for JsonPathGlob {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let glob = String::deserialize(deserializer)?;
-        Ok(JsonPathGlob::new(&glob))
-    }
-}
-
-/// A rule mapping json paths matching a glob to a leaf type.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct JsonDynamicRule {
-    /// Glob over the dotted json path.
-    pub path: JsonPathGlob,
-    /// Type used for matching leaves.
-    #[serde(flatten)]
-    pub leaf_type: JsonLeafType,
 }
 
 /// Result of resolving a json path against a [`JsonDynamicMapping`].
@@ -202,11 +327,15 @@ pub struct JsonDynamicMapping {
 
 impl JsonDynamicMapping {
     /// Appends a rule. Rules are evaluated in order.
-    pub fn add_rule(&mut self, glob: &str, leaf_type: JsonLeafType) {
-        self.rules.push(JsonDynamicRule {
-            path: JsonPathGlob::new(glob),
-            leaf_type,
-        });
+    ///
+    /// Fails if the pattern is an invalid regular expression.
+    pub fn add_rule(
+        &mut self,
+        pattern: JsonPathPattern,
+        leaf_type: JsonLeafType,
+    ) -> Result<(), regex::Error> {
+        self.rules.push(JsonDynamicRule::new(pattern, leaf_type)?);
+        Ok(())
     }
 
     /// Sets the fallback type.
@@ -229,7 +358,7 @@ impl JsonDynamicMapping {
         if let Some(idx) = self
             .rules
             .iter()
-            .position(|rule| rule.path.is_match(internal_json_path))
+            .position(|rule| rule.is_match(internal_json_path))
         {
             return ResolvedLeaf::Rule(idx);
         }
@@ -279,32 +408,101 @@ mod tests {
         path.replace('.', &(JSON_PATH_SEGMENT_SEP as char).to_string())
     }
 
-    #[test]
-    fn test_glob_matching() {
-        let glob = JsonPathGlob::new("*_str");
-        assert!(glob.is_match("my_value_str"));
-        assert!(glob.is_match(&internal("a.b.my_value_str")));
-        assert!(!glob.is_match("my_value_str2"));
-        assert!(!glob.is_match("my_value_int"));
+    fn make_rule(pattern: JsonPathPattern) -> JsonDynamicRule {
+        JsonDynamicRule::new(pattern, JsonLeafType::I64).unwrap()
+    }
 
-        let glob = JsonPathGlob::new("user.*.id");
-        assert!(glob.is_match(&internal("user.a.id")));
-        assert!(glob.is_match(&internal("user.a.b.id")));
+    #[test]
+    fn test_path_match() {
+        let rule = make_rule(JsonPathPattern::path_match("*_str"));
+        assert!(rule.is_match("my_value_str"));
+        assert!(rule.is_match(&internal("a.b.my_value_str")));
+        assert!(!rule.is_match("my_value_str2"));
+        assert!(!rule.is_match("my_value_int"));
+
+        let rule = make_rule(JsonPathPattern::path_match("user.*.id"));
+        assert!(rule.is_match(&internal("user.a.id")));
+        assert!(rule.is_match(&internal("user.a.b.id")));
         // literal dot in key (expand dots disabled)
-        assert!(glob.is_match("user.a.id"));
-        assert!(!glob.is_match(&internal("user.id")));
+        assert!(rule.is_match("user.a.id"));
+        assert!(!rule.is_match(&internal("user.id")));
+
+        // the path is anchored at the root
+        let rule = make_rule(JsonPathPattern::path_match("id"));
+        assert!(rule.is_match("id"));
+        assert!(!rule.is_match(&internal("user.id")));
 
         // regex special chars are escaped
-        let glob = JsonPathGlob::new("a+b(c)");
-        assert!(glob.is_match("a+b(c)"));
-        assert!(!glob.is_match("aab(c)"));
+        let rule = make_rule(JsonPathPattern::path_match("a+b(c)"));
+        assert!(rule.is_match("a+b(c)"));
+        assert!(!rule.is_match("aab(c)"));
+    }
+
+    #[test]
+    fn test_leaf_match() {
+        let rule = make_rule(JsonPathPattern::leaf_match("id"));
+        assert!(rule.is_match("id"));
+        assert!(rule.is_match(&internal("user.id")));
+        assert!(rule.is_match(&internal("a.b.id")));
+        assert!(!rule.is_match(&internal("id.x")));
+
+        let rule = make_rule(JsonPathPattern::leaf_match("*_str"));
+        assert!(rule.is_match(&internal("a.b.my_value_str")));
+        assert!(!rule.is_match(&internal("a_str.b")));
+
+        // `.` is literal: it only matches a dot within a key
+        let rule = make_rule(JsonPathPattern::leaf_match("a.b"));
+        assert!(rule.is_match("a.b"));
+        assert!(rule.is_match(&format!("x{}a.b", JSON_PATH_SEGMENT_SEP as char)));
+        assert!(!rule.is_match(&internal("a.b")));
+        assert!(!rule.is_match("axb"));
+    }
+
+    #[test]
+    fn test_path_regex() {
+        let rule = make_rule(JsonPathPattern::path_regex(r"user\.[a-z]+\.id"));
+        assert!(rule.is_match(&internal("user.a.id")));
+        // anchored
+        assert!(!rule.is_match(&internal("xuser.a.id")));
+        assert!(!rule.is_match(&internal("user.a.id2")));
+        assert!(!rule.is_match(&internal("user.a.b.id")));
+        // alternation is anchored as a whole
+        let rule = make_rule(JsonPathPattern::path_regex("a|b"));
+        assert!(rule.is_match("a"));
+        assert!(!rule.is_match("ab"));
+    }
+
+    #[test]
+    fn test_leaf_regex() {
+        let rule = make_rule(JsonPathPattern::leaf_regex(".*_(id|key)"));
+        assert!(rule.is_match(&internal("a.user_id")));
+        assert!(rule.is_match("api_key"));
+        assert!(!rule.is_match(&internal("user_id.x")));
+        assert!(!rule.is_match("user_ids"));
+    }
+
+    #[test]
+    fn test_invalid_regex() {
+        assert!(JsonDynamicRule::new(JsonPathPattern::leaf_regex("("), JsonLeafType::I64).is_err());
+        let mut mapping = JsonDynamicMapping::default();
+        assert!(mapping
+            .add_rule(JsonPathPattern::path_regex("a["), JsonLeafType::I64)
+            .is_err());
+        let res: Result<JsonDynamicMapping, _> = serde_json::from_value(
+            serde_json::json!({"rules": [{"leaf_regex": "(", "type": "i64"}]}),
+        );
+        assert!(res.is_err());
     }
 
     #[test]
     fn test_first_match_wins_and_fallback() {
         let mut mapping = JsonDynamicMapping::default();
-        mapping.add_rule("*_int", JsonLeafType::I64);
-        mapping.add_rule("special_*", JsonLeafType::Date);
+        mapping
+            .add_rule(JsonPathPattern::leaf_match("*_int"), JsonLeafType::I64)
+            .unwrap();
+        mapping
+            .add_rule(JsonPathPattern::leaf_match("special_*"), JsonLeafType::Date)
+            .unwrap();
         assert_eq!(mapping.resolve("special_int"), ResolvedLeaf::Rule(0));
         assert_eq!(mapping.resolve("special_x"), ResolvedLeaf::Rule(1));
         assert_eq!(mapping.resolve("other"), ResolvedLeaf::Inferred);
@@ -319,16 +517,31 @@ mod tests {
     #[test]
     fn test_serde_round_trip() {
         let mut mapping = JsonDynamicMapping::default();
-        mapping.add_rule("*_str", JsonLeafType::text("raw"));
-        mapping.add_rule("*_date", JsonLeafType::Date);
+        mapping
+            .add_rule(
+                JsonPathPattern::leaf_match("*_str"),
+                JsonLeafType::text("raw"),
+            )
+            .unwrap();
+        mapping
+            .add_rule(JsonPathPattern::path_match("*_date"), JsonLeafType::Date)
+            .unwrap();
+        mapping
+            .add_rule(JsonPathPattern::leaf_regex(".*_id"), JsonLeafType::U64)
+            .unwrap();
+        mapping
+            .add_rule(JsonPathPattern::path_regex(r"a\.b"), JsonLeafType::Bool)
+            .unwrap();
         mapping.set_fallback(Some(JsonLeafType::I64));
         let json = serde_json::to_value(&mapping).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
                 "rules": [
-                    {"path": "*_str", "type": "text", "indexing": {"record": "position", "fieldnorms": true, "tokenizer": "raw"}},
-                    {"path": "*_date", "type": "date"},
+                    {"leaf_match": "*_str", "type": "text", "indexing": {"record": "position", "fieldnorms": true, "tokenizer": "raw"}},
+                    {"path_match": "*_date", "type": "date"},
+                    {"leaf_regex": ".*_id", "type": "u64"},
+                    {"path_regex": "a\\.b", "type": "bool"},
                 ],
                 "fallback": {"type": "i64"}
             })
@@ -336,5 +549,7 @@ mod tests {
         let deser: JsonDynamicMapping = serde_json::from_value(json).unwrap();
         assert_eq!(deser, mapping);
         assert_eq!(deser.resolve("x_date"), ResolvedLeaf::Rule(1));
+        assert_eq!(deser.resolve(&internal("x.user_id")), ResolvedLeaf::Rule(2));
+        assert_eq!(deser.resolve(&internal("a.b")), ResolvedLeaf::Rule(3));
     }
 }
