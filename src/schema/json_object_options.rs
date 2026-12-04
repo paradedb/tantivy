@@ -2,9 +2,10 @@ use std::ops::BitOr;
 
 use serde::{Deserialize, Serialize};
 
+use super::json_dynamic::{JsonDynamicMapping, JsonLeafType};
 use super::text_options::{merge_fast_field_options, FastFieldTextOptions};
 use crate::schema::flags::{FastFlag, SchemaFlagList, StoredFlag};
-use crate::schema::{TextFieldIndexing, TextOptions};
+use crate::schema::{IndexRecordOption, TextFieldIndexing, TextOptions};
 
 /// The `JsonObjectOptions` make it possible to
 /// configure how a json object field should be indexed and stored.
@@ -44,6 +45,10 @@ pub struct JsonObjectOptions {
     /// `root.child.with.dot:hello`
     #[serde(default)]
     expand_dots_enabled: bool,
+    /// Optional rules forcing the type of json leaves depending on their path.
+    /// See [`JsonDynamicMapping`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dynamic: Option<JsonDynamicMapping>,
 }
 
 impl JsonObjectOptions {
@@ -159,6 +164,70 @@ impl JsonObjectOptions {
         self.indexing = Some(indexing);
         self
     }
+
+    /// Adds a rule forcing json leaves whose dotted path matches `glob` to be
+    /// indexed (and recorded in fast fields) as `leaf_type`.
+    ///
+    /// `*` matches any sequence of characters, including `.`. Rules are evaluated in order,
+    /// the first matching rule wins. Values that cannot be coerced to `leaf_type` are not
+    /// indexed (they are still stored if the field is stored).
+    ///
+    /// Rules apply to the inverted index and to fast fields: the json field itself still needs
+    /// to be indexed (e.g. `TEXT`) and/or fast for them to have an effect. The query parser
+    /// uses the rules to build queries with the right type and tokenizer.
+    ///
+    /// ```rust
+    /// use tantivy::schema::{JsonLeafType, JsonObjectOptions, STORED, TEXT};
+    /// let opts = JsonObjectOptions::from(STORED | TEXT)
+    ///     .add_dynamic_rule("*_str", JsonLeafType::text("raw"))
+    ///     .add_dynamic_rule("*_date", JsonLeafType::Date)
+    ///     .add_dynamic_rule("*_int", JsonLeafType::I64)
+    ///     .set_dynamic_fallback(JsonLeafType::text("default"));
+    /// ```
+    #[must_use]
+    pub fn add_dynamic_rule(mut self, glob: &str, leaf_type: JsonLeafType) -> Self {
+        self.dynamic
+            .get_or_insert_with(JsonDynamicMapping::default)
+            .add_rule(glob, leaf_type);
+        self
+    }
+
+    /// Sets the type used for json leaves that do not match any dynamic rule.
+    ///
+    /// Without a fallback, the type of these leaves is inferred from their value.
+    #[must_use]
+    pub fn set_dynamic_fallback(mut self, leaf_type: JsonLeafType) -> Self {
+        self.dynamic
+            .get_or_insert_with(JsonDynamicMapping::default)
+            .set_fallback(Some(leaf_type));
+        self
+    }
+
+    /// Sets the whole dynamic mapping.
+    #[must_use]
+    pub fn set_dynamic_mapping(mut self, mapping: JsonDynamicMapping) -> Self {
+        self.dynamic = Some(mapping);
+        self
+    }
+
+    /// Returns the dynamic mapping, if any.
+    #[inline]
+    pub fn get_dynamic_mapping(&self) -> Option<&JsonDynamicMapping> {
+        self.dynamic.as_ref()
+    }
+
+    /// Returns the index record option of the postings of this field: the max over the field
+    /// indexing options and the text dynamic rules.
+    ///
+    /// Returns `None` if the field is not indexed.
+    pub(crate) fn max_index_record_option(&self) -> Option<IndexRecordOption> {
+        let field_option = self.indexing.as_ref()?.index_option();
+        let rules_option = self
+            .dynamic
+            .as_ref()
+            .and_then(|mapping| mapping.max_text_index_option());
+        Some(rules_option.map_or(field_option, |rules_option| field_option.max(rules_option)))
+    }
 }
 
 impl From<StoredFlag> for JsonObjectOptions {
@@ -168,6 +237,7 @@ impl From<StoredFlag> for JsonObjectOptions {
             indexing: None,
             fast: None,
             expand_dots_enabled: false,
+            dynamic: None,
         }
     }
 }
@@ -179,6 +249,7 @@ impl From<FastFlag> for JsonObjectOptions {
             indexing: None,
             fast: Some(FastFieldTextOptions::default()),
             expand_dots_enabled: false,
+            dynamic: None,
         }
     }
 }
@@ -199,6 +270,7 @@ impl<T: Into<JsonObjectOptions>> BitOr<T> for JsonObjectOptions {
             stored: self.stored | other.stored,
             fast: merge_fast_field_options(self.fast, other.fast),
             expand_dots_enabled: self.expand_dots_enabled | other.expand_dots_enabled,
+            dynamic: self.dynamic.or(other.dynamic),
         }
     }
 }
@@ -221,6 +293,7 @@ impl From<TextOptions> for JsonObjectOptions {
             indexing: text_options.get_indexing_options().cloned(),
             fast: text_options.fast,
             expand_dots_enabled: false,
+            dynamic: None,
         }
     }
 }
