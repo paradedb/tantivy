@@ -126,6 +126,7 @@ mod field;
 mod flags;
 mod index_record_option;
 mod ip_options;
+mod json_dynamic;
 mod json_object_options;
 mod named_field_document;
 mod numeric_options;
@@ -147,6 +148,9 @@ pub use self::field_type::{FieldType, Type};
 pub use self::flags::{COERCE, FAST, INDEXED, STORED};
 pub use self::index_record_option::IndexRecordOption;
 pub use self::ip_options::{IntoIpv6Addr, IpAddrOptions};
+pub use self::json_dynamic::{
+    JsonDynamicMapping, JsonDynamicRule, JsonLeafType, JsonPathPattern, ResolvedLeaf,
+};
 pub use self::json_object_options::JsonObjectOptions;
 pub use self::named_field_document::NamedFieldDocument;
 pub use self::numeric_options::NumericOptions;

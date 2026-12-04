@@ -22,7 +22,7 @@ use crate::fieldnorm::{FieldNormReader, FieldNormReaders, FieldNormsSerializer, 
 use crate::index::{Segment, SegmentComponent, SegmentReader};
 use crate::indexer::doc_id_mapping::{DocIdMapping, SegmentDocIdMapping};
 use crate::indexer::indexing_term::IndexingTerm;
-use crate::json_utils::{index_json_value, IndexingPositionsPerPath};
+use crate::json_utils::{index_json_value, IndexingPositionsPerPath, JsonDynamicIndexing};
 use crate::plugin::{
     MergePhase, PluginMergeContext, PluginWriter, PluginWriterContext, SegmentPlugin,
 };
@@ -155,6 +155,8 @@ pub struct InvertedIndexPluginWriter {
     schema: Schema,
     per_field_postings_writers: PerFieldPostingsWriter,
     per_field_text_analyzers: Vec<TextAnalyzer>,
+    /// For json fields with a dynamic mapping, the per-field dynamic indexing state.
+    per_field_json_dynamic: Vec<Option<JsonDynamicIndexing>>,
     fieldnorms_writer: FieldNormsWriter,
     term_buffer: IndexingTerm,
     json_path_writer: JsonPathWriter,
@@ -192,10 +194,33 @@ impl InvertedIndexPluginWriter {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
+        let per_field_json_dynamic = schema
+            .fields()
+            .map(|(_, field_entry)| {
+                let FieldType::JsonObject(json_options) = field_entry.field_type() else {
+                    return Ok(None);
+                };
+                let Some(mapping) = json_options.get_dynamic_mapping() else {
+                    return Ok(None);
+                };
+                JsonDynamicIndexing::new(mapping, |tokenizer_name| {
+                    tokenizer_manager.get(tokenizer_name).ok_or_else(|| {
+                        TantivyError::SchemaError(format!(
+                            "Error getting tokenizer {tokenizer_name:?} for json dynamic rule of \
+                             field: {}",
+                            field_entry.name()
+                        ))
+                    })
+                })
+                .map(Some)
+            })
+            .collect::<crate::Result<Vec<_>>>()?;
+
         let table_size = compute_initial_table_size(ctx.memory_budget_in_bytes)?;
         Ok(InvertedIndexPluginWriter {
             per_field_postings_writers: PerFieldPostingsWriter::for_schema(&schema),
             per_field_text_analyzers,
+            per_field_json_dynamic,
             fieldnorms_writer: FieldNormsWriter::for_schema(&schema),
             term_buffer: IndexingTerm::with_capacity(16),
             json_path_writer: JsonPathWriter::default(),
@@ -388,6 +413,7 @@ impl InvertedIndexPluginWriter {
                             postings_writer,
                             ctx,
                             &mut self.json_positions_per_path,
+                            self.per_field_json_dynamic[field.field_id() as usize].as_mut(),
                         );
                     }
                 }

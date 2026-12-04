@@ -54,8 +54,8 @@ fn posting_writer_from_field_entry(field_entry: &FieldEntry) -> Box<dyn Postings
         | FieldType::Facet(_)
         | FieldType::Vector(_) => Box::<SpecializedPostingsWriter<DocIdRecorder>>::default(),
         FieldType::JsonObject(ref json_object_options) => {
-            if let Some(text_indexing_option) = json_object_options.get_text_indexing_options() {
-                match text_indexing_option.index_option() {
+            if let Some(index_record_option) = json_object_options.max_index_record_option() {
+                match index_record_option {
                     IndexRecordOption::Basic => {
                         JsonPostingsWriter::<DocIdRecorder>::default().into()
                     }
