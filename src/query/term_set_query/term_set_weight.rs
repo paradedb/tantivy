@@ -23,10 +23,10 @@ use tantivy_fst::raw::CompiledAddr;
 use tantivy_fst::{Automaton, Map};
 
 use super::term_predicate::{
-    resolve_explicit_dict_ordinals, resolve_remaining_into_cache, stream_predicate_dict_ordinals,
-    BytesBatcher, CachedDictPredicateDocSet, DictEvalScratch, DictKeyProbe, ExactFastField,
-    ExactPostings, PredicateColumnDocSet, SegmentDictEntry, SegmentDictState, TermPredicate,
-    U64Batcher,
+    resolve_explicit_dict_ordinals_with_keys, resolve_remaining_into_cache,
+    stream_predicate_dict_ordinals, BytesBatcher, CachedDictPredicateDocSet, DictEvalScratch,
+    DictKeyProbe, ExactFastField, ExactPostings, PredicateColumnDocSet, SegmentDictEntry,
+    SegmentDictState, TermPredicate, U64Batcher,
 };
 use super::term_set_bitset::bitset_from_postings_scorer;
 use super::term_set_gallop::TermSetGallopDocSet;
@@ -647,17 +647,12 @@ impl TermSetWeight {
                         (ords, None)
                     }
                     SegmentDictState::Unpopulated => match &self.filter {
-                        KeyFilter::Terms(explicit) => {
-                            let ords = resolve_explicit_dict_ordinals(
-                                &bytes_col,
-                                ord_range,
-                                &explicit.terms_bytes,
-                            )?;
-                            let keys = (self.exact_postings == ExactPostings::Available
-                                && ords.len() <= bitset_key_cap)
-                                .then(|| explicit.terms_bytes.to_vec());
-                            (ords, keys)
-                        }
+                        KeyFilter::Terms(explicit) => resolve_explicit_dict_ordinals_with_keys(
+                            &bytes_col,
+                            ord_range,
+                            &explicit.terms_bytes,
+                            bitset_key_cap,
+                        )?,
                         KeyFilter::Predicate { predicate, .. } => stream_predicate_dict_ordinals(
                             &bytes_col,
                             ord_range,
@@ -686,8 +681,10 @@ impl TermSetWeight {
             && ords_arc.len() <= bitset_key_cap
         {
             match &self.filter {
-                KeyFilter::Terms(explicit) => Some(explicit.terms_bytes.to_vec()),
-                KeyFilter::Predicate { .. } => {
+                KeyFilter::Terms(explicit) if explicit.terms_bytes.len() == ords_arc.len() => {
+                    Some(explicit.terms_bytes.to_vec())
+                }
+                KeyFilter::Terms(_) | KeyFilter::Predicate { .. } => {
                     let matched_u64s: Vec<u64> =
                         matched_ords_iter(&ords_arc).map(u64::from).collect();
                     let mut keys = Vec::with_capacity(matched_u64s.len());

@@ -97,6 +97,92 @@ pub fn sort_and_dedupe_terms<K: AsRef<[u8]> + Ord>(terms: &mut Vec<K>) {
     terms.dedup();
 }
 
+/// Returns the smallest index `i >= start` such that `keys[i].as_ref() >= target`, or
+/// `keys.len()` if every key from `start` onward sorts strictly before `target`.
+///
+/// Uses exponential (galloping) search starting at `start` followed by binary search, paying
+/// `O(1)` when the next key is already `>= target` and `O(log d)` when skipping `d` absent keys.
+fn gallop_lower_bound<K: AsRef<[u8]>>(keys: &[K], start: usize, target: &[u8]) -> usize {
+    let len = keys.len();
+    if start >= len || keys[start].as_ref() >= target {
+        return start.min(len);
+    }
+    // Invariant: `keys[lo] < target`.
+    let mut lo = start;
+    let mut step = 1usize;
+    let hi = loop {
+        let probe = lo.saturating_add(step);
+        if probe >= len {
+            break len;
+        }
+        if keys[probe].as_ref() < target {
+            lo = probe;
+            step = step.saturating_mul(2);
+        } else {
+            break probe;
+        }
+    };
+    let slice = &keys[lo + 1..hi];
+    lo + 1 + slice.partition_point(|k| k.as_ref() < target)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingBlock {
+    Unresolved,
+    Resolved(Option<u64>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndBlock {
+    Unbounded,
+    Inclusive(u64),
+}
+
+impl EndBlock {
+    fn from_located(block_id: Option<u64>) -> Self {
+        match block_id {
+            Some(id) => Self::Inclusive(id),
+            None => Self::Unbounded,
+        }
+    }
+
+    fn as_located(self) -> Option<u64> {
+        match self {
+            Self::Inclusive(id) => Some(id),
+            Self::Unbounded => None,
+        }
+    }
+}
+
+enum ScanMode {
+    /// Lazily initialized on the first `next_with_ord` call.
+    Uninit,
+    /// Sequential block streaming from `next_block_id` through `end_block`, using a two-pointer
+    /// galloping merge per block with zero per-key FST lookups. Used when all keys land in a
+    /// single block or when `sorted_keys` is dense relative to `dict.num_terms()`.
+    Sequential {
+        next_block_id: u64,
+        end_block: EndBlock,
+    },
+    /// Sparse FST-routed block scan with single-key early exit and whole-block draining.
+    Indexed {
+        pending_block: PendingBlock,
+        /// Cached `locate_with_key` for `sorted_keys.last()` so the last key is never looked up
+        /// twice.
+        last_key_block: EndBlock,
+        last_exhausted_block: Option<u64>,
+    },
+    /// Exhausted or errored (fused).
+    Done,
+}
+
+struct ActiveBlock<TSSTable: SSTable> {
+    block_id: u64,
+    reader: DeltaReader<TSSTable::ValueReader>,
+    next_entry_ord: TermOrdinal,
+    entry_loaded: bool,
+}
+
 /// Iterator over batched dictionary lookups for sorted exact keys.
 ///
 /// Constructed via [`Dictionary::batch_term_info_exact`] (or driven with ordinals via
@@ -106,40 +192,25 @@ pub fn sort_and_dedupe_terms<K: AsRef<[u8]> + Ord>(terms: &mut Vec<K>) {
 /// errors during block decode propagate via `Err(_)`; the iterator is
 /// fused on error (returns `None` on all subsequent calls).
 ///
-/// Algorithm: walk the input cursor forward through `sorted_keys`. For
-/// each target, locate its block via the SSTable index; if that block is
-/// not currently loaded, open it (one decompression per touched block).
-/// Then advance the in-block delta reader forward, comparing each
-/// reconstructed entry key against the target:
+/// Algorithm:
 ///
-///   - equal       → emit `(input_cursor, value)`, consume the entry, advance the cursor;
-///   - less        → target sorts after; advance the reader and retry;
-///   - greater     → target is absent (the dict is sorted, we walked past it); advance the cursor
-///     but keep the entry (it may equal the next target).
-///
-/// If the block exhausts without finding the target, the target is
-/// absent in this block; advance the cursor (the next target may live
-/// in a different block).
+/// - When `sorted_keys` has at most one key, locate and decode up to that key directly.
+/// - Otherwise, locate the first and last keys' blocks (`<= 2` FST lookups). If all keys fall in
+///   the same block or `sorted_keys.len() * 2 >= dict.num_terms()`, stream blocks sequentially
+///   through that range without further FST lookups, running a two-pointer galloping merge inside
+///   each block.
+/// - For sparser multi-block batches, route blocks via the FST: single-key blocks stop early via
+///   `decode_up_to_key`, while multi-key blocks are drained completely in a single forward pass
+///   with galloping skips over absent key gaps and zero per-key FST lookups within the block.
 ///
 /// [`Dictionary::batch_term_info_exact`]: crate::Dictionary::batch_term_info_exact
 pub struct BatchedTermInfoIter<'a, K: AsRef<[u8]>, TSSTable: SSTable> {
     dict: &'a Dictionary<TSSTable>,
     sorted_keys: SortedTermSlice<'a, K>,
     input_cursor: usize,
-    current_block_addr: Option<BlockAddr>,
-    // The lookahead can also establish that the next key is past the dictionary end.
-    next_block_addr: Option<Option<BlockAddr>>,
-    delta_reader: Option<DeltaReader<TSSTable::ValueReader>>,
-    current_entry_key: Vec<u8>,
-    next_entry_ord: TermOrdinal,
-    entry_loaded: bool,
-    /// Set when the current block's `DeltaReader` returned `Ok(false)`
-    /// (exhausted). Any subsequent input target that maps to the same
-    /// block is guaranteed absent and is short-circuited without
-    /// re-entering the inner walker, which would otherwise pay another
-    /// `advance() -> Ok(false)` per target. Reset on block transition.
-    block_exhausted: bool,
-    errored: bool,
+    mode: ScanMode,
+    active_block: Option<ActiveBlock<TSSTable>>,
+    entry_key: Vec<u8>,
 }
 
 impl<'a, K: AsRef<[u8]>, TSSTable: SSTable> BatchedTermInfoIter<'a, K, TSSTable> {
@@ -148,164 +219,369 @@ impl<'a, K: AsRef<[u8]>, TSSTable: SSTable> BatchedTermInfoIter<'a, K, TSSTable>
             dict,
             sorted_keys,
             input_cursor: 0,
-            current_block_addr: None,
-            next_block_addr: None,
-            delta_reader: None,
-            current_entry_key: Vec::new(),
-            next_entry_ord: 0,
-            entry_loaded: false,
-            block_exhausted: false,
-            errored: false,
+            mode: ScanMode::Uninit,
+            active_block: None,
+            entry_key: Vec::new(),
         }
+    }
+
+    fn locate_key_at(&self, idx: usize, last_key_block: EndBlock) -> io::Result<Option<u64>> {
+        if idx + 1 == self.sorted_keys.len() {
+            return Ok(last_key_block.as_located());
+        }
+        self.dict
+            .sstable_index
+            .locate_with_key(self.sorted_keys.as_slice()[idx].as_ref())
+    }
+
+    /// Advances `self.input_cursor` past every remaining key that still maps to the
+    /// already-exhausted block `exhausted_id` (possible when the block index padded
+    /// `last_key_or_greater` into a gap after the block's actual last term).
+    ///
+    /// Returns the located block ID of the new `self.input_cursor`, or `Ok(None)` when every
+    /// remaining key is absent (either still in `exhausted_id` or past the dictionary end).
+    fn skip_exhausted_block_gap(
+        &mut self,
+        exhausted_id: u64,
+        last_key_block: EndBlock,
+    ) -> io::Result<Option<u64>> {
+        if last_key_block == EndBlock::Inclusive(exhausted_id) {
+            return Ok(None);
+        }
+        let len = self.sorted_keys.len();
+        // Invariant: `lo` maps to `Some(exhausted_id)`.
+        let mut lo = self.input_cursor;
+        let mut step = 1usize;
+        let (mut hi, mut hi_block) = loop {
+            let probe = lo.saturating_add(step).min(len - 1);
+            let block = self.locate_key_at(probe, last_key_block)?;
+            if block == Some(exhausted_id) {
+                lo = probe;
+                if probe == len - 1 {
+                    return Ok(None);
+                }
+                step = step.saturating_mul(2);
+            } else {
+                break (probe, block);
+            }
+        };
+        // Binary search invariant: `lo` maps to `Some(exhausted_id)`,
+        // `hi` maps to `hi_block != Some(exhausted_id)`.
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            let block = self.locate_key_at(mid, last_key_block)?;
+            if block == Some(exhausted_id) {
+                lo = mid;
+            } else {
+                hi = mid;
+                hi_block = block;
+            }
+        }
+        self.input_cursor = hi;
+        Ok(hi_block)
+    }
+
+    fn open_active_block(&mut self, block_id: u64, block_addr: BlockAddr) -> io::Result<()> {
+        let first_ordinal = block_addr.first_ordinal;
+        let reader = self.dict.sstable_delta_reader_block(block_addr)?;
+        self.entry_key.clear();
+        self.active_block = Some(ActiveBlock {
+            block_id,
+            reader,
+            next_entry_ord: first_ordinal,
+            entry_loaded: false,
+        });
+        Ok(())
     }
 
     /// Advances to the next matched input key, returning `(input_index, term_ord, value)`.
     pub fn next_with_ord(&mut self) -> Option<io::Result<(usize, TermOrdinal, TSSTable::Value)>> {
-        if self.errored {
-            return None;
-        }
-
         loop {
-            // Outer: pick the next input target.
-            if self.input_cursor >= self.sorted_keys.len() {
-                return None;
-            }
-            let target = self.sorted_keys.as_slice()[self.input_cursor].as_ref();
-
-            // Locate the block that *would* contain `target`. `None` means
-            // `target` sorts past the last block; since input is sorted,
-            // every remaining input is also past the last block — `?`
-            // short-circuits the whole iterator in that case.
-            let target_block = match self.next_block_addr.take() {
-                Some(block) => block,
-                None => match self.dict.sstable_index.get_block_with_key(target) {
-                    Ok(block) => block,
-                    Err(error) => {
-                        self.errored = true;
-                        return Some(Err(error));
+            // Drain the active block first without consulting the FST index.
+            if let Some(active) = &mut self.active_block {
+                let keys = self.sorted_keys.as_slice();
+                loop {
+                    if self.input_cursor >= keys.len() {
+                        self.active_block = None;
+                        self.mode = ScanMode::Done;
+                        return None;
                     }
-                },
-            }?;
-
-            // Transition to a new block if needed. `BlockAddr` derives
-            // `PartialEq`, so direct comparison is correct.
-            if self.current_block_addr.as_ref() != Some(&target_block) {
-                match self.dict.sstable_delta_reader_block(target_block.clone()) {
-                    Ok(mut reader) => {
-                        let next_block = match self
-                            .sorted_keys
-                            .as_slice()
-                            .get(self.input_cursor + 1)
-                            .map(|key| self.dict.sstable_index.get_block_with_key(key.as_ref()))
-                            .transpose()
-                        {
-                            Ok(block) => block.flatten(),
-                            Err(error) => {
-                                self.errored = true;
-                                return Some(Err(error));
+                    if !active.entry_loaded {
+                        match active.reader.advance() {
+                            Ok(true) => {
+                                self.entry_key.truncate(active.reader.common_prefix_len());
+                                self.entry_key.extend_from_slice(active.reader.suffix());
+                                active.next_entry_ord += 1;
+                                active.entry_loaded = true;
                             }
-                        };
-                        let single_key = next_block.as_ref() != Some(&target_block);
-                        self.next_block_addr = Some(next_block);
-                        if single_key {
-                            let index = self.input_cursor;
-                            self.input_cursor += 1;
-                            let first_ordinal = target_block.first_ordinal;
-                            match self.dict.decode_up_to_key(target, &mut reader) {
-                                Ok(Some(rel_ord)) => {
-                                    return Some(Ok((
-                                        index,
-                                        first_ordinal + rel_ord,
-                                        reader.value().clone(),
-                                    )));
+                            Ok(false) => {
+                                let exhausted_id = active.block_id;
+                                self.active_block = None;
+                                if let ScanMode::Indexed {
+                                    last_exhausted_block,
+                                    ..
+                                } = &mut self.mode
+                                {
+                                    *last_exhausted_block = Some(exhausted_id);
                                 }
-                                Ok(None) => continue,
-                                Err(error) => {
-                                    self.errored = true;
-                                    return Some(Err(error));
-                                }
+                                break;
+                            }
+                            Err(e) => {
+                                self.active_block = None;
+                                self.mode = ScanMode::Done;
+                                return Some(Err(e));
                             }
                         }
-                        self.next_entry_ord = target_block.first_ordinal;
-                        self.delta_reader = Some(reader);
-                        self.current_block_addr = Some(target_block);
-                        self.current_entry_key.clear();
-                        self.entry_loaded = false;
-                        self.block_exhausted = false;
                     }
-                    Err(e) => {
-                        self.errored = true;
+
+                    let target = keys[self.input_cursor].as_ref();
+                    match self.entry_key.as_slice().cmp(target) {
+                        Ordering::Equal => {
+                            let value = active.reader.value().clone();
+                            let ord = active.next_entry_ord - 1;
+                            let idx = self.input_cursor;
+                            self.input_cursor += 1;
+                            active.entry_loaded = false;
+                            return Some(Ok((idx, ord, value)));
+                        }
+                        Ordering::Less => {
+                            active.entry_loaded = false;
+                        }
+                        Ordering::Greater => {
+                            // `entry_key > target`: skip every absent key `< entry_key` in one
+                            // gallop while keeping `entry_loaded == true` so the next iteration
+                            // immediately tests `entry_key` against the new `input_cursor`.
+                            self.input_cursor =
+                                gallop_lower_bound(keys, self.input_cursor + 1, &self.entry_key);
+                        }
+                    }
+                }
+            }
+
+            if matches!(self.mode, ScanMode::Done) {
+                return None;
+            }
+            if self.input_cursor >= self.sorted_keys.len() {
+                self.mode = ScanMode::Done;
+                return None;
+            }
+
+            match &mut self.mode {
+                ScanMode::Uninit => {
+                    let keys = self.sorted_keys.as_slice();
+                    if self.dict.num_terms() == 0 {
+                        self.mode = ScanMode::Done;
+                        return None;
+                    }
+                    if keys.len() == 1 {
+                        self.mode = ScanMode::Done;
+                        let target = keys[0].as_ref();
+                        let block_addr = match self.dict.sstable_index.get_block_with_key(target) {
+                            Ok(Some(addr)) => addr,
+                            Ok(None) => return None,
+                            Err(e) => return Some(Err(e)),
+                        };
+                        let first_ordinal = block_addr.first_ordinal;
+                        let mut reader = match self.dict.sstable_delta_reader_block(block_addr) {
+                            Ok(r) => r,
+                            Err(e) => return Some(Err(e)),
+                        };
+                        return match self.dict.decode_up_to_key(target, &mut reader) {
+                            Ok(Some(rel_ord)) => {
+                                Some(Ok((0, first_ordinal + rel_ord, reader.value().clone())))
+                            }
+                            Ok(None) => None,
+                            Err(e) => Some(Err(e)),
+                        };
+                    }
+
+                    let first_block_id =
+                        match self.dict.sstable_index.locate_with_key(keys[0].as_ref()) {
+                            Ok(Some(id)) => id,
+                            Ok(None) => {
+                                self.mode = ScanMode::Done;
+                                return None;
+                            }
+                            Err(e) => {
+                                self.mode = ScanMode::Done;
+                                return Some(Err(e));
+                            }
+                        };
+                    let last_located = match self
+                        .dict
+                        .sstable_index
+                        .locate_with_key(keys[keys.len() - 1].as_ref())
+                    {
+                        Ok(block) => block,
+                        Err(e) => {
+                            self.mode = ScanMode::Done;
+                            return Some(Err(e));
+                        }
+                    };
+                    let end_block = EndBlock::from_located(last_located);
+                    let single_block = last_located == Some(first_block_id);
+                    let dense =
+                        (keys.len() as u64).saturating_mul(2) >= self.dict.num_terms() as u64;
+                    if single_block || dense {
+                        self.mode = ScanMode::Sequential {
+                            next_block_id: first_block_id,
+                            end_block,
+                        };
+                    } else {
+                        self.mode = ScanMode::Indexed {
+                            pending_block: PendingBlock::Resolved(Some(first_block_id)),
+                            last_key_block: end_block,
+                            last_exhausted_block: None,
+                        };
+                    }
+                }
+                ScanMode::Sequential {
+                    next_block_id,
+                    end_block,
+                } => {
+                    let block_id = *next_block_id;
+                    if let EndBlock::Inclusive(end) = *end_block {
+                        if block_id > end {
+                            self.mode = ScanMode::Done;
+                            return None;
+                        }
+                    }
+                    *next_block_id += 1;
+                    let block_addr = match self.dict.sstable_index.get_block(block_id) {
+                        Ok(Some(addr)) => addr,
+                        Ok(None) => {
+                            self.mode = ScanMode::Done;
+                            return None;
+                        }
+                        Err(e) => {
+                            self.mode = ScanMode::Done;
+                            return Some(Err(e));
+                        }
+                    };
+                    if let Err(e) = self.open_active_block(block_id, block_addr) {
+                        self.mode = ScanMode::Done;
                         return Some(Err(e));
                     }
                 }
-            } else if self.block_exhausted {
-                // Same block as the previously-exhausted one. Input is
-                // sorted, so this target is past the block's last entry
-                // (or the block index padded `last_key_or_greater`
-                // forward into a gap). Either way the target is absent;
-                // skip without re-entering the inner walker.
-                self.input_cursor += 1;
-                continue;
-            }
+                ScanMode::Indexed {
+                    pending_block,
+                    last_key_block,
+                    last_exhausted_block,
+                } => {
+                    let pending = std::mem::replace(pending_block, PendingBlock::Unresolved);
+                    let last_key_block = *last_key_block;
+                    let last_exhausted = *last_exhausted_block;
 
-            // Inner: walk the current block forward, comparing to target.
-            let reader = self
-                .delta_reader
-                .as_mut()
-                .expect("delta reader initialised after block transition");
-            loop {
-                // Ensure we have a current entry to compare against.
-                if !self.entry_loaded {
-                    match reader.advance() {
-                        Ok(true) => {
-                            self.current_entry_key.truncate(reader.common_prefix_len());
-                            self.current_entry_key.extend_from_slice(reader.suffix());
-                            self.next_entry_ord += 1;
-                            self.entry_loaded = true;
+                    let mut target_block_id = match pending {
+                        PendingBlock::Resolved(Some(id)) => id,
+                        PendingBlock::Resolved(None) => {
+                            self.mode = ScanMode::Done;
+                            return None;
                         }
-                        Ok(false) => {
-                            // Block exhausted — target wasn't in this block.
-                            // Skip target; the next outer iteration may
-                            // transition to a different block via
-                            // `get_block_with_key`. Flag the exhaustion
-                            // so subsequent targets that resolve to this
-                            // same block short-circuit at the outer loop
-                            // rather than re-paying an `advance()` here.
-                            self.block_exhausted = true;
-                            self.input_cursor += 1;
-                            break;
+                        PendingBlock::Unresolved => {
+                            match self.locate_key_at(self.input_cursor, last_key_block) {
+                                Ok(Some(id)) => id,
+                                Ok(None) => {
+                                    self.mode = ScanMode::Done;
+                                    return None;
+                                }
+                                Err(e) => {
+                                    self.mode = ScanMode::Done;
+                                    return Some(Err(e));
+                                }
+                            }
+                        }
+                    };
+
+                    if last_exhausted == Some(target_block_id) {
+                        match self.skip_exhausted_block_gap(target_block_id, last_key_block) {
+                            Ok(Some(next_id)) => {
+                                target_block_id = next_id;
+                            }
+                            Ok(None) => {
+                                self.mode = ScanMode::Done;
+                                return None;
+                            }
+                            Err(e) => {
+                                self.mode = ScanMode::Done;
+                                return Some(Err(e));
+                            }
+                        }
+                    }
+
+                    let block_addr = match self.dict.sstable_index.get_block(target_block_id) {
+                        Ok(Some(addr)) => addr,
+                        Ok(None) => {
+                            self.mode = ScanMode::Done;
+                            return None;
                         }
                         Err(e) => {
-                            self.errored = true;
+                            self.mode = ScanMode::Done;
                             return Some(Err(e));
                         }
-                    }
-                }
+                    };
 
-                match self.current_entry_key.as_slice().cmp(target) {
-                    Ordering::Equal => {
-                        let value = reader.value().clone();
-                        let ord = self.next_entry_ord - 1;
-                        let idx = self.input_cursor;
+                    // Decide whether only `sorted_keys[input_cursor]` maps to `target_block_id`
+                    // (early-exit `decode_up_to_key`) or multiple keys do (open `ActiveBlock` and
+                    // drain the block in one pass without further FST lookups).
+                    let next_idx = self.input_cursor + 1;
+                    let single_key = if next_idx >= self.sorted_keys.len() {
+                        true
+                    } else if last_key_block == EndBlock::Inclusive(target_block_id) {
+                        // Every remaining key is bounded in `[target_block_id, target_block_id]`.
+                        false
+                    } else {
+                        let next_block = match self.locate_key_at(next_idx, last_key_block) {
+                            Ok(block) => block,
+                            Err(e) => {
+                                self.mode = ScanMode::Done;
+                                return Some(Err(e));
+                            }
+                        };
+                        if next_block != Some(target_block_id) {
+                            if let ScanMode::Indexed { pending_block, .. } = &mut self.mode {
+                                *pending_block = PendingBlock::Resolved(next_block);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+
+                    if single_key {
+                        let index = self.input_cursor;
                         self.input_cursor += 1;
-                        // Consume the matched entry; next iteration must
-                        // advance the reader before comparing again.
-                        self.entry_loaded = false;
-                        return Some(Ok((idx, ord, value)));
+                        let target = self.sorted_keys.as_slice()[index].as_ref();
+                        let first_ordinal = block_addr.first_ordinal;
+                        let mut reader = match self.dict.sstable_delta_reader_block(block_addr) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                self.mode = ScanMode::Done;
+                                return Some(Err(e));
+                            }
+                        };
+                        match self.dict.decode_up_to_key(target, &mut reader) {
+                            Ok(Some(rel_ord)) => {
+                                return Some(Ok((
+                                    index,
+                                    first_ordinal + rel_ord,
+                                    reader.value().clone(),
+                                )));
+                            }
+                            Ok(None) => continue,
+                            Err(e) => {
+                                self.mode = ScanMode::Done;
+                                return Some(Err(e));
+                            }
+                        }
                     }
-                    Ordering::Less => {
-                        // Current entry sorts before target — advance.
-                        self.entry_loaded = false;
-                    }
-                    Ordering::Greater => {
-                        // Walked past target without finding it. Target is
-                        // absent from the dictionary. Skip target; do NOT
-                        // advance the reader — the same entry may equal a
-                        // later input target.
-                        self.input_cursor += 1;
-                        break;
+
+                    if let Err(e) = self.open_active_block(target_block_id, block_addr) {
+                        self.mode = ScanMode::Done;
+                        return Some(Err(e));
                     }
                 }
+                ScanMode::Done => return None,
             }
         }
     }

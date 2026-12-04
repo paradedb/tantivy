@@ -9,8 +9,6 @@
 //! is fully agnostic to the value type (it only does `value.clone()`). If
 //! the value-reader plumbing works for `u64`, it works for `TermInfo`.
 
-use std::io;
-
 use common::OwnedBytes;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
@@ -36,7 +34,11 @@ fn build_dict(n: usize, block_len: Option<usize>) -> Dictionary<MonotonicU64SSTa
 /// Build a dictionary of `n` arbitrary byte-string keys (deterministic
 /// per `seed`), with values `i as u64`. Returns the dictionary plus the
 /// sorted-deduped key list (which the dictionary preserves).
-fn build_dict_strings(n: usize, seed: u64) -> (Dictionary<MonotonicU64SSTable>, Vec<Vec<u8>>) {
+fn build_dict_strings(
+    n: usize,
+    seed: u64,
+    block_len: Option<usize>,
+) -> (Dictionary<MonotonicU64SSTable>, Vec<Vec<u8>>) {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut keys: Vec<Vec<u8>> = (0..n)
         .map(|_| {
@@ -48,6 +50,9 @@ fn build_dict_strings(n: usize, seed: u64) -> (Dictionary<MonotonicU64SSTable>, 
     keys.dedup();
 
     let mut builder = Dictionary::<MonotonicU64SSTable>::builder(Vec::new()).unwrap();
+    if let Some(bl) = block_len {
+        builder.set_block_len(bl);
+    }
     for (i, key) in keys.iter().enumerate() {
         builder.insert(&key[..], &(i as u64)).unwrap();
     }
@@ -57,34 +62,41 @@ fn build_dict_strings(n: usize, seed: u64) -> (Dictionary<MonotonicU64SSTable>, 
     (dict, keys)
 }
 
-/// Compute the baseline `(idx, value)` pairs by calling `dict.get(key)`
-/// on each input key.
+/// Compute the baseline `(idx, term_ord, value)` triples by calling `dict.get(key)` and
+/// `dict.term_ord(key)` on each input key.
 fn baseline<K: AsRef<[u8]>>(
     dict: &Dictionary<MonotonicU64SSTable>,
     keys: &[K],
-) -> Vec<(usize, u64)> {
+) -> Vec<(usize, u64, u64)> {
     keys.iter()
         .enumerate()
-        .filter_map(|(i, k)| dict.get(k.as_ref()).unwrap().map(|v| (i, v)))
+        .filter_map(|(i, k)| {
+            let val = dict.get(k.as_ref()).unwrap()?;
+            let ord = dict.term_ord(k.as_ref()).unwrap().unwrap();
+            Some((i, ord, val))
+        })
         .collect()
 }
 
-/// Drive the batched iterator and collect the result.
-fn batched<K: AsRef<[u8]>>(
+/// Drive the batched iterator and collect `(idx, term_ord, value)` triples.
+fn batched_with_ord<K: AsRef<[u8]>>(
     dict: &Dictionary<MonotonicU64SSTable>,
     sorted: SortedTermSlice<'_, K>,
-) -> Vec<(usize, u64)> {
-    dict.batch_term_info_exact(sorted)
-        .collect::<io::Result<Vec<_>>>()
-        .unwrap()
+) -> Vec<(usize, u64, u64)> {
+    let mut iter = dict.batch_term_info_exact(sorted);
+    let mut out = Vec::new();
+    while let Some(res) = iter.next_with_ord() {
+        out.push(res.unwrap());
+    }
+    out
 }
 
-/// Assert that the batched iterator and `dict.get`-baseline produce the
+/// Assert that the batched iterator and `dict.get`/`dict.term_ord`-baseline produce the
 /// same result on a given sorted input.
 fn assert_equivalent_on_sorted(dict: &Dictionary<MonotonicU64SSTable>, sorted_keys: &[Vec<u8>]) {
     let sorted = SortedTermSlice::new(sorted_keys).expect("test input must be sorted");
     let base = baseline(dict, sorted_keys);
-    let batch = batched(dict, sorted);
+    let batch = batched_with_ord(dict, sorted);
     assert_eq!(
         base,
         batch,
@@ -278,17 +290,18 @@ proptest! {
     /// counterexample on regression.
     #[test]
     fn batch_equivalent_to_baseline_proptest(
-        dict_n in 1usize..2_000,
+        dict_n in prop_oneof![1 => 0usize..32, 3 => 32usize..2_000],
         dict_seed in 0u64..1_000_000,
+        block_len in prop_oneof![Just(None), Just(Some(32usize)), Just(Some(256usize))],
         query_specs in prop::collection::vec(
             prop_oneof![
                 any::<usize>().prop_map(QuerySpec::DictIndex),
                 prop::collection::vec(any::<u8>(), 1..32usize).prop_map(QuerySpec::Bytes),
             ],
-            0..200usize,
+            0..400usize,
         ),
     ) {
-        let (dict, dict_keys) = build_dict_strings(dict_n, dict_seed);
+        let (dict, dict_keys) = build_dict_strings(dict_n, dict_seed, block_len);
         let mut query: Vec<Vec<u8>> = query_specs
             .into_iter()
             .filter_map(|spec| match spec {
@@ -303,7 +316,7 @@ proptest! {
 
         let sorted = SortedTermSlice::new(&query).expect("sorted+deduped by construction");
         let base = baseline(&dict, &query);
-        let batch = batched(&dict, sorted);
+        let batch = batched_with_ord(&dict, sorted);
         prop_assert_eq!(base, batch);
     }
 }

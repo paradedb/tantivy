@@ -329,21 +329,42 @@ pub(crate) fn resolve_explicit_dict_ordinals(
     ord_range: Range<u64>,
     sorted_keys: &[Vec<u8>],
 ) -> io::Result<BitSet> {
+    Ok(resolve_explicit_dict_ordinals_with_keys(bytes_col, ord_range, sorted_keys, 0)?.0)
+}
+
+/// Resolves a sorted slice of explicit byte keys against `bytes_col.dictionary()`, returning the
+/// `BitSet` of matching ordinals plus up to `bitset_key_cap` matched raw keys (`None` when
+/// `bitset_key_cap == 0` or matched keys exceed `bitset_key_cap`).
+pub(crate) fn resolve_explicit_dict_ordinals_with_keys(
+    bytes_col: &BytesColumn,
+    ord_range: Range<u64>,
+    sorted_keys: &[Vec<u8>],
+    bitset_key_cap: usize,
+) -> io::Result<(BitSet, Option<Vec<Vec<u8>>>)> {
     let num_terms = bytes_col.num_terms() as u32;
     let mut matched = BitSet::with_max_value(num_terms);
+    let mut retained_keys: Option<Vec<Vec<u8>>> =
+        (bitset_key_cap > 0).then(|| Vec::with_capacity(bitset_key_cap.min(256)));
     if ord_range.is_empty() || sorted_keys.is_empty() {
-        return Ok(matched);
+        return Ok((matched, retained_keys));
     }
     let slice = SortedTermSlice::new_assume_sorted(sorted_keys);
     for res in bytes_col.dictionary().batch_term_ord_exact(slice) {
-        let (_idx, ord) = res?;
+        let (idx, ord) = res?;
         if ord_range.contains(&ord) {
             if let Ok(ord_u32) = u32::try_from(ord) {
                 matched.insert(ord_u32);
+                if let Some(keys) = retained_keys.as_mut() {
+                    if keys.len() < bitset_key_cap {
+                        keys.push(sorted_keys[idx].clone());
+                    } else {
+                        retained_keys = None;
+                    }
+                }
             }
         }
     }
-    Ok(matched)
+    Ok((matched, retained_keys))
 }
 
 /// Streams `ord_range` of `bytes_col.dictionary()` in batches through `predicate`,
