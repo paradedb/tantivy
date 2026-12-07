@@ -485,7 +485,7 @@ struct JsonPathTrie {
 struct JsonPathTrieNode {
     children: Vec<(Box<str>, u32)>,
     /// Index over `children`, built once a node has many children.
-    children_index: Option<FxHashMap<Box<str>, u32>>,
+    children_index: Option<FxHashMap<Box<str>, usize>>,
     /// Position in `children` of the predicted next child.
     cursor: usize,
     resolved: Option<ResolvedLeaf>,
@@ -515,15 +515,7 @@ impl JsonPathTrie {
             }
         }
         let found = if let Some(index) = &node_data.children_index {
-            index.get(key).map(|&child| {
-                // Find its position to keep the prediction cursor in sync.
-                let pos = node_data
-                    .children
-                    .iter()
-                    .position(|(_, other)| *other == child)
-                    .unwrap_or(0);
-                (pos, child)
-            })
+            index.get(key).map(|&pos| (pos, node_data.children[pos].1))
         } else {
             node_data
                 .children
@@ -546,13 +538,14 @@ impl JsonPathTrie {
         node_data.children.push((key.into(), child));
         node_data.cursor = node_data.children.len();
         if let Some(index) = &mut node_data.children_index {
-            index.insert(key.into(), child);
+            index.insert(key.into(), node_data.children.len() - 1);
         } else if node_data.children.len() > Self::MAX_LINEAR_CHILDREN {
             node_data.children_index = Some(
                 node_data
                     .children
                     .iter()
-                    .map(|(child_key, child)| (child_key.clone(), *child))
+                    .enumerate()
+                    .map(|(pos, (child_key, _))| (child_key.clone(), pos))
                     .collect(),
             );
         }
@@ -680,6 +673,9 @@ mod tests {
         assert!(trie.nodes[a_x as usize].children_index.is_some());
         for i in (0..100).rev() {
             assert_eq!(trie.child(a_x, &format!("k{i}")), ids[i]);
+            let node = &trie.nodes[a_x as usize];
+            assert_eq!(node.children_index.as_ref().unwrap()[&*format!("k{i}")], i);
+            assert_eq!(node.cursor, i + 1);
         }
         let num_nodes = trie.nodes.len();
         assert_eq!(trie.child(a_x, "k42"), ids[42]);
