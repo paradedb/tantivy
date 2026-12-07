@@ -210,6 +210,7 @@ mod shape_tests {
         Field, IndexRecordOption, JsonLeafType, JsonObjectOptions, JsonPathPattern, OwnedValue,
         Schema, TextFieldIndexing, FAST, STORED, STRING, TEXT,
     };
+    use crate::tokenizer::{LowerCaser, RawTokenizer, TextAnalyzer, TokenizerManager};
     use crate::{DocAddress, Index, IndexWriter};
 
     /// Builds a single segment index with one json field named `attributes`.
@@ -238,6 +239,122 @@ mod shape_tests {
     fn count(index: &Index, field: Field, query: &str) -> usize {
         try_count(index, field, query)
             .unwrap_or_else(|err| panic!("failed to parse {query:?}: {err:?}"))
+    }
+
+    #[test]
+    fn test_text_ranges_use_fast_field_tokenizers() {
+        for (index_tokenizer, field_tokenizer, rule_tokenizer) in [
+            ("default", None, None),
+            ("raw", Some("default"), None),
+            ("raw", None, Some("default")),
+            ("default", Some("default"), Some("raw")),
+        ] {
+            let leaf_type = JsonLeafType::Str {
+                indexing: TextFieldIndexing::default().set_tokenizer(index_tokenizer),
+                fast_tokenizer: rule_tokenizer.map(str::to_string),
+            };
+            let mut options = JsonObjectOptions::from(TEXT | FAST)
+                .add_dynamic_rule(JsonPathPattern::leaf_match("name"), leaf_type.clone())
+                .set_dynamic_fallback(leaf_type);
+            if let Some(tokenizer) = field_tokenizer {
+                options = options.set_fast(tokenizer);
+            }
+            let (index, field) = build(
+                options,
+                vec![
+                    obj(json!({"name": "Apple", "other": "Apple", "phrase": "Apple-Pie"})),
+                    obj(json!({"name": "Banana", "other": "Banana"})),
+                ],
+            );
+            let lowercase_range_hits =
+                usize::from(rule_tokenizer.or(field_tokenizer) == Some("default"));
+            let lowercase_set_hits = usize::from(index_tokenizer == "default");
+            let phrase_range = try_count(
+                &index,
+                field,
+                r#"attributes.phrase:[Apple-Pie TO Apple-Pie]"#,
+            );
+            if lowercase_range_hits == 0 {
+                assert_eq!(phrase_range.unwrap(), 1);
+            } else {
+                assert!(matches!(
+                    phrase_range,
+                    Err(QueryParserError::UnsupportedQuery(_))
+                ));
+                assert!(matches!(
+                    try_count(&index, field, "attributes.name:[!!! TO !!!]"),
+                    Err(QueryParserError::UnsupportedQuery(_))
+                ));
+            }
+            for path in ["name", "other"] {
+                for (query, expected) in [
+                    ("[Apple TO Apple]", 1),
+                    ("[apple TO apple]", lowercase_range_hits),
+                    ("[Apple TO Banana}", 1),
+                    ("{Apple TO Banana]", 1),
+                    ("[* TO Apple]", 1),
+                    ("[Banana TO *]", 1),
+                    ("IN [Apple]", 1),
+                    ("IN [apple]", lowercase_set_hits),
+                ] {
+                    assert_eq!(
+                        count(&index, field, &format!("attributes.{path}:{query}")),
+                        expected,
+                        "index={index_tokenizer}, field={field_tokenizer:?}, \
+                         rule={rule_tokenizer:?}, path={path}, query={query}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_text_ranges_use_fast_field_tokenizer_manager() -> crate::Result<()> {
+        let leaf_type = JsonLeafType::Str {
+            indexing: TextFieldIndexing::default().set_tokenizer("raw"),
+            fast_tokenizer: Some("raw".to_string()),
+        };
+        let mut schema = Schema::builder();
+        let field = schema.add_json_field(
+            "attributes",
+            JsonObjectOptions::from(TEXT | FAST)
+                .add_dynamic_rule(JsonPathPattern::leaf_match("name"), leaf_type),
+        );
+        let index = Index::create_in_ram(schema.build());
+        index.fast_field_tokenizer().register(
+            "raw",
+            TextAnalyzer::builder(RawTokenizer::default())
+                .filter(LowerCaser)
+                .build(),
+        );
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        writer.add_document(crate::doc!(field => obj(json!({"name": "Apple-Pie"}))))?;
+        writer.commit()?;
+        assert_eq!(
+            count(&index, field, r#"attributes.name:[Apple-Pie TO Apple-Pie]"#),
+            1
+        );
+        assert_eq!(
+            count(&index, field, r#"attributes.name:IN ["Apple-Pie"]"#),
+            1
+        );
+        assert_eq!(
+            count(&index, field, r#"attributes.name:IN ["apple-pie"]"#),
+            0
+        );
+        let mut parser = QueryParser::new(index.schema(), vec![field], index.tokenizers().clone());
+        parser.set_fast_field_tokenizers(index.fast_field_tokenizer().clone());
+        let query = parser.parse_query(r#"attributes.name:[Apple-Pie TO Apple-Pie]"#)?;
+        assert_eq!(index.reader()?.searcher().search(&*query, &Count)?, 1);
+        parser.set_fast_field_tokenizers(TokenizerManager::new());
+        assert!(matches!(
+            parser.parse_query("attributes.name:[Apple TO Apple]"),
+            Err(QueryParserError::UnknownTokenizer { tokenizer, .. }) if tokenizer == "raw"
+        ));
+        assert!(parser
+            .parse_query(r#"attributes.name:IN ["Apple-Pie"]"#)
+            .is_ok());
+        Ok(())
     }
 
     // ---- 1. arrays and expand_dots ----

@@ -211,6 +211,7 @@ pub struct QueryParser {
     default_fields: Vec<Field>,
     conjunction_by_default: bool,
     tokenizer_manager: TokenizerManager,
+    fast_field_tokenizer_manager: TokenizerManager,
     boost: FxHashMap<Field, Score>,
     fuzzy: FxHashMap<Field, Fuzzy>,
     regexes_allowed: bool,
@@ -265,6 +266,7 @@ impl QueryParser {
             schema,
             default_fields,
             tokenizer_manager,
+            fast_field_tokenizer_manager: TokenizerManager::default(),
             conjunction_by_default: false,
             boost: Default::default(),
             fuzzy: Default::default(),
@@ -282,7 +284,18 @@ impl QueryParser {
     ///  * an index
     ///  * a set of default fields used to search if no field is specifically defined in the query.
     pub fn for_index(index: &Index, default_fields: Vec<Field>) -> QueryParser {
-        QueryParser::new(index.schema(), default_fields, index.tokenizers().clone())
+        let mut parser =
+            QueryParser::new(index.schema(), default_fields, index.tokenizers().clone());
+        parser.set_fast_field_tokenizers(index.fast_field_tokenizer().clone());
+        parser
+    }
+
+    /// Sets the tokenizer manager used to normalize JSON text range boundaries.
+    ///
+    /// Use the same manager as the index's fast fields. [`QueryParser::for_index`] sets this
+    /// automatically; [`QueryParser::new`] uses the default fast field tokenizers.
+    pub fn set_fast_field_tokenizers(&mut self, tokenizers: TokenizerManager) {
+        self.fast_field_tokenizer_manager = tokenizers;
     }
 
     /// Set the default way to compose queries to a conjunction.
@@ -437,6 +450,66 @@ impl QueryParser {
         json_path: &str,
         phrase: &str,
     ) -> Result<Term, QueryParserError> {
+        if let FieldType::JsonObject(json_options) = self.schema.get_field_entry(field).field_type()
+        {
+            if !json_options.is_fast() {
+                return self.compute_set_term(field, json_path, phrase);
+            }
+            let mut term =
+                Term::from_field_json_path(field, json_path, json_options.is_expand_dots_enabled());
+            if let Some(JsonLeafType::Str { fast_tokenizer, .. }) =
+                resolve_json_leaf_type(json_options, &term)
+            {
+                if let Some(tokenizer_name) = fast_tokenizer
+                    .as_deref()
+                    .or(json_options.get_fast_field_tokenizer_name())
+                {
+                    return self.compute_json_text_term(
+                        term,
+                        phrase,
+                        tokenizer_name,
+                        &self.fast_field_tokenizer_manager,
+                    );
+                }
+                term.append_type_and_str(phrase);
+                return Ok(term);
+            }
+        }
+        self.compute_set_term(field, json_path, phrase)
+    }
+
+    fn compute_json_text_term(
+        &self,
+        mut term: Term,
+        phrase: &str,
+        tokenizer_name: &str,
+        tokenizer_manager: &TokenizerManager,
+    ) -> Result<Term, QueryParserError> {
+        let mut text_analyzer = tokenizer_manager.get(tokenizer_name).ok_or_else(|| {
+            QueryParserError::UnknownTokenizer {
+                field: self.schema.get_field_name(term.field()).to_string(),
+                tokenizer: tokenizer_name.to_string(),
+            }
+        })?;
+        let mut tokens: Vec<String> = Vec::new();
+        text_analyzer
+            .token_stream(phrase)
+            .process(&mut |token| tokens.push(token.text.clone()));
+        if tokens.len() != 1 {
+            return Err(QueryParserError::UnsupportedQuery(format!(
+                "Range query boundary cannot have multiple tokens: {phrase:?} [{tokens:?}]."
+            )));
+        }
+        term.append_type_and_str(&tokens[0]);
+        Ok(term)
+    }
+
+    fn compute_set_term(
+        &self,
+        field: Field,
+        json_path: &str,
+        phrase: &str,
+    ) -> Result<Term, QueryParserError> {
         let field_entry = self.schema.get_field_entry(field);
         let field_type = field_entry.field_type();
         let field_supports_ff_range_queries = field_type.is_fast()
@@ -509,25 +582,12 @@ impl QueryParser {
                     let JsonLeafType::Str { indexing, .. } = leaf_type else {
                         return typed_json_term(&term, leaf_type, phrase, false);
                     };
-                    let mut text_analyzer = self
-                        .tokenizer_manager
-                        .get(indexing.tokenizer())
-                        .ok_or_else(|| QueryParserError::UnknownTokenizer {
-                            field: field_entry.name().to_string(),
-                            tokenizer: indexing.tokenizer().to_string(),
-                        })?;
-                    let mut tokens: Vec<String> = Vec::new();
-                    text_analyzer
-                        .token_stream(phrase)
-                        .process(&mut |token| tokens.push(token.text.clone()));
-                    if tokens.len() != 1 {
-                        return Err(QueryParserError::UnsupportedQuery(format!(
-                            "Range query boundary cannot have multiple tokens: {phrase:?} \
-                             [{tokens:?}]."
-                        )));
-                    }
-                    term.append_type_and_str(&tokens[0]);
-                    return Ok(term);
+                    return self.compute_json_text_term(
+                        term,
+                        phrase,
+                        indexing.tokenizer(),
+                        &self.tokenizer_manager,
+                    );
                 }
                 if let Some(term) =
                     // Try to convert the phrase to a fast value
@@ -899,7 +959,7 @@ impl QueryParser {
                     .ok_or_else(|| QueryParserError::FieldDoesNotExist(full_path.clone())));
                 let (elements, errors) = elements
                     .into_iter()
-                    .map(|element| self.compute_boundary_term(field, json_path, &element))
+                    .map(|element| self.compute_set_term(field, json_path, &element))
                     .partition_result();
                 let logical_ast = LogicalAst::Leaf(Box::new(LogicalLiteral::Set { elements }));
                 (Some(logical_ast), errors)
