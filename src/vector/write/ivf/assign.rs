@@ -1,6 +1,7 @@
 //! The assign step: every vector to its primary centroid and, when the field replicates, to a
 //! second one, and the rows the Data entry's cluster blocks are written from.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use itertools::Itertools;
@@ -51,6 +52,7 @@ enum Sink<'a> {
 /// assigns through the router's shortlist when the router is quantized and large enough, else
 /// exhaustively. A quantized field's rows are encoded against their clusters while each batch is
 /// still decoded, so its Data entry reads no source row.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn assign<'a>(
     merge: &FieldMerge<'a>,
     clusterer: &dyn IvfClusterer,
@@ -58,6 +60,7 @@ pub(super) fn assign<'a>(
     centroids: &IvfCentroids,
     centroid_bytes: &'a [u8],
     router: &BuiltRouter,
+    pool: Option<Arc<rayon::ThreadPool>>,
     timings: &mut IvfBuildTimings,
 ) -> crate::Result<Assigned> {
     let opts = merge.opts;
@@ -73,7 +76,7 @@ pub(super) fn assign<'a>(
     let num_rows = assign_sources.len();
 
     let mut sink = match merge.quantization {
-        Some(_) => Sink::Encode(Box::new(RowEncoder::new(merge, centroid_bytes)?)),
+        Some(_) => Sink::Encode(Box::new(RowEncoder::new(merge, centroid_bytes, pool)?)),
         None => Sink::Collect(Vec::with_capacity(num_rows)),
     };
     let mut source = MergeVectorSource::new(

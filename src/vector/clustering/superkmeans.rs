@@ -1,9 +1,11 @@
 //! The built-in [`IvfClusterer`]: hierarchical SuperKMeans.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
+use rayon::{ThreadPool, ThreadPoolBuilder};
 use superkmeans::{
     Dataset, HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, SoarAssigner,
 };
@@ -103,6 +105,18 @@ fn permute_rows(values: &mut [f32], dim: usize, order: &[u32]) {
     }
 }
 
+/// Where IVF clustering and its accompanying merge stages compute.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClusteringParallelism {
+    /// Compute on the calling thread. Starts no threads and never enters Rayon's global pool.
+    #[default]
+    Sequential,
+    /// Compute on a dedicated pool of this many threads.
+    Threads(NonZeroUsize),
+    /// Compute on a dedicated pool sized to `std::thread::available_parallelism()`.
+    Available,
+}
+
 /// Trains hierarchical SuperKMeans centroids, with exhaustive or tree-shortlisted assignment.
 /// Cosine and Dot cluster angularly.
 #[derive(Clone)]
@@ -110,6 +124,8 @@ pub struct SuperKMeansClusterer {
     config: HierarchicalSuperKMeansConfig,
     training_sample_ratio: Option<f32>,
     memory_limit: Option<usize>,
+    parallelism: ClusteringParallelism,
+    pool: Arc<OnceLock<Arc<ThreadPool>>>,
     /// The assigner for the last `(dim, angular)`, reused across a merge's batches.
     assigner: Arc<Mutex<Option<Assigner>>>,
 }
@@ -131,12 +147,14 @@ impl fmt::Debug for SuperKMeansClusterer {
         f.debug_struct("SuperKMeansClusterer")
             .field("config", &self.config)
             .field("training_sample_ratio", &self.training_sample_ratio)
+            .field("parallelism", &self.parallelism)
             .finish_non_exhaustive()
     }
 }
 
 impl SuperKMeansClusterer {
-    /// Defaults: [`DEFAULT_TARGET_LEAF_SIZE`], automatic training sample (`None`), no memory limit.
+    /// Defaults: [`DEFAULT_TARGET_LEAF_SIZE`], automatic training sample (`None`), no memory limit,
+    /// [`ClusteringParallelism::Sequential`].
     pub fn new() -> Self {
         let mut config = HierarchicalSuperKMeansConfig::default();
         config.base.suppress_warnings = true;
@@ -145,6 +163,8 @@ impl SuperKMeansClusterer {
             config,
             training_sample_ratio: None,
             memory_limit: None,
+            parallelism: ClusteringParallelism::Sequential,
+            pool: Arc::new(OnceLock::new()),
             assigner: Arc::new(Mutex::new(None)),
         }
     }
@@ -170,6 +190,49 @@ impl SuperKMeansClusterer {
     pub fn with_training_sample_ratio(mut self, ratio: Option<f32>) -> Self {
         self.training_sample_ratio = ratio;
         self
+    }
+
+    /// Configures how many threads clustering, assignment, router build, and quantized row
+    /// encoding may use. Defaults to [`ClusteringParallelism::Sequential`].
+    pub fn with_parallelism(mut self, parallelism: ClusteringParallelism) -> Self {
+        self.parallelism = parallelism;
+        self.pool = Arc::new(OnceLock::new());
+        self.assigner = Arc::new(Mutex::new(None));
+        self
+    }
+
+    /// Returns the configured [`ClusteringParallelism`].
+    pub fn parallelism(&self) -> ClusteringParallelism {
+        self.parallelism
+    }
+
+    fn pool(&self) -> Option<&Arc<ThreadPool>> {
+        let threads = match self.parallelism {
+            ClusteringParallelism::Sequential => return None,
+            ClusteringParallelism::Threads(n) => n.get(),
+            ClusteringParallelism::Available => std::thread::available_parallelism()
+                .map(NonZeroUsize::get)
+                .unwrap_or(1),
+        };
+        if threads <= 1 {
+            return None;
+        }
+        Some(self.pool.get_or_init(|| {
+            Arc::new(
+                ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .thread_name(|i| format!("tantivy-ivf-{i}"))
+                    .build()
+                    .expect("failed to build IVF clustering thread pool"),
+            )
+        }))
+    }
+
+    fn superkmeans_parallelism(&self) -> superkmeans::Parallelism {
+        match self.pool() {
+            Some(pool) => superkmeans::Parallelism::Pool(Arc::clone(pool)),
+            None => superkmeans::Parallelism::Sequential,
+        }
     }
 
     /// Resolves the concrete `f32` training sample ratio for `num_rows` vectors.
@@ -234,6 +297,7 @@ impl SuperKMeansClusterer {
     ) -> HierarchicalSuperKMeansConfig {
         let mut config = self.config.clone();
         config.base.angular = angular;
+        config.base.parallelism = self.superkmeans_parallelism();
         config.target_leaf_size = self.training_target_leaf_size(training_sample_ratio);
         config
     }
@@ -260,6 +324,7 @@ impl SuperKMeansClusterer {
             _ => {
                 let mut config = self.config.clone();
                 config.base.angular = angular;
+                config.base.parallelism = self.superkmeans_parallelism();
                 let kmeans = Arc::new(HierarchicalSuperKMeans::with_config(dim, config));
                 *cached = Some(Assigner {
                     dim,
@@ -430,19 +495,32 @@ impl IvfClusterer for SuperKMeansClusterer {
     ) -> crate::Result<Vec<(u32, Option<u32>)>> {
         let mut pairs = Vec::with_capacity(source.num_rows());
         let IvfCentroids::F32(centroids) = centroids;
-        let soar = SoarAssigner::with_candidates(
-            Matrix::new(&centroids.values, centroids.rows, centroids.dims),
-            lambda,
-            2,
-            SOAR_CANDIDATES,
-        );
+        let pool = self.pool();
+        let build_soar = || {
+            SoarAssigner::with_candidates(
+                Matrix::new(&centroids.values, centroids.rows, centroids.dims),
+                lambda,
+                2,
+                SOAR_CANDIDATES,
+            )
+        };
+        let soar = match pool {
+            Some(pool) => pool.install(build_soar),
+            None => build_soar(),
+        };
         let batch_rows = self.budget_rows(options);
         for_each_batch(source, batch_rows, |IvfTrainingVectors::F32(batch)| {
-            let (primary, secondary) = soar.assign(Matrix::new(
-                &batch.matrix.values,
-                batch.matrix.rows,
-                batch.matrix.dims,
-            ));
+            let assign_batch = || {
+                soar.assign(Matrix::new(
+                    &batch.matrix.values,
+                    batch.matrix.rows,
+                    batch.matrix.dims,
+                ))
+            };
+            let (primary, secondary) = match pool {
+                Some(pool) => pool.install(assign_batch),
+                None => assign_batch(),
+            };
             pairs.extend(
                 primary
                     .into_iter()
@@ -464,6 +542,7 @@ impl IvfClusterer for SuperKMeansClusterer {
         let IvfCentroids::F32(matrix) = centroids;
         let mut pairs = Vec::with_capacity(source.num_rows());
         let batch_rows = self.budget_rows(options);
+        let pool = self.pool();
         for start in (0..source.num_rows()).step_by(batch_rows) {
             if source.wants_cancel() {
                 return Err(TantivyError::Cancelled);
@@ -471,18 +550,9 @@ impl IvfClusterer for SuperKMeansClusterer {
             let end = start.saturating_add(batch_rows).min(source.num_rows());
             let IvfTrainingVectors::F32(batch) = source.read_range(start..end)?;
             let batch = checked_matrix(batch.matrix, end - start, options.dim())?;
-            let assigned: Result<Vec<_>> = batch
-                .values
-                .par_chunks_exact(options.dim())
-                .map_init(
-                    || vec![0.0; options.dim()],
-                    |residual, vector| {
-                        let mut candidates = candidates(vector)?;
-                        assign_candidates(vector, matrix, &mut candidates, lambda, residual)
-                    },
-                )
-                .collect();
-            pairs.extend(assigned?);
+            pairs.extend(assign_routed_batch(
+                &batch, matrix, lambda, candidates, pool,
+            )?);
         }
         Ok(pairs)
     }
@@ -499,21 +569,34 @@ impl IvfClusterer for SuperKMeansClusterer {
         candidates: Option<AssignmentShortlist<'_>>,
         sink: &mut dyn FnMut(AssignedBatch<'_>) -> Result<()>,
     ) -> Result<()> {
+        let num_rows = source.num_rows();
+        if num_rows == 0 {
+            return Ok(());
+        }
         let dim = options.dim();
         let IvfCentroids::F32(matrix) = centroids;
+        let pool = self.pool();
         let assigner = match (candidates, lambda) {
             (Some(candidates), lambda) => BatchAssigner::Routed { candidates, lambda },
-            (None, Some(lambda)) => BatchAssigner::Soar(SoarAssigner::with_candidates(
-                Matrix::new(&matrix.values, matrix.rows, matrix.dims),
-                lambda,
-                2,
-                SOAR_CANDIDATES,
-            )),
+            (None, Some(lambda)) => {
+                let build_soar = || {
+                    SoarAssigner::with_candidates(
+                        Matrix::new(&matrix.values, matrix.rows, matrix.dims),
+                        lambda,
+                        2,
+                        SOAR_CANDIDATES,
+                    )
+                };
+                let soar = match pool {
+                    Some(pool) => pool.install(build_soar),
+                    None => build_soar(),
+                };
+                BatchAssigner::Soar(soar)
+            }
             (None, None) => {
                 BatchAssigner::Nearest(self.assigner(dim, options.metric().clusters_by_angle()))
             }
         };
-        let num_rows = source.num_rows();
         let batch_rows = self.budget_rows(options);
         for start in (0..num_rows).step_by(batch_rows) {
             if source.wants_cancel() {
@@ -522,7 +605,7 @@ impl IvfClusterer for SuperKMeansClusterer {
             let end = start.saturating_add(batch_rows).min(num_rows);
             let IvfTrainingVectors::F32(batch) = source.read_range(start..end)?;
             let batch = checked_matrix(batch.matrix, end - start, dim)?;
-            let pairs = assigner.assign(&batch, matrix)?;
+            let pairs = assigner.assign(&batch, matrix, pool)?;
             sink(AssignedBatch {
                 rows: start..end,
                 vectors: &batch,
@@ -530,6 +613,10 @@ impl IvfClusterer for SuperKMeansClusterer {
             })?;
         }
         Ok(())
+    }
+
+    fn thread_pool(&self) -> Option<Arc<ThreadPool>> {
+        self.pool().cloned()
     }
 }
 
@@ -551,6 +638,7 @@ impl BatchAssigner<'_> {
         &self,
         batch: &IvfMatrix<f32>,
         centroids: &IvfMatrix<f32>,
+        pool: Option<&Arc<ThreadPool>>,
     ) -> Result<Vec<(u32, Option<u32>)>> {
         match self {
             BatchAssigner::Nearest(kmeans) => Ok(kmeans
@@ -562,25 +650,57 @@ impl BatchAssigner<'_> {
                 .map(|cluster| (cluster, None))
                 .collect()),
             BatchAssigner::Soar(soar) => {
-                let (primary, secondary) =
-                    soar.assign(Matrix::new(&batch.values, batch.rows, batch.dims));
+                let assign_batch =
+                    || soar.assign(Matrix::new(&batch.values, batch.rows, batch.dims));
+                let (primary, secondary) = match pool {
+                    Some(pool) => pool.install(assign_batch),
+                    None => assign_batch(),
+                };
                 Ok(primary
                     .into_iter()
                     .zip(secondary)
                     .map(|(first, second)| (first, (second != u32::MAX).then_some(second)))
                     .collect())
             }
-            BatchAssigner::Routed { candidates, lambda } => batch
+            BatchAssigner::Routed { candidates, lambda } => {
+                assign_routed_batch(batch, centroids, *lambda, *candidates, pool)
+            }
+        }
+    }
+}
+
+fn assign_routed_batch(
+    batch: &IvfMatrix<f32>,
+    centroids: &IvfMatrix<f32>,
+    lambda: Option<f32>,
+    candidates: AssignmentShortlist<'_>,
+    pool: Option<&Arc<ThreadPool>>,
+) -> Result<Vec<(u32, Option<u32>)>> {
+    let dim = batch.dims;
+    match pool {
+        Some(pool) => pool.install(|| {
+            batch
                 .values
-                .par_chunks_exact(batch.dims)
+                .par_chunks_exact(dim)
                 .map_init(
-                    || vec![0.0; batch.dims],
+                    || vec![0.0; dim],
                     |residual, vector| {
-                        let mut candidates = candidates(vector)?;
-                        assign_candidates(vector, centroids, &mut candidates, *lambda, residual)
+                        let mut shortlist = candidates(vector)?;
+                        assign_candidates(vector, centroids, &mut shortlist, lambda, residual)
                     },
                 )
-                .collect(),
+                .collect()
+        }),
+        None => {
+            let mut residual = vec![0.0; dim];
+            batch
+                .values
+                .chunks_exact(dim)
+                .map(|vector| {
+                    let mut shortlist = candidates(vector)?;
+                    assign_candidates(vector, centroids, &mut shortlist, lambda, &mut residual)
+                })
+                .collect()
         }
     }
 }
@@ -765,7 +885,7 @@ mod tests {
                 dims: DIM,
             });
             let router = RouterKind::QuantizedStacked
-                .build(&options, &mut centroids)
+                .build(&options, &mut centroids, None)
                 .unwrap();
             let IvfCentroids::F32(matrix) = &centroids;
             let mut source = VecSource::new(vectors.clone(), DIM);
@@ -983,7 +1103,7 @@ mod tests {
                 let mut source = VecSource::new(blobs(n, dim), dim);
                 let ratio = clusterer.training_sample_ratio(&options, source.num_rows());
                 let mut centroids = clusterer.train(&options, &mut source, ratio).unwrap();
-                let router = kind.build(&options, &mut centroids).unwrap();
+                let router = kind.build(&options, &mut centroids, None).unwrap();
                 let IvfCentroids::F32(matrix) = &centroids;
                 for (i, value) in source.values.iter_mut().enumerate() {
                     *value += ((i * 7 % 31) as f32 - 15.0) * 0.03;
@@ -1457,5 +1577,122 @@ mod tests {
         assert_eq!(ratio, 1.0);
         assert_eq!(clusterer.config.target_leaf_size, 20);
         assert_eq!(clusterer.training_target_leaf_size(ratio), 20);
+    }
+
+    #[test]
+    fn parallelism_defaults_to_sequential_and_pool_is_lazy() {
+        let options = VectorOptions::new(16, Metric::L2);
+        let data = blobs(500, 16);
+
+        let sequential = SuperKMeansClusterer::new().with_target_leaf_size(50);
+        assert_eq!(sequential.parallelism(), ClusteringParallelism::Sequential);
+        assert!(sequential.pool.get().is_none());
+        assert!(sequential.thread_pool().is_none());
+        let centroids = train(&sequential, &mut VecSource::new(data.clone(), 16));
+        sequential
+            .assign(
+                &options,
+                &mut VecSource::new(data.clone(), 16),
+                &IvfCentroids::F32(centroids.clone()),
+            )
+            .unwrap();
+        assert!(sequential.pool.get().is_none());
+
+        let one = SuperKMeansClusterer::new()
+            .with_target_leaf_size(50)
+            .with_parallelism(ClusteringParallelism::Threads(
+                NonZeroUsize::new(1).unwrap(),
+            ));
+        assert!(one.thread_pool().is_none());
+        let _ = train(&one, &mut VecSource::new(data.clone(), 16));
+        assert!(one.pool.get().is_none());
+
+        let four = SuperKMeansClusterer::new()
+            .with_target_leaf_size(50)
+            .with_parallelism(ClusteringParallelism::Threads(
+                NonZeroUsize::new(4).unwrap(),
+            ));
+        assert_eq!(
+            four.parallelism(),
+            ClusteringParallelism::Threads(NonZeroUsize::new(4).unwrap())
+        );
+        assert!(four.pool.get().is_none());
+        let _ = train(&four, &mut VecSource::new(data.clone(), 16));
+        let pool = four.thread_pool().expect("Threads(4) builds a pool");
+        assert_eq!(pool.current_num_threads(), 4);
+        assert!(Arc::ptr_eq(&pool, &four.thread_pool().unwrap()));
+
+        let four_assign = SuperKMeansClusterer::new()
+            .with_target_leaf_size(50)
+            .with_parallelism(ClusteringParallelism::Threads(
+                NonZeroUsize::new(4).unwrap(),
+            ));
+        assert!(four_assign.pool.get().is_none());
+        four_assign
+            .assign(
+                &options,
+                &mut VecSource::new(data, 16),
+                &IvfCentroids::F32(centroids),
+            )
+            .unwrap();
+        assert_eq!(
+            four_assign
+                .thread_pool()
+                .expect("assign initializes pool")
+                .current_num_threads(),
+            4
+        );
+
+        let avail = SuperKMeansClusterer::new().with_parallelism(ClusteringParallelism::Available);
+        assert!(avail.pool.get().is_none());
+        let expected = std::thread::available_parallelism()
+            .map(NonZeroUsize::get)
+            .unwrap_or(1);
+        match avail.thread_pool() {
+            Some(pool) => assert_eq!(pool.current_num_threads(), expected),
+            None => assert!(expected <= 1),
+        }
+    }
+
+    #[test]
+    fn with_parallelism_resets_pool_and_assigner_on_clone() {
+        let options = VectorOptions::new(16, Metric::L2);
+        let data = blobs(500, 16);
+        let base = SuperKMeansClusterer::new()
+            .with_target_leaf_size(50)
+            .with_parallelism(ClusteringParallelism::Threads(
+                NonZeroUsize::new(2).unwrap(),
+            ));
+        let centroids = train(&base, &mut VecSource::new(data.clone(), 16));
+        base.assign(
+            &options,
+            &mut VecSource::new(data, 16),
+            &IvfCentroids::F32(centroids),
+        )
+        .unwrap();
+        let base_pool = base.thread_pool().expect("base pool initialized");
+        assert_eq!(base_pool.current_num_threads(), 2);
+        assert!(base.assigner.lock().unwrap().is_some());
+
+        let four = base
+            .clone()
+            .with_parallelism(ClusteringParallelism::Threads(
+                NonZeroUsize::new(4).unwrap(),
+            ));
+        assert!(four.pool.get().is_none());
+        assert!(four.assigner.lock().unwrap().is_none());
+        let four_pool = four.thread_pool().expect("four pool initialized");
+        assert_eq!(four_pool.current_num_threads(), 4);
+        assert!(!Arc::ptr_eq(&base_pool, &four_pool));
+
+        let sequential = base
+            .clone()
+            .with_parallelism(ClusteringParallelism::Sequential);
+        assert!(sequential.pool.get().is_none());
+        assert!(sequential.thread_pool().is_none());
+        assert!(sequential.assigner.lock().unwrap().is_none());
+
+        assert!(Arc::ptr_eq(&base_pool, &base.thread_pool().unwrap()));
+        assert!(base.assigner.lock().unwrap().is_some());
     }
 }

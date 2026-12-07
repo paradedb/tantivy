@@ -43,9 +43,10 @@ fn router_config() -> StackedIvfConfig {
 pub(super) fn build(
     options: &VectorOptions,
     centroids: &mut IvfCentroids,
+    pool: Option<Arc<rayon::ThreadPool>>,
 ) -> crate::Result<StackedIvf<InMemoryStore>> {
     let IvfCentroids::F32(matrix) = &*centroids;
-    let clusterer = SuperKMeansLevelClusterer::for_metric(options.metric());
+    let clusterer = SuperKMeansLevelClusterer::for_metric(options.metric()).with_pool(pool);
     let (index, permutation) = StackedIvfBuilder::new(
         matrix.values.clone(),
         matrix.rows,
@@ -105,13 +106,14 @@ impl StackedRouter<InMemoryStore> {
         options: &VectorOptions,
         centroids: &mut IvfCentroids,
         compressed: bool,
+        pool: Option<Arc<rayon::ThreadPool>>,
     ) -> crate::Result<Self> {
         if options.dim() == 0 || options.dim() > u32::MAX as usize {
             return Err(TantivyError::InvalidArgument(
                 "routing requires a positive supported dimension".into(),
             ));
         }
-        Self::from_index(build(options, centroids)?, options, compressed)
+        Self::from_index(build(options, centroids, pool)?, options, compressed)
     }
 
     pub(crate) fn from_index(

@@ -79,7 +79,7 @@ pub(super) fn empty_field(
     router: RouterKind,
 ) -> crate::Result<()> {
     let (field, opts) = (merge.field, merge.opts);
-    let router = train::build_router(router, opts, &mut no_centroids(opts))?;
+    let router = train::build_router(router, opts, &mut no_centroids(opts), None)?;
     let meta = VectorColMetadata::build_ivf(opts, merge.quantization)?;
     let mut entries = vec![(VectorEntry::Data, meta)];
     if merge.quantization.is_some() && !merge.streamed {

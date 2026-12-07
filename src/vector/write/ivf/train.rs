@@ -1,6 +1,8 @@
 //! The train step: a sample of a field's vectors streamed to the clusterer in source storage
 //! order, the clusterer's centroids, and the router over them.
 
+use std::sync::Arc;
+
 use super::source::MergeVectorSource;
 use super::{FieldMerge, IvfBuildTimings};
 use crate::schema::VectorOptions;
@@ -113,10 +115,11 @@ pub(super) fn build_router(
     router: RouterKind,
     opts: &VectorOptions,
     centroids: &mut IvfCentroids,
+    pool: Option<Arc<rayon::ThreadPool>>,
 ) -> crate::Result<BuiltRouter> {
     let IvfCentroids::F32(matrix) = &*centroids;
     let shape = (matrix.rows, matrix.dims, matrix.values.len());
-    let router = router.build(opts, centroids)?;
+    let router = router.build(opts, centroids, pool)?;
     let IvfCentroids::F32(matrix) = &*centroids;
     if (matrix.rows, matrix.dims, matrix.values.len()) != shape {
         return Err(TantivyError::InvalidArgument(

@@ -183,7 +183,7 @@ mod tests {
         let (dim, rows) = (65, 96);
         let options = VectorOptions::new(dim, Metric::L2);
         let mut centroids = vectors(dim, rows);
-        let built = StackedRouter::build(&options, &mut centroids, true)?;
+        let built = StackedRouter::build(&options, &mut centroids, true, None)?;
         assert!(built.level.parent.is_none());
         let mut payload = Vec::new();
         built.serialize(&mut payload)?;
@@ -258,7 +258,7 @@ mod tests {
         let (dim, rows) = (65, 96);
         let options = VectorOptions::new(dim, Metric::Cosine);
         let mut centroids = vectors(dim, rows);
-        let built = StackedRouter::build(&options, &mut centroids, true)?;
+        let built = StackedRouter::build(&options, &mut centroids, true, None)?;
         let mut payload = Vec::new();
         built.serialize(&mut payload)?;
         let topology_end = 21 + 4 + built.level.offsets.len() * 16;
@@ -333,7 +333,7 @@ mod tests {
             let dim = 65;
             let options = VectorOptions::new(dim, metric);
             let mut centroids = vectors(dim, 96);
-            let built = StackedRouter::build(&options, &mut centroids, true)?;
+            let built = StackedRouter::build(&options, &mut centroids, true, None)?;
             let mut payload = Vec::new();
             built.serialize(&mut payload)?;
             let IvfCentroids::F32(matrix) = centroids;
@@ -659,7 +659,7 @@ mod tests {
     fn empty_router_and_zero_request_return_no_candidates() -> crate::Result<()> {
         let options = VectorOptions::new(64, Metric::L2);
         let mut rows = vectors(64, 0);
-        let built = StackedRouter::build(&options, &mut rows, true)?;
+        let built = StackedRouter::build(&options, &mut rows, true, None)?;
         let mut payload = Vec::new();
         built.serialize(&mut payload)?;
         let opened = open(
@@ -743,7 +743,7 @@ mod tests {
             })
             .collect();
         let options = VectorOptions::new(dim, Metric::L2);
-        let index = super::super::stacked::build(&options, &mut rows)?;
+        let index = super::super::stacked::build(&options, &mut rows, None)?;
         let truth: Vec<_> = queries
             .iter()
             .map(|q| {
@@ -835,7 +835,7 @@ mod tests {
         let (dim, count, repeats) = (1024, 4096, 128);
         let options = VectorOptions::new(dim, Metric::Cosine);
         let mut centroids = vectors(dim, count);
-        let index = super::super::stacked::build(&options, &mut centroids)?;
+        let index = super::super::stacked::build(&options, &mut centroids, None)?;
         let raw = FileSlice::from(
             index
                 .vectors

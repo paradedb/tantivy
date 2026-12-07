@@ -75,14 +75,15 @@ impl RouterKind {
         self,
         options: &VectorOptions,
         centroids: &mut IvfCentroids,
+        pool: Option<Arc<rayon::ThreadPool>>,
     ) -> crate::Result<BuiltRouter> {
         match self {
             Self::Stacked => Ok(Router::Stacked(stacked::StackedRouter::build(
-                options, centroids, false,
+                options, centroids, false, pool,
             )?)),
             Self::Exact => Ok(Router::Exact(exact::build(options, centroids))),
             Self::QuantizedStacked => Ok(Router::Stacked(stacked::StackedRouter::build(
-                options, centroids, true,
+                options, centroids, true, pool,
             )?)),
         }
     }
@@ -365,7 +366,7 @@ mod tests {
     #[test]
     fn exact_router_rejects_assignment_candidates() -> Result<()> {
         let options = VectorOptions::new(1, Metric::L2);
-        let built = RouterKind::Exact.build(&options, &mut centroids())?;
+        let built = RouterKind::Exact.build(&options, &mut centroids(), None)?;
         assert!(matches!(
             built.assignment_candidates(&[0.0]),
             Err(TantivyError::InternalError(_))
@@ -377,7 +378,7 @@ mod tests {
     fn exact_router_opens_its_payload() -> crate::Result<()> {
         let options = VectorOptions::new(1, Metric::L2);
         let mut centroids = centroids();
-        let built = RouterKind::Exact.build(&options, &mut centroids)?;
+        let built = RouterKind::Exact.build(&options, &mut centroids, None)?;
         let mut bytes = Vec::new();
         built.serialize(&mut bytes)?;
         let rows = match centroids {
@@ -419,7 +420,7 @@ mod tests {
     fn open_stacked(dim: usize, n_per: usize) -> crate::Result<OpenedRouter> {
         let options = VectorOptions::new(dim, Metric::L2);
         let mut centroids = blob_centroids(dim, n_per);
-        let built = RouterKind::Stacked.build(&options, &mut centroids)?;
+        let built = RouterKind::Stacked.build(&options, &mut centroids, None)?;
         let mut bytes = Vec::new();
         built.serialize(&mut bytes)?;
         let rows = match centroids {
@@ -485,7 +486,8 @@ mod tests {
         ] {
             let mut centroids = centroids();
             let mut slot = Vec::new();
-            kind.build(&options, &mut centroids)?.serialize(&mut slot)?;
+            kind.build(&options, &mut centroids, None)?
+                .serialize(&mut slot)?;
             assert_eq!(slot[0], kind as u8);
             assert_eq!(open(slot, centroids)?.kind(), kind);
         }
