@@ -1,3 +1,5 @@
+use std::mem::size_of;
+
 use columnar::NumericalValue;
 use common::json_path_writer::{JSON_END_OF_PATH, JSON_PATH_SEGMENT_SEP};
 use common::{replace_in_place, JsonPathWriter};
@@ -6,7 +8,9 @@ use rustc_hash::FxHashMap;
 use crate::indexer::indexing_term::IndexingTerm;
 use crate::postings::{IndexingContext, IndexingPosition, PostingsWriter};
 use crate::schema::document::{ReferenceValue, ReferenceValueLeaf, Value};
-use crate::schema::{Type, DATE_TIME_PRECISION_INDEXED};
+use crate::schema::{
+    JsonDynamicMapping, JsonLeafType, ResolvedLeaf, Type, DATE_TIME_PRECISION_INDEXED,
+};
 use crate::time::format_description::well_known::Rfc3339;
 use crate::time::{OffsetDateTime, UtcOffset};
 use crate::tokenizer::TextAnalyzer;
@@ -83,6 +87,7 @@ fn index_json_object<'a, V: Value<'a>>(
     postings_writer: &mut dyn PostingsWriter,
     ctx: &mut IndexingContext,
     positions_per_path: &mut IndexingPositionsPerPath,
+    mut dynamic: Option<&mut JsonDynamicIndexing>,
 ) {
     for (json_path_segment, json_value_visitor) in json_visitor {
         if json_path_segment.as_bytes().contains(&JSON_END_OF_PATH) {
@@ -98,6 +103,7 @@ fn index_json_object<'a, V: Value<'a>>(
             postings_writer,
             ctx,
             positions_per_path,
+            dynamic.as_deref_mut(),
         );
         json_path_writer.pop();
     }
@@ -113,124 +119,40 @@ pub(crate) fn index_json_value<'a, V: Value<'a>>(
     postings_writer: &mut dyn PostingsWriter,
     ctx: &mut IndexingContext,
     positions_per_path: &mut IndexingPositionsPerPath,
+    mut dynamic: Option<&mut JsonDynamicIndexing>,
 ) {
-    let set_path_id = |term_buffer: &mut IndexingTerm, unordered_id: u32| {
-        term_buffer.truncate_value_bytes(0);
-        term_buffer.append_bytes(&unordered_id.to_be_bytes());
-    };
-    let set_type = |term_buffer: &mut IndexingTerm, typ: Type| {
-        term_buffer.append_bytes(&[typ.to_code()]);
-    };
-
     match json_value.as_value() {
-        ReferenceValue::Leaf(leaf) => match leaf {
-            ReferenceValueLeaf::Null => {}
-            ReferenceValueLeaf::Str(val) => {
-                let mut token_stream = text_analyzer.token_stream(val);
-                let unordered_id = ctx
-                    .path_to_unordered_id
-                    .get_or_allocate_unordered_id(json_path_writer.as_str());
-
-                // TODO: make sure the chain position works out.
-                set_path_id(term_buffer, unordered_id);
-                set_type(term_buffer, Type::Str);
-                let indexing_position = positions_per_path.get_position_from_id(unordered_id);
-                postings_writer.index_text(
-                    doc,
-                    &mut *token_stream,
-                    term_buffer,
-                    ctx,
-                    indexing_position,
-                );
-            }
-            ReferenceValueLeaf::U64(val) => {
-                // try to parse to i64, since when querying we will apply the same logic and prefer
-                // i64 values
-                set_path_id(
-                    term_buffer,
-                    ctx.path_to_unordered_id
-                        .get_or_allocate_unordered_id(json_path_writer.as_str()),
-                );
-                if let Ok(i64_val) = val.try_into() {
-                    term_buffer.append_type_and_fast_value::<i64>(i64_val);
-                } else {
-                    term_buffer.append_type_and_fast_value::<u64>(val);
+        ReferenceValue::Leaf(leaf) => {
+            let (leaf, unordered_id) = match dynamic {
+                Some(dynamic) => {
+                    let Some((leaf, unordered_id)) = index_typed_json_leaf(
+                        doc,
+                        leaf,
+                        dynamic,
+                        term_buffer,
+                        json_path_writer,
+                        postings_writer,
+                        ctx,
+                        positions_per_path,
+                    ) else {
+                        return;
+                    };
+                    (leaf, Some(unordered_id))
                 }
-                postings_writer.subscribe(doc, 0u32, term_buffer, ctx);
-            }
-            ReferenceValueLeaf::I64(val) => {
-                set_path_id(
-                    term_buffer,
-                    ctx.path_to_unordered_id
-                        .get_or_allocate_unordered_id(json_path_writer.as_str()),
-                );
-                term_buffer.append_type_and_fast_value(val);
-                postings_writer.subscribe(doc, 0u32, term_buffer, ctx);
-            }
-            ReferenceValueLeaf::F64(val) => {
-                if !val.is_finite() {
-                    return;
-                };
-                set_path_id(
-                    term_buffer,
-                    ctx.path_to_unordered_id
-                        .get_or_allocate_unordered_id(json_path_writer.as_str()),
-                );
-                // Normalize here is important.
-                // In the inverted index, we coerce all numerical values to their canonical
-                // representation.
-                //
-                // (We do the same thing on the query side)
-                match NumericalValue::F64(val).normalize() {
-                    NumericalValue::I64(val_i64) => {
-                        term_buffer.append_type_and_fast_value::<i64>(val_i64);
-                    }
-                    NumericalValue::U64(val_u64) => {
-                        term_buffer.append_type_and_fast_value::<u64>(val_u64);
-                    }
-                    NumericalValue::F64(val_f64) => {
-                        term_buffer.append_type_and_fast_value::<f64>(val_f64);
-                    }
-                }
-                postings_writer.subscribe(doc, 0u32, term_buffer, ctx);
-            }
-            ReferenceValueLeaf::Bool(val) => {
-                set_path_id(
-                    term_buffer,
-                    ctx.path_to_unordered_id
-                        .get_or_allocate_unordered_id(json_path_writer.as_str()),
-                );
-                term_buffer.append_type_and_fast_value(val);
-                postings_writer.subscribe(doc, 0u32, term_buffer, ctx);
-            }
-            ReferenceValueLeaf::Date(val) => {
-                set_path_id(
-                    term_buffer,
-                    ctx.path_to_unordered_id
-                        .get_or_allocate_unordered_id(json_path_writer.as_str()),
-                );
-                let val = val.truncate(DATE_TIME_PRECISION_INDEXED);
-                term_buffer.append_type_and_fast_value(val);
-                postings_writer.subscribe(doc, 0u32, term_buffer, ctx);
-            }
-            ReferenceValueLeaf::PreTokStr(_) => {
-                unimplemented!(
-                    "Pre-tokenized string support in dynamic fields is not yet implemented"
-                )
-            }
-            ReferenceValueLeaf::Bytes(_) => {
-                unimplemented!("Bytes support in dynamic fields is not yet implemented")
-            }
-            ReferenceValueLeaf::Facet(_) => {
-                unimplemented!("Facet support in dynamic fields is not yet implemented")
-            }
-            ReferenceValueLeaf::IpAddr(_) => {
-                unimplemented!("IP address support in dynamic fields is not yet implemented")
-            }
-            ReferenceValueLeaf::Custom(_) => {
-                unimplemented!("the JSON field does not support custom field types")
-            }
-        },
+                None => (leaf, None),
+            };
+            index_inferred_json_leaf(
+                doc,
+                leaf,
+                unordered_id,
+                text_analyzer,
+                term_buffer,
+                json_path_writer,
+                postings_writer,
+                ctx,
+                positions_per_path,
+            );
+        }
         ReferenceValue::Array(elements) => {
             for val in elements {
                 index_json_value(
@@ -242,6 +164,7 @@ pub(crate) fn index_json_value<'a, V: Value<'a>>(
                     postings_writer,
                     ctx,
                     positions_per_path,
+                    dynamic.as_deref_mut(),
                 );
             }
         }
@@ -255,9 +178,328 @@ pub(crate) fn index_json_value<'a, V: Value<'a>>(
                 postings_writer,
                 ctx,
                 positions_per_path,
+                dynamic,
             );
         }
     }
+}
+
+fn set_path_id(term_buffer: &mut IndexingTerm, unordered_id: u32) {
+    term_buffer.truncate_value_bytes(0);
+    term_buffer.append_bytes(&unordered_id.to_be_bytes());
+}
+
+fn set_type(term_buffer: &mut IndexingTerm, typ: Type) {
+    term_buffer.append_bytes(&[typ.to_code()]);
+}
+
+/// Indexes a leaf whose path is mapped to a type by the dynamic mapping.
+///
+/// Returns the leaf back, with its path id, if its type should be inferred (no rule and no
+/// fallback).
+#[expect(clippy::too_many_arguments)]
+fn index_typed_json_leaf<'a>(
+    doc: DocId,
+    leaf: ReferenceValueLeaf<'a>,
+    dynamic: &mut JsonDynamicIndexing,
+    term_buffer: &mut IndexingTerm,
+    json_path_writer: &JsonPathWriter,
+    postings_writer: &mut dyn PostingsWriter,
+    ctx: &mut IndexingContext,
+    positions_per_path: &mut IndexingPositionsPerPath,
+) -> Option<(ReferenceValueLeaf<'a>, u32)> {
+    if leaf == ReferenceValueLeaf::Null {
+        return None;
+    }
+    let unordered_id = ctx
+        .path_to_unordered_id
+        .get_or_allocate_unordered_id(json_path_writer.as_str());
+    let resolved = dynamic.resolve(unordered_id, json_path_writer.as_str());
+    let Some(leaf_type) = dynamic.mapping.leaf_type(resolved) else {
+        return Some((leaf, unordered_id));
+    };
+    let Some(coerced) = coerce_leaf(leaf, leaf_type) else {
+        // The value cannot be coerced to the mapped type: it is not indexed.
+        return None;
+    };
+    set_path_id(term_buffer, unordered_id);
+    match coerced {
+        CoercedLeaf::Str(text) => {
+            set_type(term_buffer, Type::Str);
+            let analyzer = dynamic.analyzer(resolved);
+            let mut token_stream = analyzer.token_stream(&text);
+            let indexing_position = positions_per_path.get_position_from_id(unordered_id);
+            postings_writer.index_text(
+                doc,
+                &mut *token_stream,
+                term_buffer,
+                ctx,
+                indexing_position,
+            );
+            return None;
+        }
+        CoercedLeaf::I64(val) => term_buffer.append_type_and_fast_value(val),
+        CoercedLeaf::U64(val) => term_buffer.append_type_and_fast_value(val),
+        CoercedLeaf::F64(val) => term_buffer.append_type_and_fast_value(val),
+        CoercedLeaf::Bool(val) => term_buffer.append_type_and_fast_value(val),
+        CoercedLeaf::Date(val) => {
+            term_buffer.append_type_and_fast_value(val.truncate(DATE_TIME_PRECISION_INDEXED))
+        }
+    }
+    postings_writer.subscribe(doc, 0u32, term_buffer, ctx);
+    None
+}
+
+/// Indexes a leaf, inferring its type from its value.
+#[expect(clippy::too_many_arguments)]
+fn index_inferred_json_leaf(
+    doc: DocId,
+    leaf: ReferenceValueLeaf,
+    known_unordered_id: Option<u32>,
+    text_analyzer: &mut TextAnalyzer,
+    term_buffer: &mut IndexingTerm,
+    json_path_writer: &JsonPathWriter,
+    postings_writer: &mut dyn PostingsWriter,
+    ctx: &mut IndexingContext,
+    positions_per_path: &mut IndexingPositionsPerPath,
+) {
+    let unordered_id = |ctx: &mut IndexingContext| {
+        known_unordered_id.unwrap_or_else(|| {
+            ctx.path_to_unordered_id
+                .get_or_allocate_unordered_id(json_path_writer.as_str())
+        })
+    };
+    match leaf {
+        ReferenceValueLeaf::Null => {}
+        ReferenceValueLeaf::Str(val) => {
+            let mut token_stream = text_analyzer.token_stream(val);
+            let unordered_id = unordered_id(ctx);
+
+            // TODO: make sure the chain position works out.
+            set_path_id(term_buffer, unordered_id);
+            set_type(term_buffer, Type::Str);
+            let indexing_position = positions_per_path.get_position_from_id(unordered_id);
+            postings_writer.index_text(
+                doc,
+                &mut *token_stream,
+                term_buffer,
+                ctx,
+                indexing_position,
+            );
+        }
+        ReferenceValueLeaf::U64(val) => {
+            // try to parse to i64, since when querying we will apply the same logic and prefer
+            // i64 values
+            set_path_id(term_buffer, unordered_id(ctx));
+            if let Ok(i64_val) = val.try_into() {
+                term_buffer.append_type_and_fast_value::<i64>(i64_val);
+            } else {
+                term_buffer.append_type_and_fast_value::<u64>(val);
+            }
+            postings_writer.subscribe(doc, 0u32, term_buffer, ctx);
+        }
+        ReferenceValueLeaf::I64(val) => {
+            set_path_id(term_buffer, unordered_id(ctx));
+            term_buffer.append_type_and_fast_value(val);
+            postings_writer.subscribe(doc, 0u32, term_buffer, ctx);
+        }
+        ReferenceValueLeaf::F64(val) => {
+            if !val.is_finite() {
+                return;
+            };
+            set_path_id(term_buffer, unordered_id(ctx));
+            // Normalize here is important.
+            // In the inverted index, we coerce all numerical values to their canonical
+            // representation.
+            //
+            // (We do the same thing on the query side)
+            match NumericalValue::F64(val).normalize() {
+                NumericalValue::I64(val_i64) => {
+                    term_buffer.append_type_and_fast_value::<i64>(val_i64);
+                }
+                NumericalValue::U64(val_u64) => {
+                    term_buffer.append_type_and_fast_value::<u64>(val_u64);
+                }
+                NumericalValue::F64(val_f64) => {
+                    term_buffer.append_type_and_fast_value::<f64>(val_f64);
+                }
+            }
+            postings_writer.subscribe(doc, 0u32, term_buffer, ctx);
+        }
+        ReferenceValueLeaf::Bool(val) => {
+            set_path_id(term_buffer, unordered_id(ctx));
+            term_buffer.append_type_and_fast_value(val);
+            postings_writer.subscribe(doc, 0u32, term_buffer, ctx);
+        }
+        ReferenceValueLeaf::Date(val) => {
+            set_path_id(term_buffer, unordered_id(ctx));
+            let val = val.truncate(DATE_TIME_PRECISION_INDEXED);
+            term_buffer.append_type_and_fast_value(val);
+            postings_writer.subscribe(doc, 0u32, term_buffer, ctx);
+        }
+        ReferenceValueLeaf::PreTokStr(_) => {
+            unimplemented!("Pre-tokenized string support in dynamic fields is not yet implemented")
+        }
+        ReferenceValueLeaf::Bytes(_) => {
+            unimplemented!("Bytes support in dynamic fields is not yet implemented")
+        }
+        ReferenceValueLeaf::Facet(_) => {
+            unimplemented!("Facet support in dynamic fields is not yet implemented")
+        }
+        ReferenceValueLeaf::IpAddr(_) => {
+            unimplemented!("IP address support in dynamic fields is not yet implemented")
+        }
+        ReferenceValueLeaf::Custom(_) => {
+            unimplemented!("the JSON field does not support custom field types")
+        }
+    }
+}
+
+/// Per-field state used to index a json field with a [`JsonDynamicMapping`].
+pub(crate) struct JsonDynamicIndexing {
+    mapping: JsonDynamicMapping,
+    /// One analyzer per leaf type (rules, then fallback). `None` for non-text types.
+    analyzers: Vec<Option<TextAnalyzer>>,
+    /// Resolution cache keyed by path ids shared across all json fields.
+    cache: FxHashMap<u32, ResolvedLeaf>,
+}
+
+impl JsonDynamicIndexing {
+    /// Creates the indexing state, fetching text analyzers with `get_analyzer`.
+    pub(crate) fn new<E>(
+        mapping: &JsonDynamicMapping,
+        mut get_analyzer: impl FnMut(&str) -> Result<TextAnalyzer, E>,
+    ) -> Result<Self, E> {
+        let analyzers = mapping
+            .leaf_types()
+            .map(|leaf_type| {
+                leaf_type
+                    .text_indexing()
+                    .map(|indexing| get_analyzer(indexing.tokenizer()))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>, E>>()?;
+        Ok(JsonDynamicIndexing {
+            mapping: mapping.clone(),
+            analyzers,
+            cache: FxHashMap::default(),
+        })
+    }
+
+    #[inline]
+    fn resolve(&mut self, unordered_id: u32, internal_path: &str) -> ResolvedLeaf {
+        *self
+            .cache
+            .entry(unordered_id)
+            .or_insert_with(|| self.mapping.resolve(internal_path))
+    }
+
+    pub(crate) fn mem_usage(&self) -> usize {
+        self.cache.capacity() * (size_of::<(u32, ResolvedLeaf)>() + size_of::<u8>())
+    }
+
+    fn analyzer(&mut self, resolved: ResolvedLeaf) -> &mut TextAnalyzer {
+        let idx = match resolved {
+            ResolvedLeaf::Rule(idx) => idx,
+            ResolvedLeaf::Fallback => self.mapping.rules().len(),
+            ResolvedLeaf::Inferred => unreachable!("inferred leaves have no dedicated analyzer"),
+        };
+        self.analyzers[idx]
+            .as_mut()
+            .expect("text leaf types always have an analyzer")
+    }
+}
+
+/// A json leaf value coerced to the type of a [`JsonLeafType`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CoercedLeaf<'a> {
+    Str(std::borrow::Cow<'a, str>),
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    Bool(bool),
+    Date(DateTime),
+}
+
+/// Coerces a json leaf value to the given leaf type.
+///
+/// Returns `None` if the value cannot be represented as the target type, in which case it
+/// should not be indexed.
+pub(crate) fn coerce_leaf<'a>(
+    leaf: ReferenceValueLeaf<'a>,
+    leaf_type: &JsonLeafType,
+) -> Option<CoercedLeaf<'a>> {
+    use std::borrow::Cow;
+    match leaf_type {
+        JsonLeafType::Str { .. } => {
+            let text: Cow<'a, str> = match leaf {
+                ReferenceValueLeaf::Str(text) => Cow::Borrowed(text),
+                ReferenceValueLeaf::I64(val) => Cow::Owned(val.to_string()),
+                ReferenceValueLeaf::U64(val) => Cow::Owned(val.to_string()),
+                ReferenceValueLeaf::F64(val) if val.is_finite() => Cow::Owned(val.to_string()),
+                ReferenceValueLeaf::Bool(val) => Cow::Owned(val.to_string()),
+                ReferenceValueLeaf::Date(val) => Cow::Owned(val.into_utc().format(&Rfc3339).ok()?),
+                _ => return None,
+            };
+            Some(CoercedLeaf::Str(text))
+        }
+        JsonLeafType::I64 => {
+            let val: i64 = match leaf {
+                ReferenceValueLeaf::I64(val) => val,
+                ReferenceValueLeaf::U64(val) => val.try_into().ok()?,
+                ReferenceValueLeaf::F64(val) => f64_to_integer(val)?,
+                ReferenceValueLeaf::Str(text) => text.trim().parse().ok()?,
+                _ => return None,
+            };
+            Some(CoercedLeaf::I64(val))
+        }
+        JsonLeafType::U64 => {
+            let val: u64 = match leaf {
+                ReferenceValueLeaf::U64(val) => val,
+                ReferenceValueLeaf::I64(val) => val.try_into().ok()?,
+                ReferenceValueLeaf::F64(val) => f64_to_integer(val)?,
+                ReferenceValueLeaf::Str(text) => text.trim().parse().ok()?,
+                _ => return None,
+            };
+            Some(CoercedLeaf::U64(val))
+        }
+        JsonLeafType::F64 => {
+            let val: f64 = match leaf {
+                ReferenceValueLeaf::F64(val) => val,
+                ReferenceValueLeaf::I64(val) => val as f64,
+                ReferenceValueLeaf::U64(val) => val as f64,
+                ReferenceValueLeaf::Str(text) => text.trim().parse().ok()?,
+                _ => return None,
+            };
+            val.is_finite().then_some(CoercedLeaf::F64(val))
+        }
+        JsonLeafType::Bool => match leaf {
+            ReferenceValueLeaf::Bool(val) => Some(CoercedLeaf::Bool(val)),
+            ReferenceValueLeaf::Str(text) => text.trim().parse().ok().map(CoercedLeaf::Bool),
+            _ => None,
+        },
+        JsonLeafType::Date => match leaf {
+            ReferenceValueLeaf::Date(val) => Some(CoercedLeaf::Date(val)),
+            ReferenceValueLeaf::Str(text) => parse_rfc3339(text.trim()).map(CoercedLeaf::Date),
+            _ => None,
+        },
+    }
+}
+
+fn f64_to_integer<T: TryFrom<i128>>(val: f64) -> Option<T> {
+    if !val.is_finite() || val.fract() != 0.0 {
+        return None;
+    }
+    // f64 integral values within the i128 range convert exactly.
+    if val.abs() >= 1e38 {
+        return None;
+    }
+    T::try_from(val as i128).ok()
+}
+
+pub(crate) fn parse_rfc3339(text: &str) -> Option<DateTime> {
+    let dt = OffsetDateTime::parse(text, &Rfc3339).ok()?;
+    DateTime::try_from_utc(dt.to_offset(UtcOffset::UTC))
 }
 
 /// Tries to infer a JSON type from a string and append it to the term.
@@ -380,9 +622,94 @@ pub(crate) fn encode_column_name(
 
 #[cfg(test)]
 mod tests {
-    use super::{convert_to_fast_value_and_append_to_json_term, split_json_path};
-    use crate::schema::Field;
-    use crate::Term;
+    use super::{
+        coerce_leaf, convert_to_fast_value_and_append_to_json_term, split_json_path, CoercedLeaf,
+        JsonDynamicIndexing,
+    };
+    use crate::schema::document::ReferenceValueLeaf as Leaf;
+    use crate::schema::{Field, JsonDynamicMapping, JsonLeafType, JsonPathPattern, ResolvedLeaf};
+    use crate::tokenizer::TokenizerManager;
+    use crate::{DateTime, Term};
+
+    #[test]
+    fn test_json_dynamic_cache_sparse_path_ids() {
+        const SPARSE_PATH_ID: u32 = 1024;
+
+        let mut mapping = JsonDynamicMapping::default();
+        mapping
+            .add_rule(JsonPathPattern::leaf_match("number"), JsonLeafType::I64)
+            .unwrap();
+        let tokenizers = TokenizerManager::default();
+        let mut first =
+            JsonDynamicIndexing::new(&mapping, |name| tokenizers.get(name).ok_or(())).unwrap();
+        let mut second =
+            JsonDynamicIndexing::new(&mapping, |name| tokenizers.get(name).ok_or(())).unwrap();
+        assert_eq!(first.mem_usage(), 0);
+        assert_eq!(first.resolve(0, "number"), ResolvedLeaf::Rule(0));
+        assert_eq!(
+            second.resolve(SPARSE_PATH_ID, "other"),
+            ResolvedLeaf::Inferred
+        );
+        assert_eq!(first.cache.len(), 1);
+        assert_eq!(second.cache.len(), 1);
+        assert!(first.mem_usage() > 0);
+        assert_eq!(first.mem_usage(), second.mem_usage());
+        let mem_usage = second.mem_usage();
+        assert_eq!(
+            second.resolve(SPARSE_PATH_ID, "other"),
+            ResolvedLeaf::Inferred
+        );
+        assert_eq!(second.mem_usage(), mem_usage);
+    }
+
+    #[test]
+    fn test_coerce_leaf() {
+        use CoercedLeaf as C;
+        let text = JsonLeafType::text("raw");
+        let date = DateTime::from_timestamp_secs(1_704_153_600);
+        let cases: Vec<(Leaf, JsonLeafType, Option<CoercedLeaf>)> = vec![
+            (Leaf::Str("hi"), text.clone(), Some(C::Str("hi".into()))),
+            (Leaf::I64(-3), text.clone(), Some(C::Str("-3".into()))),
+            (Leaf::Bool(true), text.clone(), Some(C::Str("true".into()))),
+            (
+                Leaf::Date(date),
+                text.clone(),
+                Some(C::Str("2024-01-02T00:00:00Z".into())),
+            ),
+            (Leaf::Bytes(b"x"), text.clone(), None),
+            (Leaf::I64(-3), JsonLeafType::I64, Some(C::I64(-3))),
+            (Leaf::U64(3), JsonLeafType::I64, Some(C::I64(3))),
+            (Leaf::U64(u64::MAX), JsonLeafType::I64, None),
+            (Leaf::F64(4.0), JsonLeafType::I64, Some(C::I64(4))),
+            (Leaf::F64(4.5), JsonLeafType::I64, None),
+            (Leaf::F64(f64::NAN), JsonLeafType::I64, None),
+            (Leaf::Str(" 12 "), JsonLeafType::I64, Some(C::I64(12))),
+            (Leaf::Str("abc"), JsonLeafType::I64, None),
+            (Leaf::Bool(true), JsonLeafType::I64, None),
+            (Leaf::I64(-1), JsonLeafType::U64, None),
+            (Leaf::Str("7"), JsonLeafType::U64, Some(C::U64(7))),
+            (Leaf::I64(2), JsonLeafType::F64, Some(C::F64(2.0))),
+            (Leaf::Str("2.5"), JsonLeafType::F64, Some(C::F64(2.5))),
+            (Leaf::F64(f64::INFINITY), JsonLeafType::F64, None),
+            (Leaf::Str("true"), JsonLeafType::Bool, Some(C::Bool(true))),
+            (Leaf::I64(1), JsonLeafType::Bool, None),
+            (Leaf::Date(date), JsonLeafType::Date, Some(C::Date(date))),
+            (
+                Leaf::Str("2024-01-02T00:00:00Z"),
+                JsonLeafType::Date,
+                Some(C::Date(date)),
+            ),
+            (Leaf::Str("2024-01-02"), JsonLeafType::Date, None),
+            (Leaf::I64(1_704_153_600), JsonLeafType::Date, None),
+        ];
+        for (leaf, leaf_type, expected) in cases {
+            assert_eq!(
+                coerce_leaf(leaf.clone(), &leaf_type),
+                expected,
+                "{leaf:?} as {leaf_type:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_json_writer() {

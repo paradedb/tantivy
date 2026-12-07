@@ -299,9 +299,9 @@ impl FieldType {
             FieldType::Str(text_options) => text_options
                 .get_indexing_options()
                 .map(|text_indexing| text_indexing.index_option()),
-            FieldType::JsonObject(json_object_options) => json_object_options
-                .get_text_indexing_options()
-                .map(|text_indexing| text_indexing.index_option()),
+            FieldType::JsonObject(json_object_options) => {
+                json_object_options.max_index_record_option()
+            }
             FieldType::Vector(_) => None,
             field_type => {
                 if field_type.is_indexed() {
@@ -426,9 +426,9 @@ impl FieldType {
                     None
                 }
             }
-            FieldType::JsonObject(ref json_obj_options) => json_obj_options
-                .get_text_indexing_options()
-                .map(TextFieldIndexing::index_option),
+            FieldType::JsonObject(ref json_obj_options) => {
+                json_obj_options.max_index_record_option()
+            }
             FieldType::IpAddr(ref ip_addr_options) => {
                 if ip_addr_options.is_indexed() {
                     Some(IndexRecordOption::Basic)

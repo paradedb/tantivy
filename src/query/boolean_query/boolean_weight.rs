@@ -1910,12 +1910,12 @@ fn is_include_occur(occur: Occur) -> bool {
 #[cfg(test)]
 mod tests {
     use std::ops::Bound;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     use columnar::ColumnType;
     use common::TinySet;
     use proptest::prelude::*;
+    use proptest::test_runner::TestCaseResult;
 
     use super::{create_aligned_scorers_for_intersection, BooleanWeight, ExecutionMode};
     use crate::query::bitmap_combination::BitmapCombination;
@@ -2141,10 +2141,6 @@ mod tests {
     }
 
     impl ClauseLeaf {
-        fn is_fast_field(&self) -> bool {
-            !matches!(self, ClauseLeaf::All | ClauseLeaf::Term { .. })
-        }
-
         fn matches(&self, doc: DocId) -> bool {
             match *self {
                 ClauseLeaf::All => true,
@@ -2268,6 +2264,7 @@ mod tests {
     #[test]
     fn candidate_scorer_preserves_boolean_matches_and_scores() -> crate::Result<()> {
         const DOCUMENTS: u32 = 1200;
+        const PROPERTY_CASES: u32 = 128;
         let mut schema = Schema::builder();
         let value = schema.add_u64_field("value", FAST);
         let tag = schema.add_text_field("tag", TextOptions::default().set_fast("raw"));
@@ -2305,12 +2302,10 @@ mod tests {
         writer.commit()?;
         let searcher = index.reader()?.searcher();
         let reader = searcher.segment_reader(0);
-        let hit_bitmap_with_deferred_fast_must = AtomicBool::new(false);
-
-        proptest!(ProptestConfig::with_cases(128), |(
-            clauses in prop::collection::vec(arb_clause(DOCUMENTS), 2..=5),
-            min_should in 0usize..=2,
-        )| {
+        let check_case = |clauses: Vec<(Occur, ClauseLeaf)>,
+                          min_should: usize,
+                          expect_bitmap: bool|
+         -> TestCaseResult {
             let query = BooleanQuery::with_minimum_required_clauses(
                 clauses
                     .iter()
@@ -2319,9 +2314,6 @@ mod tests {
                 min_should,
             );
             let expected_docs = expected_boolean_matches(&clauses, min_should, DOCUMENTS);
-            let has_fast_must = clauses
-                .iter()
-                .any(|(o, leaf)| *o == Occur::Must && leaf.is_fast_field());
 
             for scoring in [
                 EnableScoring::disabled_from_searcher(&searcher),
@@ -2330,12 +2322,11 @@ mod tests {
             ] {
                 let weight = query.weight(scoring).unwrap();
                 let mut ordinary = weight.scorer(reader, 1.0).unwrap();
-                if !scoring.is_scoring_enabled()
+                if expect_bitmap
+                    && !scoring.is_scoring_enabled()
                     && scoring.bitmap_postings_enabled()
-                    && has_fast_must
-                    && ordinary.is::<BitmapCombination>()
                 {
-                    hit_bitmap_with_deferred_fast_must.store(true, Ordering::Relaxed);
+                    prop_assert!(ordinary.is::<BitmapCombination>());
                 }
                 let mut ordinary_results = Vec::new();
                 while ordinary.doc() != TERMINATED {
@@ -2400,12 +2391,35 @@ mod tests {
                     prop_assert_eq!(candidate.score(), score);
                 }
             }
+            Ok(())
+        };
+        check_case(
+            vec![
+                (
+                    Occur::Must,
+                    ClauseLeaf::Term {
+                        kind: TermKind::Half,
+                        with_freqs: false,
+                    },
+                ),
+                (
+                    Occur::Must,
+                    ClauseLeaf::Range {
+                        lo: 0,
+                        hi: DOCUMENTS / 2,
+                    },
+                ),
+            ],
+            0,
+            true,
+        )
+        .unwrap();
+        proptest!(ProptestConfig::with_cases(PROPERTY_CASES), |(
+            clauses in prop::collection::vec(arb_clause(DOCUMENTS), 2..=5),
+            min_should in 0usize..=2,
+        )| {
+            check_case(clauses, min_should, false)?;
         });
-
-        assert!(
-            hit_bitmap_with_deferred_fast_must.load(Ordering::Relaxed),
-            "proptest should cover BitmapCombination with deferred fast-field Must clauses"
-        );
         Ok(())
     }
 
