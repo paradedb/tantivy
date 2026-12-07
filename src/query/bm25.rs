@@ -1,3 +1,4 @@
+use std::str::from_utf8;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -5,7 +6,7 @@ use rustc_hash::FxHashMap;
 use crate::fieldnorm::FieldNormReader;
 use crate::index::Bm25Params;
 use crate::query::Explanation;
-use crate::schema::Field;
+use crate::schema::{Field, FieldType};
 use crate::{Score, Searcher, Term};
 
 /// Provides the corpus-level statistics needed by BM25 scoring.
@@ -35,6 +36,11 @@ pub trait Bm25StatisticsProvider {
     /// Defaults to [`Bm25Params::DEFAULT`] (`k1 = 1.2`, `b = 0.75`).
     fn bm25_params(&self, _field: Field) -> Bm25Params {
         Bm25Params::default()
+    }
+
+    /// Returns BM25 parameters for a term, including JSON path overrides.
+    fn bm25_params_for_term(&self, term: &Term) -> Bm25Params {
+        self.bm25_params(term.field())
     }
 }
 
@@ -112,6 +118,21 @@ impl Bm25StatisticsProvider for Searcher {
             .bm25_params()
             .unwrap_or_default()
     }
+
+    fn bm25_params_for_term(&self, term: &Term) -> Bm25Params {
+        if let FieldType::JsonObject(options) =
+            self.schema().get_field_entry(term.field()).field_type()
+        {
+            if let Some((path, _)) = term.value().as_json() {
+                if let Ok(path) = from_utf8(&path[..path.len() - 1]) {
+                    if let Some(indexing) = options.text_indexing_for_path(path) {
+                        return indexing.bm25_params();
+                    }
+                }
+            }
+        }
+        self.bm25_params(term.field())
+    }
 }
 
 pub(crate) struct BatchedStatistics<'a> {
@@ -154,6 +175,10 @@ impl Bm25StatisticsProvider for BatchedStatistics<'_> {
 
     fn bm25_params(&self, field: Field) -> Bm25Params {
         self.provider.bm25_params(field)
+    }
+
+    fn bm25_params_for_term(&self, term: &Term) -> Bm25Params {
+        self.provider.bm25_params_for_term(term)
     }
 }
 
@@ -242,7 +267,7 @@ impl Bm25Weight {
         let total_num_tokens = statistics.total_num_tokens(field)?;
         let total_num_docs = statistics.total_num_docs()?;
         let average_fieldnorm = total_num_tokens as Score / total_num_docs as Score;
-        let params = statistics.bm25_params(field);
+        let params = statistics.bm25_params_for_term(&terms[0]);
 
         if terms.len() == 1 {
             let term_doc_freq = statistics.doc_freq(&terms[0])?;
