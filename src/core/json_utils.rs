@@ -1,3 +1,5 @@
+use std::mem::size_of;
+
 use columnar::NumericalValue;
 use common::json_path_writer::{JSON_END_OF_PATH, JSON_PATH_SEGMENT_SEP};
 use common::{replace_in_place, JsonPathWriter};
@@ -358,8 +360,8 @@ pub(crate) struct JsonDynamicIndexing {
     mapping: JsonDynamicMapping,
     /// One analyzer per leaf type (rules, then fallback). `None` for non-text types.
     analyzers: Vec<Option<TextAnalyzer>>,
-    /// Resolution cache, indexed by unordered path id (ids are dense).
-    cache: Vec<Option<ResolvedLeaf>>,
+    /// Resolution cache keyed by path ids shared across all json fields.
+    cache: FxHashMap<u32, ResolvedLeaf>,
 }
 
 impl JsonDynamicIndexing {
@@ -380,22 +382,20 @@ impl JsonDynamicIndexing {
         Ok(JsonDynamicIndexing {
             mapping: mapping.clone(),
             analyzers,
-            cache: Vec::new(),
+            cache: FxHashMap::default(),
         })
     }
 
     #[inline]
     fn resolve(&mut self, unordered_id: u32, internal_path: &str) -> ResolvedLeaf {
-        let idx = unordered_id as usize;
-        if let Some(Some(resolved)) = self.cache.get(idx) {
-            return *resolved;
-        }
-        if self.cache.len() <= idx {
-            self.cache.resize(idx + 1, None);
-        }
-        let resolved = self.mapping.resolve(internal_path);
-        self.cache[idx] = Some(resolved);
-        resolved
+        *self
+            .cache
+            .entry(unordered_id)
+            .or_insert_with(|| self.mapping.resolve(internal_path))
+    }
+
+    pub(crate) fn mem_usage(&self) -> usize {
+        self.cache.capacity() * (size_of::<(u32, ResolvedLeaf)>() + size_of::<u8>())
     }
 
     fn analyzer(&mut self, resolved: ResolvedLeaf) -> &mut TextAnalyzer {
@@ -624,10 +624,43 @@ pub(crate) fn encode_column_name(
 mod tests {
     use super::{
         coerce_leaf, convert_to_fast_value_and_append_to_json_term, split_json_path, CoercedLeaf,
+        JsonDynamicIndexing,
     };
     use crate::schema::document::ReferenceValueLeaf as Leaf;
-    use crate::schema::{Field, JsonLeafType};
+    use crate::schema::{Field, JsonDynamicMapping, JsonLeafType, JsonPathPattern, ResolvedLeaf};
+    use crate::tokenizer::TokenizerManager;
     use crate::{DateTime, Term};
+
+    #[test]
+    fn test_json_dynamic_cache_sparse_path_ids() {
+        const SPARSE_PATH_ID: u32 = 1024;
+
+        let mut mapping = JsonDynamicMapping::default();
+        mapping
+            .add_rule(JsonPathPattern::leaf_match("number"), JsonLeafType::I64)
+            .unwrap();
+        let tokenizers = TokenizerManager::default();
+        let mut first =
+            JsonDynamicIndexing::new(&mapping, |name| tokenizers.get(name).ok_or(())).unwrap();
+        let mut second =
+            JsonDynamicIndexing::new(&mapping, |name| tokenizers.get(name).ok_or(())).unwrap();
+        assert_eq!(first.mem_usage(), 0);
+        assert_eq!(first.resolve(0, "number"), ResolvedLeaf::Rule(0));
+        assert_eq!(
+            second.resolve(SPARSE_PATH_ID, "other"),
+            ResolvedLeaf::Inferred
+        );
+        assert_eq!(first.cache.len(), 1);
+        assert_eq!(second.cache.len(), 1);
+        assert!(first.mem_usage() > 0);
+        assert_eq!(first.mem_usage(), second.mem_usage());
+        let mem_usage = second.mem_usage();
+        assert_eq!(
+            second.resolve(SPARSE_PATH_ID, "other"),
+            ResolvedLeaf::Inferred
+        );
+        assert_eq!(second.mem_usage(), mem_usage);
+    }
 
     #[test]
     fn test_coerce_leaf() {

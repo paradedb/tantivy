@@ -1,4 +1,5 @@
 use std::io;
+use std::mem::size_of;
 
 use columnar::{ColumnarWriter, NumericalValue};
 use common::json_path_writer::JSON_PATH_SEGMENT_SEP;
@@ -138,6 +139,12 @@ impl FastFieldsWriter {
     /// The memory used (inclusive childs)
     pub fn mem_usage(&self) -> usize {
         self.columnar_writer.mem_usage()
+            + self
+                .per_field_json_dynamic
+                .iter()
+                .flatten()
+                .map(|dynamic| dynamic.trie.mem_usage())
+                .sum::<usize>()
     }
 
     pub(crate) fn sort_order(
@@ -479,6 +486,7 @@ struct JsonDynamicFastFields {
 #[derive(Default)]
 struct JsonPathTrie {
     nodes: Vec<JsonPathTrieNode>,
+    children_mem_usage: usize,
 }
 
 #[derive(Default)]
@@ -491,6 +499,15 @@ struct JsonPathTrieNode {
     resolved: Option<ResolvedLeaf>,
 }
 
+impl JsonPathTrieNode {
+    fn container_mem_usage(&self) -> usize {
+        self.children.capacity() * size_of::<(Box<str>, u32)>()
+            + self.children_index.as_ref().map_or(0, |index| {
+                index.capacity() * (size_of::<(Box<str>, usize)>() + size_of::<u8>())
+            })
+    }
+}
+
 impl JsonPathTrie {
     const ROOT: u32 = 0;
     /// Number of children above which a node gets a hash index.
@@ -499,7 +516,12 @@ impl JsonPathTrie {
     fn new() -> Self {
         JsonPathTrie {
             nodes: vec![JsonPathTrieNode::default()],
+            children_mem_usage: 0,
         }
+    }
+
+    fn mem_usage(&self) -> usize {
+        self.nodes.capacity() * size_of::<JsonPathTrieNode>() + self.children_mem_usage
     }
 
     #[inline]
@@ -535,10 +557,13 @@ impl JsonPathTrie {
         let child = self.nodes.len() as u32;
         self.nodes.push(JsonPathTrieNode::default());
         let node_data = &mut self.nodes[node as usize];
+        let previous_mem_usage = node_data.container_mem_usage();
+        let mut key_bytes = key.len();
         node_data.children.push((key.into(), child));
         node_data.cursor = node_data.children.len();
         if let Some(index) = &mut node_data.children_index {
             index.insert(key.into(), node_data.children.len() - 1);
+            key_bytes += key.len();
         } else if node_data.children.len() > Self::MAX_LINEAR_CHILDREN {
             node_data.children_index = Some(
                 node_data
@@ -548,7 +573,13 @@ impl JsonPathTrie {
                     .map(|(pos, (child_key, _))| (child_key.clone(), pos))
                     .collect(),
             );
+            key_bytes += node_data
+                .children
+                .iter()
+                .map(|(key, _)| key.len())
+                .sum::<usize>();
         }
+        self.children_mem_usage += node_data.container_mem_usage() - previous_mem_usage + key_bytes;
         child
     }
 }
@@ -643,7 +674,7 @@ mod tests {
 
     use super::{record_json_value_to_columnar_writer, FastFieldsWriter, JsonPathTrie};
     use crate::fastfield::writer::JSON_DEPTH_LIMIT;
-    use crate::schema::{Schema, FAST};
+    use crate::schema::{JsonLeafType, JsonObjectOptions, OwnedValue, Schema, FAST};
     use crate::DocId;
 
     #[test]
@@ -680,6 +711,43 @@ mod tests {
         let num_nodes = trie.nodes.len();
         assert_eq!(trie.child(a_x, "k42"), ids[42]);
         assert_eq!(trie.nodes.len(), num_nodes);
+    }
+
+    #[test]
+    fn test_json_dynamic_cache_mem_usage() -> crate::Result<()> {
+        const NUM_PATHS: usize = JsonPathTrie::MAX_LINEAR_CHILDREN * 2;
+        const KEY_LENGTH: usize = 1024;
+
+        let options = JsonObjectOptions::from(FAST).set_dynamic_fallback(JsonLeafType::I64);
+        let mut schema = Schema::builder();
+        let fields = [
+            schema.add_json_field("first", options.clone()),
+            schema.add_json_field("second", options),
+        ];
+        let mut writer = FastFieldsWriter::from_schema(&schema.build())?;
+        let columnar_mem_usage = writer.columnar_writer.mem_usage();
+        for field in fields {
+            let value = OwnedValue::Object(
+                (0..NUM_PATHS)
+                    .map(|i| {
+                        (
+                            format!("{i:0KEY_LENGTH$}"),
+                            OwnedValue::Str("invalid integer".to_string()),
+                        )
+                    })
+                    .collect(),
+            );
+            let doc = crate::doc!(field => value);
+            let before = writer.mem_usage();
+            writer.add_document(&doc)?;
+            assert_eq!(writer.columnar_writer.mem_usage(), columnar_mem_usage);
+            // Each key is owned by both the child vector and its hash index.
+            assert!(writer.mem_usage() >= before + NUM_PATHS * KEY_LENGTH * 2);
+            let after = writer.mem_usage();
+            writer.add_document(&doc)?;
+            assert_eq!(writer.mem_usage(), after);
+        }
+        Ok(())
     }
 
     #[test]
