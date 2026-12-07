@@ -346,10 +346,11 @@ impl IvfClusterer for SuperKMeansClusterer {
                         return Err(TantivyError::Cancelled);
                     }
                     let rows = meso.offsets[m]..meso.offsets[m + 1];
-                    let fine = kmeans.train_meso_cluster(
+                    let fine = kmeans.train_meso_cluster(&mut Matrix::new(
                         &kept.values[rows.start * dim..rows.end * dim],
                         rows.len(),
-                    );
+                        dim,
+                    ));
                     centroids.extend_from_slice(&fine.centroids);
                 }
             }
@@ -369,10 +370,11 @@ impl IvfClusterer for SuperKMeansClusterer {
                             return Err(TantivyError::Cancelled);
                         }
                         let rows = meso.offsets[m] - group_start..meso.offsets[m + 1] - group_start;
-                        let fine = kmeans.train_meso_cluster(
+                        let fine = kmeans.train_meso_cluster(&mut Matrix::new(
                             &group.values[rows.start * dim..rows.end * dim],
                             rows.len(),
-                        );
+                            dim,
+                        ));
                         centroids.extend_from_slice(&fine.centroids);
                     }
                     start = end;
@@ -402,14 +404,14 @@ impl IvfClusterer for SuperKMeansClusterer {
         let mut assignments = Vec::with_capacity(source.num_rows());
         let kmeans = self.assigner(options.dim(), options.metric().clusters_by_angle());
         let IvfCentroids::F32(centroids) = centroids;
+        let centroid_matrix = Matrix::new(&centroids.values, centroids.rows, centroids.dims);
         for_each_batch(
             source,
             self.budget_rows(options),
             |IvfTrainingVectors::F32(batch)| {
                 assignments.extend(kmeans.assign(
-                    &batch.matrix.values,
-                    centroids.values.as_slice(),
-                    batch.matrix.rows,
+                    Matrix::new(&batch.matrix.values, batch.matrix.rows, batch.matrix.dims),
+                    centroid_matrix,
                 ));
             },
         )?;
@@ -436,7 +438,11 @@ impl IvfClusterer for SuperKMeansClusterer {
         );
         let batch_rows = self.budget_rows(options);
         for_each_batch(source, batch_rows, |IvfTrainingVectors::F32(batch)| {
-            let (primary, secondary) = soar.assign(&batch.matrix.values, batch.matrix.rows);
+            let (primary, secondary) = soar.assign(Matrix::new(
+                &batch.matrix.values,
+                batch.matrix.rows,
+                batch.matrix.dims,
+            ));
             pairs.extend(
                 primary
                     .into_iter()
@@ -548,12 +554,16 @@ impl BatchAssigner<'_> {
     ) -> Result<Vec<(u32, Option<u32>)>> {
         match self {
             BatchAssigner::Nearest(kmeans) => Ok(kmeans
-                .assign(&batch.values, centroids.values.as_slice(), batch.rows)
+                .assign(
+                    Matrix::new(&batch.values, batch.rows, batch.dims),
+                    Matrix::new(&centroids.values, centroids.rows, centroids.dims),
+                )
                 .into_iter()
                 .map(|cluster| (cluster, None))
                 .collect()),
             BatchAssigner::Soar(soar) => {
-                let (primary, secondary) = soar.assign(&batch.values, batch.rows);
+                let (primary, secondary) =
+                    soar.assign(Matrix::new(&batch.values, batch.rows, batch.dims));
                 Ok(primary
                     .into_iter()
                     .zip(secondary)
