@@ -205,13 +205,14 @@ mod shape_tests {
     use crate::aggregation::agg_result::AggregationResults;
     use crate::aggregation::AggregationCollector;
     use crate::collector::{Count, DocSetCollector};
+    use crate::indexer::NoMergePolicy;
     use crate::query::{ExistsQuery, QueryParser, QueryParserError};
     use crate::schema::{
         Field, IndexRecordOption, JsonLeafType, JsonObjectOptions, JsonPathPattern, OwnedValue,
         Schema, TextFieldIndexing, FAST, STORED, STRING, TEXT,
     };
     use crate::tokenizer::{LowerCaser, RawTokenizer, TextAnalyzer, TokenizerManager};
-    use crate::{DocAddress, Index, IndexWriter};
+    use crate::{DocAddress, Index, IndexSettings, IndexSortByField, IndexWriter, Order, Searcher};
 
     /// Builds a single segment index with one json field named `attributes`.
     fn build(options: JsonObjectOptions, docs: Vec<OwnedValue>) -> (Index, Field) {
@@ -615,11 +616,9 @@ mod shape_tests {
         assert_eq!(exists("attributes.a_u64"), 2);
         assert_eq!(exists("attributes.b_f64"), 2);
         assert_eq!(exists("attributes.c_bool"), 2);
-        // Like any json numerical fast field, the column type is picked by the columnar
-        // writer from the recorded values (here, i64 and f64).
         let fast_fields = searcher.segment_reader(0).fast_fields();
         assert_eq!(
-            fast_fields.i64("attributes.a_u64").unwrap().first(1),
+            fast_fields.u64("attributes.a_u64").unwrap().first(1),
             Some(7)
         );
         assert_eq!(
@@ -630,6 +629,100 @@ mod shape_tests {
             fast_fields.bool("attributes.c_bool").unwrap().first(1),
             Some(false)
         );
+    }
+
+    #[test]
+    fn test_numeric_fast_field_types_survive_merge() -> crate::Result<()> {
+        const LARGE_UNSIGNED: u64 = i64::MAX as u64 + 1;
+
+        for sorted in [false, true] {
+            let options = JsonObjectOptions::from(TEXT | FAST)
+                .add_dynamic_rule(
+                    JsonPathPattern::path_match("nested.amount"),
+                    JsonLeafType::U64,
+                )
+                .add_dynamic_rule(JsonPathPattern::leaf_match("signed"), JsonLeafType::I64)
+                .add_dynamic_rule(JsonPathPattern::leaf_match("float"), JsonLeafType::F64);
+            let mut schema = Schema::builder();
+            let field = schema.add_json_field("attributes", options);
+            let root = schema.add_json_field(
+                "root",
+                JsonObjectOptions::from(TEXT | FAST).set_dynamic_fallback(JsonLeafType::U64),
+            );
+            let order = schema.add_u64_field("order", FAST);
+            let index = Index::builder()
+                .schema(schema.build())
+                .settings(IndexSettings {
+                    sort_by_field: sorted.then(|| IndexSortByField {
+                        field: "order".to_string(),
+                        order: Order::Desc,
+                    }),
+                    ..Default::default()
+                })
+                .create_in_ram()?;
+            let mut writer: IndexWriter = index.writer_for_tests()?;
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+            for (position, (value, root_value)) in [
+                (
+                    json!({"nested": {"amount": ["invalid", 1, 2, 3]}, "signed": 1, "float": 1}),
+                    OwnedValue::U64(1),
+                ),
+                (
+                    json!({"nested": {"amount": LARGE_UNSIGNED}, "signed": -1, "float": 1.5}),
+                    OwnedValue::U64(LARGE_UNSIGNED),
+                ),
+                (json!({"inferred": 1}), OwnedValue::Null),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                writer.add_document(crate::doc!(
+                    field => obj(value), root => root_value, order => position as u64
+                ))?;
+                writer.commit()?;
+            }
+            let check = |searcher: Searcher| -> crate::Result<()> {
+                let mut unsigned = Vec::new();
+                let mut signed = Vec::new();
+                let mut floats = Vec::new();
+                let mut roots = Vec::new();
+                let mut inferred = Vec::new();
+                for segment in searcher.segment_readers() {
+                    let fields = segment.fast_fields();
+                    if let Some(column) = fields.column_opt::<u64>("attributes.nested.amount")? {
+                        unsigned.extend(column.values.iter());
+                    }
+                    if let Some(column) = fields.column_opt::<i64>("attributes.signed")? {
+                        signed.extend(column.values.iter());
+                    }
+                    if let Some(column) = fields.column_opt::<f64>("attributes.float")? {
+                        floats.extend(column.values.iter());
+                    }
+                    if let Some(column) = fields.column_opt::<u64>("root")? {
+                        roots.extend(column.values.iter());
+                    }
+                    if let Some(column) = fields.column_opt::<i64>("attributes.inferred")? {
+                        inferred.extend(column.values.iter());
+                    }
+                }
+                unsigned.sort_unstable();
+                signed.sort_unstable();
+                floats.sort_by(f64::total_cmp);
+                roots.sort_unstable();
+                assert_eq!(unsigned, [1, 2, 3, LARGE_UNSIGNED]);
+                assert_eq!(signed, [-1, 1]);
+                assert_eq!(floats, [1.0, 1.5]);
+                assert_eq!(roots, [1, LARGE_UNSIGNED]);
+                assert_eq!(inferred, [1]);
+                Ok(())
+            };
+            check(index.reader()?.searcher())?;
+            let segments = index.searchable_segment_ids()?;
+            writer.merge(&segments).wait()?;
+            assert_eq!(index.searchable_segment_ids()?.len(), 1);
+            check(index.reader()?.searcher())?;
+        }
+        Ok(())
     }
 
     // ---- 4. root level leaves ----

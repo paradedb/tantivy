@@ -195,7 +195,7 @@ impl FastFieldsWriter {
                     doc_id,
                     leaf,
                     field_name,
-                    resolved,
+                    JsonPathTrie::ROOT,
                     dynamic,
                     &mut self.columnar_writer,
                 );
@@ -374,7 +374,7 @@ fn record_json_value_to_columnar_writer<'a, V: Value<'a>>(
             let ReferenceValue::Leaf(leaf) = value else {
                 unreachable!()
             };
-            record_typed_json_leaf(doc, leaf, column_name, resolved, dynamic, columnar_writer);
+            record_typed_json_leaf(doc, leaf, column_name, node, dynamic, columnar_writer);
             return;
         }
     }
@@ -497,6 +497,7 @@ struct JsonPathTrieNode {
     /// Position in `children` of the predicted next child.
     cursor: usize,
     resolved: Option<ResolvedLeaf>,
+    numeric_type_recorded: bool,
 }
 
 impl JsonPathTrieNode {
@@ -627,10 +628,11 @@ fn record_typed_json_leaf(
     doc: DocId,
     leaf: ReferenceValueLeaf,
     column_name: &str,
-    resolved: ResolvedLeaf,
+    node: u32,
     dynamic: &mut JsonDynamicFastFields,
     columnar_writer: &mut ColumnarWriter,
 ) {
+    let resolved = dynamic.resolve(node, column_name);
     let Some(leaf_type) = dynamic.mapping.leaf_type(resolved) else {
         return;
     };
@@ -638,6 +640,20 @@ fn record_typed_json_leaf(
     let Some(coerced) = coerce_leaf(leaf, leaf_type) else {
         return;
     };
+    if matches!(
+        leaf_type,
+        JsonLeafType::U64 | JsonLeafType::I64 | JsonLeafType::F64
+    ) {
+        let node = &mut dynamic.trie.nodes[node as usize];
+        if !node.numeric_type_recorded {
+            columnar_writer.record_column_type(
+                column_name,
+                value_type_to_column_type(leaf_type.value_type()).unwrap(),
+                false,
+            );
+            node.numeric_type_recorded = true;
+        }
+    }
     match coerced {
         CoercedLeaf::Str(text) => {
             let analyzer_idx = match resolved {
