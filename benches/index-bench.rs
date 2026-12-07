@@ -1,5 +1,8 @@
 use criterion::{criterion_group, criterion_main, BatchSize, Bencher, Criterion, Throughput};
-use tantivy::schema::{TantivyDocument, FAST, INDEXED, STORED, STRING, TEXT};
+use tantivy::schema::{
+    JsonLeafType, JsonObjectOptions, JsonPathPattern, TantivyDocument, FAST, INDEXED, STORED,
+    STRING, TEXT,
+};
 use tantivy::{tokenizer, Index, IndexWriter};
 
 const HDFS_LOGS: &str = include_str!("hdfs.json");
@@ -166,6 +169,58 @@ pub fn gh_index_benchmark(c: &mut Criterion) {
         schema_builder.add_json_field("json", FAST);
         schema_builder.build()
     };
+    // Same field, with typed path rules. Compared to `index-gh-{no,with}-commit` these measure
+    // the cost of the rules: `rules` uses all of them, the other variants isolate one kind of
+    // rule, and `nomatch` has a rule matching no path (cost of the rule machinery alone).
+    let json_rules_schema = |rules: &[(&str, JsonLeafType)], fallback: Option<JsonLeafType>| {
+        let mut options = JsonObjectOptions::from(TEXT | FAST);
+        for (pattern, leaf_type) in rules {
+            options =
+                options.add_dynamic_rule(JsonPathPattern::path_match(pattern), leaf_type.clone());
+        }
+        if let Some(fallback) = fallback {
+            options = options.set_dynamic_fallback(fallback);
+        }
+        let mut schema_builder = tantivy::schema::SchemaBuilder::new();
+        schema_builder.add_json_field("json", options);
+        schema_builder.build()
+    };
+    let rule_schemas = [
+        (
+            "rules",
+            json_rules_schema(
+                &[
+                    ("*_at", JsonLeafType::Date),
+                    ("*id", JsonLeafType::I64),
+                    ("*url", JsonLeafType::text("raw")),
+                    ("*.login", JsonLeafType::text("raw")),
+                ],
+                Some(JsonLeafType::text("default")),
+            ),
+        ),
+        (
+            "rules-dates",
+            json_rules_schema(&[("*_at", JsonLeafType::Date)], None),
+        ),
+        (
+            "rules-ids",
+            json_rules_schema(&[("*id", JsonLeafType::I64)], None),
+        ),
+        (
+            "rules-raw-text",
+            json_rules_schema(
+                &[
+                    ("*url", JsonLeafType::text("raw")),
+                    ("*.login", JsonLeafType::text("raw")),
+                ],
+                None,
+            ),
+        ),
+        (
+            "rules-nomatch",
+            json_rules_schema(&[("no.such.path", JsonLeafType::I64)], None),
+        ),
+    ];
 
     let mut group = c.benchmark_group("index-gh");
     group.throughput(Throughput::Bytes(GH_LOGS.len() as u64));
@@ -173,6 +228,17 @@ pub fn gh_index_benchmark(c: &mut Criterion) {
     group.bench_function("index-gh-no-commit", |b| {
         benchmark_dynamic_json(b, GH_LOGS, dynamic_schema.clone(), false, false)
     });
+    group.bench_function("index-gh-with-commit", |b| {
+        benchmark_dynamic_json(b, GH_LOGS, dynamic_schema.clone(), true, false)
+    });
+    for (name, schema) in &rule_schemas {
+        group.bench_function(format!("index-gh-{name}-no-commit"), |b| {
+            benchmark_dynamic_json(b, GH_LOGS, schema.clone(), false, false)
+        });
+        group.bench_function(format!("index-gh-{name}-with-commit"), |b| {
+            benchmark_dynamic_json(b, GH_LOGS, schema.clone(), true, false)
+        });
+    }
     group.bench_function("index-gh-fast", |b| {
         benchmark_dynamic_json(b, GH_LOGS, dynamic_schema_fast.clone(), false, false)
     });

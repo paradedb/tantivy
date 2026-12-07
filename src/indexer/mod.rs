@@ -14,6 +14,7 @@ mod flat_map_with_buffer;
 pub(crate) mod index_writer;
 pub(crate) mod index_writer_status;
 pub(crate) mod indexing_term;
+mod json_dynamic_test;
 mod log_merge_policy;
 mod merge_operation;
 pub(crate) mod merge_policy;

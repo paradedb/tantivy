@@ -1,12 +1,19 @@
 use std::io;
+use std::mem::size_of;
 
 use columnar::{ColumnType, ColumnarWriter, NumericalValue, StrColumnCodec};
+use common::json_path_writer::JSON_PATH_SEGMENT_SEP;
 use common::{DateTimePrecision, JsonPathWriter};
+use rustc_hash::FxHashMap;
 use tokenizer_api::Token;
 
 use crate::indexer::doc_id_mapping::DocIdMapping;
+use crate::json_utils::{coerce_leaf, CoercedLeaf};
 use crate::schema::document::{Document, ReferenceValue, ReferenceValueLeaf, Value};
-use crate::schema::{value_type_to_column_type, Field, FieldType, Schema, Type};
+use crate::schema::{
+    value_type_to_column_type, Field, FieldType, JsonDynamicMapping, JsonLeafType, ResolvedLeaf,
+    Schema, Type,
+};
 use crate::tokenizer::{TextAnalyzer, TokenizerManager};
 use crate::{DocId, TantivyError};
 
@@ -67,6 +74,8 @@ pub struct FastFieldsWriter {
     per_field_tokenizer: Vec<Option<TextAnalyzer>>,
     date_precisions: Vec<DateTimePrecision>,
     expand_dots: Vec<bool>,
+    /// For json fields with a dynamic mapping.
+    per_field_json_dynamic: Vec<Option<JsonDynamicFastFields>>,
     num_docs: DocId,
     // Buffer that we recycle to avoid allocation.
     json_path_buffer: JsonPathWriter,
@@ -93,6 +102,10 @@ impl FastFieldsWriter {
                 .collect();
         let mut expand_dots = vec![false; schema.num_fields()];
         let mut per_field_tokenizer: Vec<Option<TextAnalyzer>> = vec![None; schema.num_fields()];
+        let mut per_field_json_dynamic: Vec<Option<JsonDynamicFastFields>> =
+            std::iter::repeat_with(|| None)
+                .take(schema.num_fields())
+                .collect();
         // TODO see other types
         for (field_id, field_entry) in schema.fields() {
             if !field_entry.field_type().is_fast() {
@@ -114,6 +127,14 @@ impl FastFieldsWriter {
                 )?;
                 expand_dots[field_id.field_id() as usize] =
                     json_object_options.is_expand_dots_enabled();
+                if let Some(mapping) = json_object_options.get_dynamic_mapping() {
+                    per_field_json_dynamic[field_id.field_id() as usize] =
+                        Some(JsonDynamicFastFields::new(
+                            mapping,
+                            json_object_options.get_fast_field_tokenizer_name(),
+                            &tokenizer_manager,
+                        )?);
+                }
             }
             if let FieldType::Str(text_options) = field_entry.field_type() {
                 per_field_tokenizer[field_id.field_id() as usize] = resolve_fast_field_tokenizer(
@@ -144,6 +165,7 @@ impl FastFieldsWriter {
             num_docs: 0u32,
             date_precisions,
             expand_dots,
+            per_field_json_dynamic,
             json_path_buffer: JsonPathWriter::default(),
         })
     }
@@ -151,6 +173,12 @@ impl FastFieldsWriter {
     /// The memory used (inclusive childs)
     pub fn mem_usage(&self) -> usize {
         self.columnar_writer.mem_usage()
+            + self
+                .per_field_json_dynamic
+                .iter()
+                .flatten()
+                .map(|dynamic| dynamic.trie.mem_usage())
+                .sum::<usize>()
     }
 
     pub(crate) fn sort_order(
@@ -186,7 +214,29 @@ impl FastFieldsWriter {
             Some(name) => name,
         };
 
-        match value.as_value() {
+        let value = value.as_value();
+        if let (ReferenceValue::Leaf(_), Some(dynamic)) = (
+            &value,
+            &mut self.per_field_json_dynamic[field.field_id() as usize],
+        ) {
+            // A non-object value at the root of a json field with a dynamic mapping.
+            let resolved = dynamic.resolve(JsonPathTrie::ROOT, field_name);
+            if resolved != ResolvedLeaf::Inferred {
+                let ReferenceValue::Leaf(leaf) = value else {
+                    unreachable!()
+                };
+                record_typed_json_leaf(
+                    doc_id,
+                    leaf,
+                    field_name,
+                    JsonPathTrie::ROOT,
+                    dynamic,
+                    &mut self.columnar_writer,
+                );
+                return Ok(());
+            }
+        }
+        match value {
             ReferenceValue::Leaf(leaf) => match leaf {
                 ReferenceValueLeaf::Null => {}
                 ReferenceValueLeaf::Str(val) => {
@@ -268,6 +318,7 @@ impl FastFieldsWriter {
                 self.json_path_buffer.set_expand_dots(expand_dots);
 
                 let text_analyzer = &mut self.per_field_tokenizer[field.field_id() as usize];
+                let dynamic = self.per_field_json_dynamic[field.field_id() as usize].as_mut();
 
                 record_json_obj_to_columnar_writer::<V>(
                     doc_id,
@@ -276,6 +327,8 @@ impl FastFieldsWriter {
                     &mut self.json_path_buffer,
                     &mut self.columnar_writer,
                     text_analyzer,
+                    dynamic,
+                    JsonPathTrie::ROOT,
                 );
             }
         }
@@ -300,6 +353,7 @@ impl FastFieldsWriter {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn record_json_obj_to_columnar_writer<'a, V: Value<'a>>(
     doc: DocId,
     json_visitor: V::ObjectIter,
@@ -307,9 +361,15 @@ fn record_json_obj_to_columnar_writer<'a, V: Value<'a>>(
     json_path_buffer: &mut JsonPathWriter,
     columnar_writer: &mut columnar::ColumnarWriter,
     tokenizer: &mut Option<TextAnalyzer>,
+    mut dynamic: Option<&mut JsonDynamicFastFields>,
+    node: u32,
 ) {
     for (key, child) in json_visitor {
         json_path_buffer.push(key);
+        let child_node = match dynamic.as_deref_mut() {
+            Some(dynamic) => dynamic.trie.child(node, key),
+            None => node,
+        };
         record_json_value_to_columnar_writer(
             doc,
             child,
@@ -317,11 +377,14 @@ fn record_json_obj_to_columnar_writer<'a, V: Value<'a>>(
             json_path_buffer,
             columnar_writer,
             tokenizer,
+            dynamic.as_deref_mut(),
+            child_node,
         );
         json_path_buffer.pop();
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn record_json_value_to_columnar_writer<'a, V: Value<'a>>(
     doc: DocId,
     json_val: V,
@@ -329,13 +392,27 @@ fn record_json_value_to_columnar_writer<'a, V: Value<'a>>(
     json_path_writer: &mut JsonPathWriter,
     columnar_writer: &mut columnar::ColumnarWriter,
     tokenizer: &mut Option<TextAnalyzer>,
+    mut dynamic: Option<&mut JsonDynamicFastFields>,
+    node: u32,
 ) {
     if remaining_depth_limit == 0 {
         return;
     }
     remaining_depth_limit -= 1;
 
-    match json_val.as_value() {
+    let value = json_val.as_value();
+    if let (ReferenceValue::Leaf(_), Some(dynamic)) = (&value, dynamic.as_deref_mut()) {
+        let column_name = json_path_writer.as_str();
+        let resolved = dynamic.resolve(node, column_name);
+        if resolved != ResolvedLeaf::Inferred {
+            let ReferenceValue::Leaf(leaf) = value else {
+                unreachable!()
+            };
+            record_typed_json_leaf(doc, leaf, column_name, node, dynamic, columnar_writer);
+            return;
+        }
+    }
+    match value {
         ReferenceValue::Leaf(leaf) => match leaf {
             ReferenceValueLeaf::Null => {} // TODO: Handle null
             ReferenceValueLeaf::Str(val) => {
@@ -404,6 +481,8 @@ fn record_json_value_to_columnar_writer<'a, V: Value<'a>>(
                     json_path_writer,
                     columnar_writer,
                     tokenizer,
+                    dynamic.as_deref_mut(),
+                    node,
                 );
             }
         }
@@ -415,8 +494,226 @@ fn record_json_value_to_columnar_writer<'a, V: Value<'a>>(
                 json_path_writer,
                 columnar_writer,
                 tokenizer,
+                dynamic,
+                node,
             );
         }
+    }
+}
+
+/// Fast field state for a json field with a [`JsonDynamicMapping`].
+struct JsonDynamicFastFields {
+    mapping: JsonDynamicMapping,
+    /// One fast field analyzer per leaf type (rules, then fallback).
+    /// `None` for non-text types, or text recorded as is.
+    analyzers: Vec<Option<TextAnalyzer>>,
+    /// Resolution cache, as a trie over the object keys.
+    trie: JsonPathTrie,
+}
+
+/// Trie over json object keys, caching the resolution of each path.
+///
+/// Json documents of a given dataset tend to share the same structure and key order, so each
+/// node predicts that the next looked up child is the one following the last match. In that
+/// common case, a lookup is a single short string comparison. Otherwise we fall back on a
+/// linear scan, or on a hash map for nodes with many children.
+#[derive(Default)]
+struct JsonPathTrie {
+    nodes: Vec<JsonPathTrieNode>,
+    children_mem_usage: usize,
+}
+
+#[derive(Default)]
+struct JsonPathTrieNode {
+    children: Vec<(Box<str>, u32)>,
+    /// Index over `children`, built once a node has many children.
+    children_index: Option<FxHashMap<Box<str>, usize>>,
+    /// Position in `children` of the predicted next child.
+    cursor: usize,
+    resolved: Option<ResolvedLeaf>,
+    numeric_type_recorded: bool,
+}
+
+impl JsonPathTrieNode {
+    fn container_mem_usage(&self) -> usize {
+        self.children.capacity() * size_of::<(Box<str>, u32)>()
+            + self.children_index.as_ref().map_or(0, |index| {
+                index.capacity() * (size_of::<(Box<str>, usize)>() + size_of::<u8>())
+            })
+    }
+}
+
+impl JsonPathTrie {
+    const ROOT: u32 = 0;
+    /// Number of children above which a node gets a hash index.
+    const MAX_LINEAR_CHILDREN: usize = 16;
+
+    fn new() -> Self {
+        JsonPathTrie {
+            nodes: vec![JsonPathTrieNode::default()],
+            children_mem_usage: 0,
+        }
+    }
+
+    fn mem_usage(&self) -> usize {
+        self.nodes.capacity() * size_of::<JsonPathTrieNode>() + self.children_mem_usage
+    }
+
+    #[inline]
+    fn child(&mut self, node: u32, key: &str) -> u32 {
+        let node_data = &mut self.nodes[node as usize];
+        let num_children = node_data.children.len();
+        if num_children > 0 {
+            let predicted = node_data.cursor % num_children;
+            let (predicted_key, predicted_child) = &node_data.children[predicted];
+            if predicted_key.as_ref() == key {
+                node_data.cursor = predicted + 1;
+                return *predicted_child;
+            }
+        }
+        let found = if let Some(index) = &node_data.children_index {
+            index.get(key).map(|&pos| (pos, node_data.children[pos].1))
+        } else {
+            node_data
+                .children
+                .iter()
+                .position(|(child_key, _)| child_key.as_ref() == key)
+                .map(|pos| (pos, node_data.children[pos].1))
+        };
+        if let Some((pos, child)) = found {
+            node_data.cursor = pos + 1;
+            return child;
+        }
+        self.insert_child(node, key)
+    }
+
+    #[cold]
+    fn insert_child(&mut self, node: u32, key: &str) -> u32 {
+        let child = self.nodes.len() as u32;
+        self.nodes.push(JsonPathTrieNode::default());
+        let node_data = &mut self.nodes[node as usize];
+        let previous_mem_usage = node_data.container_mem_usage();
+        let mut key_bytes = key.len();
+        node_data.children.push((key.into(), child));
+        node_data.cursor = node_data.children.len();
+        if let Some(index) = &mut node_data.children_index {
+            index.insert(key.into(), node_data.children.len() - 1);
+            key_bytes += key.len();
+        } else if node_data.children.len() > Self::MAX_LINEAR_CHILDREN {
+            node_data.children_index = Some(
+                node_data
+                    .children
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, (child_key, _))| (child_key.clone(), pos))
+                    .collect(),
+            );
+            key_bytes += node_data
+                .children
+                .iter()
+                .map(|(key, _)| key.len())
+                .sum::<usize>();
+        }
+        self.children_mem_usage += node_data.container_mem_usage() - previous_mem_usage + key_bytes;
+        child
+    }
+}
+
+impl JsonDynamicFastFields {
+    fn new(
+        mapping: &JsonDynamicMapping,
+        field_fast_tokenizer: Option<&str>,
+        tokenizer_manager: &TokenizerManager,
+    ) -> crate::Result<Self> {
+        let analyzers = mapping
+            .leaf_types()
+            .map(|leaf_type| match leaf_type {
+                JsonLeafType::Str { fast_tokenizer, .. } => resolve_fast_field_tokenizer(
+                    tokenizer_manager,
+                    fast_tokenizer.as_deref().or(field_fast_tokenizer),
+                ),
+                _ => Ok(None),
+            })
+            .collect::<crate::Result<Vec<_>>>()?;
+        Ok(JsonDynamicFastFields {
+            mapping: mapping.clone(),
+            analyzers,
+            trie: JsonPathTrie::new(),
+        })
+    }
+
+    /// Resolves the leaf at `node`, whose column name is `column_name`.
+    #[inline]
+    fn resolve(&mut self, node: u32, column_name: &str) -> ResolvedLeaf {
+        let node = &mut self.trie.nodes[node as usize];
+        *node.resolved.get_or_insert_with(|| {
+            // The column name starts with the field name, followed by a segment separator.
+            let relative_path = column_name
+                .split_once(JSON_PATH_SEGMENT_SEP as char)
+                .map(|(_, relative_path)| relative_path)
+                .unwrap_or("");
+            self.mapping.resolve(relative_path)
+        })
+    }
+}
+
+/// Records a leaf whose path is mapped to a type by the dynamic mapping.
+fn record_typed_json_leaf(
+    doc: DocId,
+    leaf: ReferenceValueLeaf,
+    column_name: &str,
+    node: u32,
+    dynamic: &mut JsonDynamicFastFields,
+    columnar_writer: &mut ColumnarWriter,
+) {
+    let resolved = dynamic.resolve(node, column_name);
+    let Some(leaf_type) = dynamic.mapping.leaf_type(resolved) else {
+        return;
+    };
+    // Nulls and values that cannot be coerced to the mapped type are not recorded.
+    let Some(coerced) = coerce_leaf(leaf, leaf_type) else {
+        return;
+    };
+    if matches!(
+        leaf_type,
+        JsonLeafType::U64 | JsonLeafType::I64 | JsonLeafType::F64
+    ) {
+        let node = &mut dynamic.trie.nodes[node as usize];
+        if !node.numeric_type_recorded {
+            columnar_writer.record_column_type(
+                column_name,
+                value_type_to_column_type(leaf_type.value_type()).unwrap(),
+                false,
+            );
+            node.numeric_type_recorded = true;
+        }
+    }
+    match coerced {
+        CoercedLeaf::Str(text) => {
+            let analyzer_idx = match resolved {
+                ResolvedLeaf::Rule(idx) => idx,
+                _ => dynamic.mapping.rules().len(),
+            };
+            if let Some(analyzer) = dynamic.analyzers[analyzer_idx].as_mut() {
+                let mut token_stream = analyzer.token_stream(&text);
+                token_stream.process(&mut |token: &Token| {
+                    columnar_writer.record_str(doc, column_name, &token.text);
+                });
+            } else {
+                columnar_writer.record_str(doc, column_name, &text);
+            }
+        }
+        CoercedLeaf::I64(val) => {
+            columnar_writer.record_numerical(doc, column_name, NumericalValue::from(val))
+        }
+        CoercedLeaf::U64(val) => {
+            columnar_writer.record_numerical(doc, column_name, NumericalValue::from(val))
+        }
+        CoercedLeaf::F64(val) => {
+            columnar_writer.record_numerical(doc, column_name, NumericalValue::from(val))
+        }
+        CoercedLeaf::Bool(val) => columnar_writer.record_bool(doc, column_name, val),
+        CoercedLeaf::Date(val) => columnar_writer.record_datetime(doc, column_name, val),
     }
 }
 
@@ -425,10 +722,83 @@ mod tests {
     use columnar::{Column, ColumnarReader, ColumnarWriter, StrColumn};
     use common::JsonPathWriter;
 
-    use super::{record_json_value_to_columnar_writer, FastFieldsWriter};
+    use super::{record_json_value_to_columnar_writer, FastFieldsWriter, JsonPathTrie};
     use crate::fastfield::writer::JSON_DEPTH_LIMIT;
-    use crate::schema::{Schema, FAST};
+    use crate::schema::{JsonLeafType, JsonObjectOptions, OwnedValue, Schema, FAST};
     use crate::DocId;
+
+    #[test]
+    fn test_json_path_trie() {
+        let mut trie = JsonPathTrie::new();
+        let root = JsonPathTrie::ROOT;
+        let a = trie.child(root, "a");
+        let b = trie.child(root, "b");
+        let a_x = trie.child(a, "x");
+        assert_eq!(trie.nodes.len(), 4);
+        // Same order (predicted), then out of order, then repeated.
+        for keys in [["a", "b"], ["b", "a"], ["a", "a"]] {
+            let ids: Vec<u32> = keys.iter().map(|key| trie.child(root, key)).collect();
+            let expected: Vec<u32> = keys
+                .iter()
+                .map(|key| if *key == "a" { a } else { b })
+                .collect();
+            assert_eq!(ids, expected);
+        }
+        assert_eq!(trie.child(a, "x"), a_x);
+        assert_ne!(trie.child(b, "x"), a_x);
+
+        // Many children: switches to a hash index.
+        let ids: Vec<u32> = (0..100)
+            .map(|i| trie.child(a_x, &format!("k{i}")))
+            .collect();
+        assert!(trie.nodes[a_x as usize].children_index.is_some());
+        for i in (0..100).rev() {
+            assert_eq!(trie.child(a_x, &format!("k{i}")), ids[i]);
+            let node = &trie.nodes[a_x as usize];
+            assert_eq!(node.children_index.as_ref().unwrap()[&*format!("k{i}")], i);
+            assert_eq!(node.cursor, i + 1);
+        }
+        let num_nodes = trie.nodes.len();
+        assert_eq!(trie.child(a_x, "k42"), ids[42]);
+        assert_eq!(trie.nodes.len(), num_nodes);
+    }
+
+    #[test]
+    fn test_json_dynamic_cache_mem_usage() -> crate::Result<()> {
+        const NUM_PATHS: usize = JsonPathTrie::MAX_LINEAR_CHILDREN * 2;
+        const KEY_LENGTH: usize = 1024;
+
+        let options = JsonObjectOptions::from(FAST).set_dynamic_fallback(JsonLeafType::I64);
+        let mut schema = Schema::builder();
+        let fields = [
+            schema.add_json_field("first", options.clone()),
+            schema.add_json_field("second", options),
+        ];
+        let mut writer = FastFieldsWriter::from_schema(&schema.build())?;
+        let columnar_mem_usage = writer.columnar_writer.mem_usage();
+        for field in fields {
+            let value = OwnedValue::Object(
+                (0..NUM_PATHS)
+                    .map(|i| {
+                        (
+                            format!("{i:0KEY_LENGTH$}"),
+                            OwnedValue::Str("invalid integer".to_string()),
+                        )
+                    })
+                    .collect(),
+            );
+            let doc = crate::doc!(field => value);
+            let before = writer.mem_usage();
+            writer.add_document(&doc)?;
+            assert_eq!(writer.columnar_writer.mem_usage(), columnar_mem_usage);
+            // Each key is owned by both the child vector and its hash index.
+            assert!(writer.mem_usage() >= before + NUM_PATHS * KEY_LENGTH * 2);
+            let after = writer.mem_usage();
+            writer.add_document(&doc)?;
+            assert_eq!(writer.mem_usage(), after);
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_raw_fast_fields_bypass_tokenizer() {
@@ -550,6 +920,8 @@ mod tests {
                 &mut json_path,
                 &mut columnar_writer,
                 &mut None,
+                None,
+                0,
             );
         }
         let mut buffer = Vec::new();

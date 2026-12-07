@@ -5,11 +5,13 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::io;
 
 use columnar::{
     ColumnTypeAndCodec, ColumnarReader, MergeRowOrder, RowAddr, ShuffleMergeOrder, StackMergeOrder,
     StrColumnCodec,
 };
+use common::json_path_writer::JSON_PATH_SEGMENT_SEP;
 use common::TerminatingWrite;
 use measure_time::debug_time;
 
@@ -49,12 +51,12 @@ impl SegmentPlugin for FastFieldsPlugin {
         let mut fast_field_wrt: WritePtr =
             ctx.target_segment.index().directory().open_write(&path)?;
 
-        let required_columns = extract_fast_field_required_columns(ctx.schema);
         let columnars: Vec<&ColumnarReader> = ctx
             .readers
             .iter()
             .map(|reader| reader.fast_fields().columnar())
             .collect();
+        let required_columns = extract_fast_field_required_columns(ctx.schema, &columnars)?;
 
         // Clone the doc_id_mapping since convert_to_merge_order consumes it by value
         let doc_id_mapping = ctx.doc_id_mapping.clone();
@@ -194,8 +196,11 @@ fn convert_to_merge_order(
 ///
 /// The codec is `Dictionary` for all of the fields, except text and bytes fields configured
 /// with another codec.
-fn extract_fast_field_required_columns(schema: &Schema) -> Vec<(String, ColumnTypeAndCodec)> {
-    schema
+fn extract_fast_field_required_columns(
+    schema: &Schema,
+    columnars: &[&ColumnarReader],
+) -> io::Result<Vec<(String, ColumnTypeAndCodec)>> {
+    let mut required_columns: BTreeMap<String, ColumnTypeAndCodec> = schema
         .fields()
         .map(|(_, field_entry)| field_entry)
         .filter(|field_entry| field_entry.is_fast())
@@ -213,5 +218,124 @@ fn extract_fast_field_required_columns(schema: &Schema) -> Vec<(String, ColumnTy
                 .expect("only str and bytes columns have a non-dictionary codec");
             Some((column_name, column_type_and_codec))
         })
-        .collect()
+        .collect();
+    let dynamic_mappings: BTreeMap<_, _> = schema
+        .fields()
+        .filter_map(|(_, field)| {
+            let FieldType::JsonObject(options) = field.field_type() else {
+                return None;
+            };
+            if !options.is_fast() {
+                return None;
+            }
+            Some((field.name(), options.get_dynamic_mapping()?))
+        })
+        .collect();
+    if !dynamic_mappings.is_empty() {
+        for columnar in columnars {
+            for (column_name, handle) in columnar.iter_columns()? {
+                if handle.column_type().numerical_type().is_none() {
+                    continue;
+                }
+                let (field_name, path) = column_name
+                    .split_once(JSON_PATH_SEGMENT_SEP as char)
+                    .unwrap_or((&column_name, ""));
+                let Some(mapping) = dynamic_mappings.get(field_name) else {
+                    continue;
+                };
+                let Some(column_type) = mapping
+                    .resolve_leaf_type(path)
+                    .and_then(|leaf| value_type_to_column_type(leaf.value_type()))
+                    .filter(|column_type| column_type.numerical_type().is_some())
+                else {
+                    continue;
+                };
+                let column_type_and_codec =
+                    ColumnTypeAndCodec::new(column_type, StrColumnCodec::Dictionary)
+                        .expect("the dictionary codec is valid for every column type");
+                required_columns.insert(column_name, column_type_and_codec);
+            }
+        }
+    }
+    Ok(required_columns.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use columnar::{
+        merge_columnar_with_codecs, ColumnType, ColumnarReader, ColumnarWriter, NumericalValue,
+        StackMergeOrder, DEFAULT_CODEC_TYPES,
+    };
+
+    use super::extract_fast_field_required_columns;
+    use crate::json_utils::encode_column_name;
+    use crate::schema::{JsonLeafType, JsonObjectOptions, JsonPathPattern, Schema, FAST};
+
+    #[test]
+    fn test_merge_preserves_mapped_numeric_types_with_legacy_columns() -> io::Result<()> {
+        let mut schema = Schema::builder();
+        schema.add_json_field(
+            "attributes",
+            JsonObjectOptions::from(FAST)
+                .add_dynamic_rule(
+                    JsonPathPattern::path_match("nested.amount"),
+                    JsonLeafType::U64,
+                )
+                .add_dynamic_rule(JsonPathPattern::leaf_match("ratio"), JsonLeafType::F64),
+        );
+        schema.add_json_field(
+            "root",
+            JsonObjectOptions::from(FAST).set_dynamic_fallback(JsonLeafType::U64),
+        );
+        let schema = schema.build();
+        let amount = encode_column_name("attributes", "nested.amount", false);
+        let ratio = encode_column_name("attributes", "ratio", false);
+        let inferred = encode_column_name("attributes", "inferred", false);
+        let mapped_columns = [
+            (amount.as_str(), ColumnType::U64),
+            (ratio.as_str(), ColumnType::F64),
+            ("root", ColumnType::U64),
+        ];
+        let mut columnars = Vec::new();
+        for declared_types in [false, true] {
+            let mut writer = ColumnarWriter::default();
+            for (name, column_type) in mapped_columns {
+                if declared_types {
+                    writer.record_column_type(name, column_type, false);
+                }
+                let value: NumericalValue = if declared_types && column_type == ColumnType::F64 {
+                    1.0f64.into()
+                } else {
+                    1u64.into()
+                };
+                writer.record_numerical(0, name, value);
+            }
+            writer.record_numerical(0, &inferred, 1u64);
+            let mut bytes = Vec::new();
+            writer.serialize(1, None, &DEFAULT_CODEC_TYPES, &mut bytes)?;
+            columnars.push(ColumnarReader::open(bytes)?);
+        }
+        let readers: Vec<_> = columnars.iter().collect();
+        let required_columns = extract_fast_field_required_columns(&schema, &readers)?;
+        let mut bytes = Vec::new();
+        merge_columnar_with_codecs(
+            &readers,
+            &required_columns,
+            StackMergeOrder::stack(&readers).into(),
+            &DEFAULT_CODEC_TYPES,
+            &mut bytes,
+            || false,
+        )?;
+        let merged = ColumnarReader::open(bytes)?;
+        for (name, column_type) in mapped_columns {
+            assert_eq!(merged.read_columns(name)?[0].column_type(), column_type);
+        }
+        assert_eq!(
+            merged.read_columns(&inferred)?[0].column_type(),
+            ColumnType::I64
+        );
+        Ok(())
+    }
 }

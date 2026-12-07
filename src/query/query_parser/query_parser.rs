@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use common::json_path_writer::JSON_END_OF_PATH;
 use itertools::Itertools;
 use query_grammar::{UserInputAst, UserInputBound, UserInputLeaf, UserInputLiteral};
 use rustc_hash::FxHashMap;
@@ -20,8 +21,8 @@ use crate::query::{
     PhrasePrefixQuery, PhraseQuery, Query, RegexQuery, TermQuery, TermSetQuery,
 };
 use crate::schema::{
-    Facet, FacetParseError, Field, FieldType, IndexRecordOption, IntoIpv6Addr, JsonObjectOptions,
-    Schema, Term, TextFieldIndexing, Type,
+    Facet, FacetParseError, Field, FieldType, IndexRecordOption, IntoIpv6Addr, JsonLeafType,
+    JsonObjectOptions, Schema, Term, TextFieldIndexing, Type, DATE_TIME_PRECISION_INDEXED,
 };
 use crate::time::format_description::well_known::Rfc3339;
 use crate::time::OffsetDateTime;
@@ -210,6 +211,7 @@ pub struct QueryParser {
     default_fields: Vec<Field>,
     conjunction_by_default: bool,
     tokenizer_manager: TokenizerManager,
+    fast_field_tokenizer_manager: TokenizerManager,
     boost: FxHashMap<Field, Score>,
     fuzzy: FxHashMap<Field, Fuzzy>,
     regexes_allowed: bool,
@@ -264,6 +266,7 @@ impl QueryParser {
             schema,
             default_fields,
             tokenizer_manager,
+            fast_field_tokenizer_manager: TokenizerManager::default(),
             conjunction_by_default: false,
             boost: Default::default(),
             fuzzy: Default::default(),
@@ -281,7 +284,18 @@ impl QueryParser {
     ///  * an index
     ///  * a set of default fields used to search if no field is specifically defined in the query.
     pub fn for_index(index: &Index, default_fields: Vec<Field>) -> QueryParser {
-        QueryParser::new(index.schema(), default_fields, index.tokenizers().clone())
+        let mut parser =
+            QueryParser::new(index.schema(), default_fields, index.tokenizers().clone());
+        parser.set_fast_field_tokenizers(index.fast_field_tokenizer().clone());
+        parser
+    }
+
+    /// Sets the tokenizer manager used to normalize JSON text range boundaries.
+    ///
+    /// Use the same manager as the index's fast fields. [`QueryParser::for_index`] sets this
+    /// automatically; [`QueryParser::new`] uses the default fast field tokenizers.
+    pub fn set_fast_field_tokenizers(&mut self, tokenizers: TokenizerManager) {
+        self.fast_field_tokenizer_manager = tokenizers;
     }
 
     /// Set the default way to compose queries to a conjunction.
@@ -436,6 +450,66 @@ impl QueryParser {
         json_path: &str,
         phrase: &str,
     ) -> Result<Term, QueryParserError> {
+        if let FieldType::JsonObject(json_options) = self.schema.get_field_entry(field).field_type()
+        {
+            if !json_options.is_fast() {
+                return self.compute_set_term(field, json_path, phrase);
+            }
+            let mut term =
+                Term::from_field_json_path(field, json_path, json_options.is_expand_dots_enabled());
+            if let Some(JsonLeafType::Str { fast_tokenizer, .. }) =
+                resolve_json_leaf_type(json_options, &term)
+            {
+                if let Some(tokenizer_name) = fast_tokenizer
+                    .as_deref()
+                    .or(json_options.get_fast_field_tokenizer_name())
+                {
+                    return self.compute_json_text_term(
+                        term,
+                        phrase,
+                        tokenizer_name,
+                        &self.fast_field_tokenizer_manager,
+                    );
+                }
+                term.append_type_and_str(phrase);
+                return Ok(term);
+            }
+        }
+        self.compute_set_term(field, json_path, phrase)
+    }
+
+    fn compute_json_text_term(
+        &self,
+        mut term: Term,
+        phrase: &str,
+        tokenizer_name: &str,
+        tokenizer_manager: &TokenizerManager,
+    ) -> Result<Term, QueryParserError> {
+        let mut text_analyzer = tokenizer_manager.get(tokenizer_name).ok_or_else(|| {
+            QueryParserError::UnknownTokenizer {
+                field: self.schema.get_field_name(term.field()).to_string(),
+                tokenizer: tokenizer_name.to_string(),
+            }
+        })?;
+        let mut tokens: Vec<String> = Vec::new();
+        text_analyzer
+            .token_stream(phrase)
+            .process(&mut |token| tokens.push(token.text.clone()));
+        if tokens.len() != 1 {
+            return Err(QueryParserError::UnsupportedQuery(format!(
+                "Range query boundary cannot have multiple tokens: {phrase:?} [{tokens:?}]."
+            )));
+        }
+        term.append_type_and_str(&tokens[0]);
+        Ok(term)
+    }
+
+    fn compute_set_term(
+        &self,
+        field: Field,
+        json_path: &str,
+        phrase: &str,
+    ) -> Result<Term, QueryParserError> {
         let field_entry = self.schema.get_field_entry(field);
         let field_type = field_entry.field_type();
         let field_supports_ff_range_queries = field_type.is_fast()
@@ -504,6 +578,17 @@ impl QueryParser {
                     json_path,
                     json_options.is_expand_dots_enabled(),
                 );
+                if let Some(leaf_type) = resolve_json_leaf_type(json_options, &term) {
+                    let JsonLeafType::Str { indexing, .. } = leaf_type else {
+                        return typed_json_term(&term, leaf_type, phrase, false);
+                    };
+                    return self.compute_json_text_term(
+                        term,
+                        phrase,
+                        indexing.tokenizer(),
+                        &self.tokenizer_manager,
+                    );
+                }
                 if let Some(term) =
                     // Try to convert the phrase to a fast value
                     convert_to_fast_value_and_append_to_json_term(&term, phrase, false)
@@ -874,7 +959,7 @@ impl QueryParser {
                     .ok_or_else(|| QueryParserError::FieldDoesNotExist(full_path.clone())));
                 let (elements, errors) = elements
                     .into_iter()
-                    .map(|element| self.compute_boundary_term(field, json_path, &element))
+                    .map(|element| self.compute_set_term(field, json_path, &element))
                     .partition_result();
                 let logical_ast = LogicalAst::Leaf(Box::new(LogicalLiteral::Set { elements }));
                 (Some(logical_ast), errors)
@@ -1028,10 +1113,66 @@ fn generate_literals_for_json_object(
     tokenizer_manager: &TokenizerManager,
     json_options: &JsonObjectOptions,
 ) -> Result<Vec<LogicalLiteral>, QueryParserError> {
+    let term_with_path =
+        Term::from_field_json_path(field, json_path, json_options.is_expand_dots_enabled());
+
+    if let Some(leaf_type) = resolve_json_leaf_type(json_options, &term_with_path) {
+        // The path is mapped to a specific type by the dynamic mapping.
+        return match leaf_type {
+            JsonLeafType::Str { indexing, .. } => generate_text_literals_for_json_path(
+                field_name,
+                &term_with_path,
+                phrase,
+                slop,
+                prefix,
+                tokenizer_manager,
+                indexing,
+                Vec::new(),
+            ),
+            _ => Ok(vec![LogicalLiteral::Term(typed_json_term(
+                &term_with_path,
+                leaf_type,
+                phrase,
+                true,
+            )?)]),
+        };
+    }
+
     let text_options = json_options.get_text_indexing_options().ok_or_else(|| {
         // This should have been seen earlier really.
         QueryParserError::FieldNotIndexed(field_name.to_string())
     })?;
+    let mut logical_literals = Vec::new();
+
+    // Try to convert the phrase to a fast value
+    if let Some(term) = convert_to_fast_value_and_append_to_json_term(&term_with_path, phrase, true)
+    {
+        logical_literals.push(LogicalLiteral::Term(term));
+    }
+    generate_text_literals_for_json_path(
+        field_name,
+        &term_with_path,
+        phrase,
+        slop,
+        prefix,
+        tokenizer_manager,
+        text_options,
+        logical_literals,
+    )
+}
+
+/// Tokenizes `phrase` and appends the resulting term or phrase literals to `logical_literals`.
+#[expect(clippy::too_many_arguments)]
+fn generate_text_literals_for_json_path(
+    field_name: &str,
+    term_with_path: &Term,
+    phrase: &str,
+    slop: u32,
+    prefix: bool,
+    tokenizer_manager: &TokenizerManager,
+    text_options: &TextFieldIndexing,
+    mut logical_literals: Vec<LogicalLiteral>,
+) -> Result<Vec<LogicalLiteral>, QueryParserError> {
     let mut text_analyzer = tokenizer_manager
         .get(text_options.tokenizer())
         .ok_or_else(|| QueryParserError::UnknownTokenizer {
@@ -1039,25 +1180,14 @@ fn generate_literals_for_json_object(
             tokenizer: text_options.tokenizer().to_string(),
         })?;
     let index_record_option = text_options.index_option();
-    let mut logical_literals = Vec::new();
-
-    let get_term_with_path =
-        || Term::from_field_json_path(field, json_path, json_options.is_expand_dots_enabled());
-
-    // Try to convert the phrase to a fast value
-    if let Some(term) =
-        convert_to_fast_value_and_append_to_json_term(&get_term_with_path(), phrase, true)
-    {
-        logical_literals.push(LogicalLiteral::Term(term));
-    }
 
     // Try to tokenize the phrase and create Terms.
     let mut positions_and_terms = Vec::<(usize, Term)>::new();
     let mut token_stream = text_analyzer.token_stream(phrase);
     token_stream.process(&mut |token| {
-        let mut term = get_term_with_path();
+        let mut term = term_with_path.clone();
         term.append_type_and_str(&token.text);
-        positions_and_terms.push((token.position, term.clone()));
+        positions_and_terms.push((token.position, term));
     });
 
     if positions_and_terms.len() <= 1 {
@@ -1083,6 +1213,48 @@ fn generate_literals_for_json_object(
         prefix,
     });
     Ok(logical_literals)
+}
+
+/// Returns the leaf type the dynamic mapping of the json field assigns to the path of
+/// `term_with_path`, or `None` if the type should be inferred.
+fn resolve_json_leaf_type<'a>(
+    json_options: &'a JsonObjectOptions,
+    term_with_path: &Term,
+) -> Option<&'a JsonLeafType> {
+    let mapping = json_options.get_dynamic_mapping()?;
+    let path_bytes = term_with_path.serialized_value_bytes();
+    let path_len = path_bytes
+        .iter()
+        .position(|&b| b == JSON_END_OF_PATH)
+        .unwrap_or(path_bytes.len());
+    let internal_path = std::str::from_utf8(&path_bytes[..path_len]).ok()?;
+    mapping.resolve_leaf_type(internal_path)
+}
+
+/// Parses `phrase` as the (non-text) type `leaf_type` and appends it to the json term.
+fn typed_json_term(
+    term_with_path: &Term,
+    leaf_type: &JsonLeafType,
+    phrase: &str,
+    truncate_date_for_search: bool,
+) -> Result<Term, QueryParserError> {
+    let mut term = term_with_path.clone();
+    match leaf_type {
+        JsonLeafType::I64 => term.append_type_and_fast_value(i64::from_str(phrase)?),
+        JsonLeafType::U64 => term.append_type_and_fast_value(u64::from_str(phrase)?),
+        JsonLeafType::F64 => term.append_type_and_fast_value(f64::from_str(phrase)?),
+        JsonLeafType::Bool => term.append_type_and_fast_value(bool::from_str(phrase)?),
+        JsonLeafType::Date => {
+            let dt = OffsetDateTime::parse(phrase, &Rfc3339)?;
+            let mut dt = DateTime::from_utc(dt);
+            if truncate_date_for_search {
+                dt = dt.truncate(DATE_TIME_PRECISION_INDEXED);
+            }
+            term.append_type_and_fast_value(dt);
+        }
+        JsonLeafType::Str { .. } => term.append_type_and_str(phrase),
+    }
+    Ok(term)
 }
 
 fn convert_to_query(fuzzy: &FxHashMap<Field, Fuzzy>, logical_ast: LogicalAst) -> Box<dyn Query> {
