@@ -117,6 +117,27 @@ impl JsonObjectOptions {
         self.indexing.as_ref()
     }
 
+    /// Returns the text indexing options for an internal JSON path.
+    pub fn text_indexing_for_path(&self, path: &str) -> Option<&TextFieldIndexing> {
+        self.dynamic
+            .as_ref()
+            .and_then(|mapping| mapping.resolve_leaf_type(path))
+            .and_then(JsonLeafType::text_indexing)
+            .or(self.indexing.as_ref())
+    }
+
+    pub(crate) fn has_bitmap_postings(&self) -> bool {
+        self.indexing
+            .as_ref()
+            .is_some_and(TextFieldIndexing::bitmap_postings)
+            || self.dynamic.as_ref().is_some_and(|mapping| {
+                mapping
+                    .leaf_types()
+                    .filter_map(JsonLeafType::text_indexing)
+                    .any(TextFieldIndexing::bitmap_postings)
+            })
+    }
+
     /// Sets the field as stored
     #[must_use]
     pub fn set_stored(mut self) -> Self {

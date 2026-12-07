@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
 use std::io::{self, Write};
+use std::str::from_utf8;
 
+use common::json_path_writer::JSON_END_OF_PATH;
 use common::{BinarySerializable, CountingWriter, VInt};
 
 use super::TermInfo;
@@ -11,7 +13,7 @@ use crate::positions::PositionSerializer;
 use crate::postings::compression::{BlockEncoder, VIntEncoder, COMPRESSION_BLOCK_SIZE};
 use crate::postings::skip::SkipSerializer;
 use crate::query::Bm25Weight;
-use crate::schema::{Field, FieldEntry, IndexRecordOption, Schema};
+use crate::schema::{Field, FieldEntry, FieldType, IndexRecordOption, JsonObjectOptions, Schema};
 use crate::termdict::TermDictionaryBuilder;
 use crate::{DocId, Score};
 
@@ -126,6 +128,11 @@ impl InvertedIndexSerializer {
             fieldnorm_reader,
             bm25_params,
         )?;
+        if let FieldType::JsonObject(options) = field_entry.field_type() {
+            if options.get_dynamic_mapping().is_some() {
+                serializer.json_options = Some(options.clone());
+            }
+        }
         if let Some(pnorms_write) = self.pnorms_write.as_mut() {
             if field_entry.has_pnorms() {
                 serializer.pnorms_writer = Some(super::term_norms::TermNormsWriter::new(
@@ -169,6 +176,9 @@ pub struct FieldSerializer<'a, W: Write = WritePtr> {
     positions_serializer_opt: Option<PositionSerializer<&'a mut CountingWriter<W>>>,
     current_term_info: TermInfo,
     term_open: bool,
+    json_options: Option<JsonObjectOptions>,
+    last_json_path: Option<Vec<u8>>,
+    term_bitmap_enabled: bool,
     postings_write: &'a mut CountingWriter<W>,
     postings_start_offset: u64,
     pnorms_writer: Option<super::term_norms::TermNormsWriter<'a, W>>,
@@ -211,6 +221,9 @@ impl<'a, W: Write> FieldSerializer<'a, W> {
             positions_serializer_opt,
             current_term_info: TermInfo::default(),
             term_open: false,
+            json_options: None,
+            last_json_path: None,
+            term_bitmap_enabled: true,
             postings_write,
             postings_start_offset,
             pnorms_writer: None,
@@ -254,7 +267,25 @@ impl<'a, W: Write> FieldSerializer<'a, W> {
             "Called new_term, while the previous term was not closed."
         );
         self.term_open = true;
-        if let Some(writer) = self.bitmaps_writer.as_mut() {
+        if let Some(options) = &self.json_options {
+            if let Some(end) = term.iter().position(|&byte| byte == JSON_END_OF_PATH) {
+                let path = &term[..end];
+                if self.last_json_path.as_deref() != Some(path) {
+                    let path_str = from_utf8(path)
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                    if let Some(indexing) = options.text_indexing_for_path(path_str) {
+                        self.postings_serializer.bm25_params = indexing.bm25_params();
+                        self.term_bitmap_enabled = indexing.bitmap_postings();
+                    }
+                    self.last_json_path = Some(path.to_vec());
+                }
+            }
+        }
+        if let Some(writer) = self
+            .bitmaps_writer
+            .as_mut()
+            .filter(|_| self.term_bitmap_enabled)
+        {
             writer.new_term(term_doc_freq);
         }
         self.postings_serializer.clear();
@@ -281,7 +312,11 @@ impl<'a, W: Write> FieldSerializer<'a, W> {
     /// on the configuration of the field in the `Schema`.
     pub fn write_doc(&mut self, doc_id: DocId, term_freq: u32, position_deltas: &[u32]) {
         self.current_term_info.doc_freq += 1;
-        if let Some(writer) = self.bitmaps_writer.as_mut() {
+        if let Some(writer) = self
+            .bitmaps_writer
+            .as_mut()
+            .filter(|_| self.term_bitmap_enabled)
+        {
             writer.write_doc(doc_id);
         }
         self.postings_serializer.write_doc(doc_id, term_freq);
@@ -311,7 +346,11 @@ impl<'a, W: Write> FieldSerializer<'a, W> {
             self.current_term_info.pnorms_offset =
                 Some(self.pnorms_writer.as_mut().unwrap().write(norms)?);
         }
-        if let Some(writer) = self.bitmaps_writer.as_mut() {
+        if let Some(writer) = self
+            .bitmaps_writer
+            .as_mut()
+            .filter(|_| self.term_bitmap_enabled)
+        {
             self.current_term_info.bitmap_offset =
                 writer.close_term(self.current_term_info.doc_freq)?;
         }

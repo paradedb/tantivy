@@ -204,15 +204,21 @@ mod shape_tests {
     use crate::aggregation::agg_req::Aggregations;
     use crate::aggregation::agg_result::AggregationResults;
     use crate::aggregation::AggregationCollector;
-    use crate::collector::{Count, DocSetCollector};
+    use crate::collector::{Count, DocSetCollector, TopDocs};
+    use crate::index::BitmapPostingsConfig;
     use crate::indexer::NoMergePolicy;
-    use crate::query::{ExistsQuery, QueryParser, QueryParserError};
+    use crate::query::{
+        Bm25StatisticsProvider, Bm25Weight, ExistsQuery, QueryParser, QueryParserError, TermQuery,
+    };
     use crate::schema::{
         Field, IndexRecordOption, JsonLeafType, JsonObjectOptions, JsonPathPattern, OwnedValue,
         Schema, TextFieldIndexing, FAST, STORED, STRING, TEXT,
     };
     use crate::tokenizer::{LowerCaser, RawTokenizer, TextAnalyzer, TokenizerManager};
-    use crate::{DocAddress, Index, IndexSettings, IndexSortByField, IndexWriter, Order, Searcher};
+    use crate::{
+        Bm25Params, DocAddress, Index, IndexSettings, IndexSortByField, IndexWriter, Order,
+        Searcher, Term,
+    };
 
     /// Builds a single segment index with one json field named `attributes`.
     fn build(options: JsonObjectOptions, docs: Vec<OwnedValue>) -> (Index, Field) {
@@ -240,6 +246,82 @@ mod shape_tests {
     fn count(index: &Index, field: Field, query: &str) -> usize {
         try_count(index, field, query)
             .unwrap_or_else(|err| panic!("failed to parse {query:?}: {err:?}"))
+    }
+
+    #[test]
+    fn test_path_scoring_and_bitmap_options_survive_merge() -> crate::Result<()> {
+        const CUSTOM_K1: f32 = 2.0;
+        const CUSTOM_B: f32 = 1.0;
+        const SEGMENT_COUNT: usize = 2;
+        const TERM_FREQUENCY: u32 = 2;
+        const SCORE_TOLERANCE: f32 = 0.00001;
+        let custom_params = Bm25Params::new(CUSTOM_K1, CUSTOM_B);
+        let dense_docs = BitmapPostingsConfig::default().min_docs;
+        for fallback_bitmaps in [false, true] {
+            let fallback = TextFieldIndexing::default()
+                .set_tokenizer("default")
+                .set_index_option(IndexRecordOption::WithFreqsAndPositions)
+                .set_bitmap_postings(fallback_bitmaps);
+            let custom = fallback
+                .clone()
+                .set_bm25_params(custom_params)
+                .set_bitmap_postings(!fallback_bitmaps);
+            let options = JsonObjectOptions::default()
+                .set_indexing_options(fallback)
+                .add_dynamic_rule(
+                    JsonPathPattern::leaf_match("custom"),
+                    JsonLeafType::text_with_indexing(custom),
+                );
+            let mut schema = Schema::builder();
+            let field = schema.add_json_field("attributes", options);
+            let index = Index::create_in_ram(schema.build());
+            let mut writer: IndexWriter = index.writer_for_tests()?;
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+            for _ in 0..SEGMENT_COUNT {
+                for _ in 0..dense_docs {
+                    writer.add_document(crate::doc!(field => obj(json!({
+                        "custom": "rust rust", "nested": {"custom": "rust rust"}, "other": "rust rust"
+                    }))))?;
+                    writer.add_document(crate::doc!(field => obj(json!({}))))?;
+                }
+                writer.commit()?;
+            }
+            for merged in [false, true] {
+                if merged {
+                    writer.merge(&index.searchable_segment_ids()?).wait()?;
+                }
+                let searcher = index.reader()?.searcher();
+                for (path, expected_params, expected_bitmap) in [
+                    ("custom", custom_params, !fallback_bitmaps),
+                    ("nested.custom", custom_params, !fallback_bitmaps),
+                    ("other", Bm25Params::default(), fallback_bitmaps),
+                ] {
+                    let mut term = Term::from_field_json_path(field, path, true);
+                    term.append_type_and_str("rust");
+                    assert_eq!(searcher.bm25_params_for_term(&term), expected_params);
+                    let expected_weight = Bm25Weight::for_one_term(
+                        searcher.doc_freq(&term)?,
+                        searcher.total_num_docs()?,
+                        searcher.total_num_tokens(field)? as f32
+                            / searcher.total_num_docs()? as f32,
+                        expected_params,
+                    );
+                    let query = TermQuery::new(term.clone(), IndexRecordOption::WithFreqs);
+                    let hits = searcher.search(&query, &TopDocs::with_limit(1).order_by_score())?;
+                    assert_eq!(hits.len(), 1);
+                    assert!(
+                        (hits[0].0 - expected_weight.score(1, TERM_FREQUENCY)).abs()
+                            < SCORE_TOLERANCE
+                    );
+                    for segment in searcher.segment_readers() {
+                        let inverted = segment.inverted_index(field)?;
+                        let info = inverted.get_term_info(&term)?.unwrap();
+                        assert_eq!(info.bitmap_offset.is_some(), expected_bitmap);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

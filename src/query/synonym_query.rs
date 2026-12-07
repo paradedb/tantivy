@@ -79,7 +79,7 @@ impl SynonymQuery {
                 let total_num_tokens = statistics_provider.total_num_tokens(field)?;
                 let total_num_docs = statistics_provider.total_num_docs()?;
                 let average_fieldnorm = total_num_tokens as Score / total_num_docs as Score;
-                let params = statistics_provider.bm25_params(field);
+                let params = statistics_provider.bm25_params_for_term(&self.terms[0]);
                 // The largest document frequency, as in Lucene, so a rare synonym gets no idf
                 // boost.
                 let mut max_doc_freq: u64 = 0;
