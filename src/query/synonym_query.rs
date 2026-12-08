@@ -25,7 +25,7 @@ use crate::{DocId, Score, Term};
 /// * documents containing several variants outscoring documents containing a single variant, purely
 ///   because scores of separate clauses are summed.
 ///
-/// All terms must belong to the same field.
+/// All terms must belong to the same field and, for JSON, the same path.
 #[derive(Clone)]
 pub struct SynonymQuery {
     terms: Vec<Term>,
@@ -41,13 +41,14 @@ impl SynonymQuery {
     /// Creates a new `SynonymQuery` from the given terms.
     ///
     /// Panics if `terms` is empty or if the terms do not all belong to the
-    /// same field.
+    /// same field and, for JSON, the same path.
     pub fn new(terms: Vec<Term>) -> SynonymQuery {
         assert!(!terms.is_empty(), "SynonymQuery requires at least one term");
-        let field = terms[0].field();
         assert!(
-            terms[1..].iter().all(|term| term.field() == field),
-            "All SynonymQuery terms must belong to the same field."
+            terms[1..]
+                .iter()
+                .all(|term| terms[0].same_field_and_json_path(term)),
+            "All SynonymQuery terms must belong to the same field and JSON path."
         );
         let mut terms = terms;
         terms.sort();

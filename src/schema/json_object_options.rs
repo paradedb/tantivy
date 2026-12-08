@@ -3,13 +3,41 @@ use std::ops::BitOr;
 use common::JsonPathWriter;
 use serde::{Deserialize, Serialize};
 
-use super::json_dynamic::{
-    JsonDynamicMapping, JsonDynamicRule, JsonLeafType, JsonPathPattern, ResolvedLeaf,
-};
+use super::json_dynamic::{JsonDynamicMapping, JsonDynamicRule, JsonLeafType, JsonPathPattern};
 use super::text_options::{merge_fast_field_options, FastFieldTextOptions};
 use crate::json_utils::split_json_path;
 use crate::schema::flags::{FastFlag, SchemaFlagList, StoredFlag};
-use crate::schema::{IndexRecordOption, TextFieldIndexing, TextOptions};
+use crate::schema::{IndexRecordOption, TextFieldIndexing, TextOptions, Type};
+
+/// Fast-field coverage at one JSON path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonFastField {
+    /// The path has no fast field.
+    None,
+    /// All inferred values are stored.
+    All,
+    /// Values are mapped to this type before indexing and storage.
+    Mapped(Type),
+    /// Only inferred strings are stored.
+    InferredStrings,
+}
+
+impl JsonFastField {
+    /// Whether every indexed value at the path is represented in fast fields.
+    pub fn covers_all_values(self) -> bool {
+        matches!(self, Self::All | Self::Mapped(_))
+    }
+
+    pub(crate) fn supports_range_bound(self, bound: Type) -> bool {
+        let numeric = |typ| matches!(typ, Type::I64 | Type::U64 | Type::F64);
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Mapped(typ) => typ == bound || (numeric(typ) && numeric(bound)),
+            Self::InferredStrings => bound == Type::Str,
+        }
+    }
+}
 
 /// The `JsonObjectOptions` make it possible to
 /// configure how a json object field should be indexed and stored.
@@ -87,34 +115,40 @@ impl JsonObjectOptions {
         self.fast.is_some()
     }
 
-    /// Returns whether a dotted JSON path can be stored as a fast field.
+    /// Returns whether a dotted JSON path can store any values as a fast field.
     pub fn is_fast_for_path(&self, path: &str) -> bool {
-        if self.is_fast_for_all_paths() {
-            return true;
-        }
+        self.fast_field_for_path(path) != JsonFastField::None
+    }
+
+    /// Returns the fast-field coverage for a dotted JSON path.
+    pub fn fast_field_for_path(&self, path: &str) -> JsonFastField {
         let mut writer = JsonPathWriter::with_expand_dots(self.expand_dots_enabled);
         if !path.is_empty() {
             for segment in split_json_path(path) {
                 writer.push(&segment);
             }
         }
-        self.is_fast_for_internal_path(writer.as_str())
+        self.fast_field_for_internal_path(writer.as_str())
     }
 
-    pub(crate) fn is_fast_for_internal_path(&self, path: &str) -> bool {
-        if self.is_fast_for_all_paths() {
-            return true;
+    pub(crate) fn fast_field_for_internal_path(&self, path: &str) -> JsonFastField {
+        let all_paths_fast = self.is_fast_for_all_paths();
+        if let Some(mapping) = &self.dynamic {
+            let resolved = mapping.resolve(path);
+            if let Some(leaf_type) = mapping.leaf_type(resolved) {
+                return if all_paths_fast || mapping.is_fast(resolved) {
+                    JsonFastField::Mapped(leaf_type.value_type())
+                } else {
+                    JsonFastField::None
+                };
+            }
         }
-        let resolved = self
-            .dynamic
-            .as_ref()
-            .map_or(ResolvedLeaf::Inferred, |mapping| mapping.resolve(path));
-        match resolved {
-            ResolvedLeaf::Inferred => self.fast_inferred_strings.is_some(),
-            _ => self
-                .dynamic
-                .as_ref()
-                .is_some_and(|mapping| mapping.is_fast(resolved)),
+        if all_paths_fast {
+            JsonFastField::All
+        } else if self.fast_inferred_strings.is_some() {
+            JsonFastField::InferredStrings
+        } else {
+            JsonFastField::None
         }
     }
 

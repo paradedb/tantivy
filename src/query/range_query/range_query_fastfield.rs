@@ -13,13 +13,14 @@ use common::bounds::{BoundsRange, TransformBound};
 
 use super::contiguous_doc_set::ContiguousDocSet;
 use super::fast_field_range_doc_set::RangeDocSet;
+use super::range_query::RangeQuery;
 use super::sorted_internals::sorted_doc_range_for_bounds;
 use crate::index::SegmentReader;
 use crate::query::{
     AllScorer, CandidateHint, ConstScorer, EmptyScorer, EnableScoring, Explanation, Query, Scorer,
     UnpositionedScorer, Weight,
 };
-use crate::schema::{Type, ValueBytes};
+use crate::schema::{FieldType, Type, ValueBytes};
 use crate::{DocId, DocSet, Order, Result, Score, TantivyError, Term};
 
 #[derive(Clone, Debug)]
@@ -37,7 +38,20 @@ impl FastFieldRangeQuery {
 }
 
 impl Query for FastFieldRangeQuery {
-    fn weight(&self, _enable_scoring: EnableScoring<'_>) -> crate::Result<Box<dyn Weight>> {
+    fn weight(&self, enable_scoring: EnableScoring<'_>) -> crate::Result<Box<dyn Weight>> {
+        if let Some(term) = self.bounds.get_inner() {
+            if let FieldType::JsonObject(options) = enable_scoring
+                .schema()
+                .get_field_entry(term.field())
+                .field_type()
+            {
+                RangeQuery::validate_json_range(
+                    options,
+                    &self.bounds.lower_bound,
+                    &self.bounds.upper_bound,
+                )?;
+            }
+        }
         Ok(Box::new(FastFieldRangeWeight::new(self.bounds.clone())))
     }
 }
