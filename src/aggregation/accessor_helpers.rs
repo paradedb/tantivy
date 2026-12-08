@@ -7,6 +7,7 @@ use columnar::{BytesColumn, Column, ColumnType, DynamicColumn, DynamicColumnHand
 use crate::aggregation::value_source::ValueSource;
 use crate::aggregation::{f64_to_fastfield_u64, Key, ValueSourceRegistry};
 use crate::index::SegmentReader;
+use crate::schema::{value_type_to_column_type, FieldType, JsonFastField, Schema};
 
 /// Get the missing value as internal u64 representation
 ///
@@ -172,6 +173,35 @@ pub(crate) fn build_empty_value_source(
     }
 }
 
+pub(crate) fn validate_selective_json_fast_field(
+    schema: &Schema,
+    field_name: &str,
+    allowed_column_types: Option<&[ColumnType]>,
+) -> crate::Result<()> {
+    let Some((field, path)) = schema.find_field(field_name) else {
+        return Ok(());
+    };
+    let FieldType::JsonObject(options) = schema.get_field_entry(field).field_type() else {
+        return Ok(());
+    };
+    if !options.is_fast() || options.is_fast_for_all_paths() {
+        return Ok(());
+    }
+    let allowed = |typ| allowed_column_types.is_none_or(|types| types.contains(&typ));
+    let supported = match options.fast_field_for_path(path) {
+        JsonFastField::All => true,
+        JsonFastField::Mapped(typ) => value_type_to_column_type(typ).is_some_and(allowed),
+        JsonFastField::InferredStrings => allowed(ColumnType::Str),
+        JsonFastField::None => false,
+    };
+    if !supported {
+        return Err(crate::TantivyError::SchemaError(format!(
+            "JSON path '{field_name}' has no compatible columnar type for this aggregation"
+        )));
+    }
+    Ok(())
+}
+
 /// Opens the fast-field columns of `field_name` whose type is allowed, in columnar order.
 ///
 /// Text columns are opened as `StrColumn`, so that the source carries its dictionary. Other
@@ -184,6 +214,7 @@ fn open_physical_column_value_sources(
     allowed_column_types: Option<&[ColumnType]>,
     first_only: bool,
 ) -> crate::Result<Vec<Box<dyn ValueSource>>> {
+    validate_selective_json_fast_field(reader.schema(), field_name, allowed_column_types)?;
     let column_handles: Vec<DynamicColumnHandle> =
         reader.fast_fields().dynamic_column_handles(field_name)?;
     let mut sources: Vec<Box<dyn ValueSource>> = Vec::with_capacity(column_handles.len());

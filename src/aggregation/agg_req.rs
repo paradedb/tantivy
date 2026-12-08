@@ -28,12 +28,17 @@
 
 use std::collections::HashSet;
 
+use columnar::ColumnType;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
+use super::accessor_helpers::{
+    get_numeric_or_date_column_types, validate_selective_json_fast_field,
+};
 use super::bucket::{
-    CompositeAggregation, DateHistogramAggregationReq, FilterAggregation, HistogramAggregation,
-    MultiTermsAggregation, RangeAggregation, TermsAggregation,
+    CompositeAggregation, CompositeAggregationSource, DateHistogramAggregationReq,
+    FilterAggregation, HistogramAggregation, MultiTermsAggregation, RangeAggregation,
+    TermsAggregation,
 };
 use super::metric::{
     AverageAggregation, CardinalityAggregationReq, CountAggregation, ExtendedStatsAggregation,
@@ -159,13 +164,12 @@ pub fn validate_aggregation_fields_exist(
     aggs: &Aggregations,
     reader: &crate::SegmentReader,
 ) -> crate::Result<()> {
-    let field_names = get_fast_field_names(aggs);
     let schema = reader.schema();
-
-    for field_name in field_names {
-        // Check if the field is either directly in the schema or could be part of a json field
-        // present in the schema, and verify it's a fast field.
-        if let Some((field, path)) = schema.find_field(&field_name) {
+    for agg in aggs.values() {
+        for field_name in agg.agg.get_fast_field_names() {
+            let (field, path) = schema
+                .find_field(field_name)
+                .ok_or_else(|| crate::TantivyError::FieldNotFound(field_name.to_string()))?;
             let field_type = schema.get_field_entry(field).field_type();
             let is_fast = match field_type {
                 FieldType::JsonObject(options) => options.is_fast_for_path(path),
@@ -173,13 +177,16 @@ pub fn validate_aggregation_fields_exist(
             };
             if !is_fast {
                 return Err(crate::TantivyError::SchemaError(format!(
-                    "Field '{}' is not a fast field. Aggregations require fast fields.",
-                    field_name
+                    "Field '{field_name}' is not a fast field. Aggregations require fast fields."
                 )));
             }
-        } else {
-            return Err(crate::TantivyError::FieldNotFound(field_name));
+            validate_selective_json_fast_field(
+                schema,
+                field_name,
+                agg.agg.required_column_types(field_name),
+            )?;
         }
+        validate_aggregation_fields_exist(&agg.sub_aggregation, reader)?;
     }
 
     Ok(())
@@ -274,6 +281,37 @@ impl AggregationVariants {
             AggregationVariants::Percentiles(per) => vec![per.field_name()],
             AggregationVariants::TopHits(top_hits) => top_hits.field_names(),
             AggregationVariants::Cardinality(per) => vec![per.field_name()],
+        }
+    }
+
+    fn required_column_types(&self, field: &str) -> Option<&'static [ColumnType]> {
+        match self {
+            Self::Range(_)
+            | Self::Histogram(_)
+            | Self::Average(_)
+            | Self::Max(_)
+            | Self::Min(_)
+            | Self::Stats(_)
+            | Self::ExtendedStats(_)
+            | Self::Sum(_)
+            | Self::Percentiles(_) => Some(get_numeric_or_date_column_types()),
+            Self::DateHistogram(_) => Some(&[ColumnType::DateTime]),
+            Self::Composite(composite) => {
+                if composite.sources.iter().any(|source| {
+                    matches!(source, CompositeAggregationSource::DateHistogram(_))
+                        && source.field() == field
+                }) {
+                    Some(&[ColumnType::DateTime])
+                } else if composite.sources.iter().any(|source| {
+                    matches!(source, CompositeAggregationSource::Histogram(_))
+                        && source.field() == field
+                }) {
+                    Some(get_numeric_or_date_column_types())
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
 
