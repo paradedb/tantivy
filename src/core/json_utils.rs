@@ -412,7 +412,7 @@ impl JsonDynamicIndexing {
 
 /// A json leaf value coerced to the type of a [`JsonLeafType`].
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum CoercedLeaf<'a> {
+pub enum CoercedLeaf<'a> {
     Str(std::borrow::Cow<'a, str>),
     I64(i64),
     U64(u64),
@@ -425,7 +425,7 @@ pub(crate) enum CoercedLeaf<'a> {
 ///
 /// Returns `None` if the value cannot be represented as the target type, in which case it
 /// should not be indexed.
-pub(crate) fn coerce_leaf<'a>(
+pub fn coerce_leaf<'a>(
     leaf: ReferenceValueLeaf<'a>,
     leaf_type: &JsonLeafType,
 ) -> Option<CoercedLeaf<'a>> {
