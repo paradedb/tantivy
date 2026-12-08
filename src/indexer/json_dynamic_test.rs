@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use crate::aggregation::agg_req::{validate_aggregation_fields_exist, Aggregations};
     use crate::aggregation::{AggContextParams, AggregationCollector};
     use crate::collector::Count;
@@ -10,7 +12,7 @@ mod tests {
         OwnedValue, Schema, Value, FAST, STORED, TEXT,
     };
     use crate::tokenizer::{LowerCaser, RawTokenizer, TextAnalyzer};
-    use crate::{DateTime, Index, IndexWriter, Searcher, TantivyDocument, Term};
+    use crate::{DateTime, Index, IndexWriter, Searcher, TantivyDocument, TantivyError, Term};
 
     #[test]
     fn test_selective_json_queries_validate_fast_fields() -> crate::Result<()> {
@@ -65,11 +67,21 @@ mod tests {
         assert!(searcher
             .search(&ExistsQuery::new("attrs.count".to_string(), true), &Count)
             .is_err());
-        let aggs: Aggregations =
-            serde_json::from_str(r#"{"avg_price":{"avg":{"field":"attrs.price"}}}"#)?;
-        assert!(validate_aggregation_fields_exist(&aggs, &searcher.segment_readers()[0]).is_err());
-        let collector = AggregationCollector::from_aggs(aggs, AggContextParams::default());
-        assert!(searcher.search(&AllQuery, &collector).is_err());
+        for (path, actual) in [("attrs.price", "str"), ("attrs.body", "no columnar type")] {
+            let aggs: Aggregations =
+                serde_json::from_value(json!({ "avg": { "avg": { "field": path } } }))?;
+            let expected_error = TantivyError::SchemaError(format!(
+                "Aggregation on JSON path '{path}' expected one of [f64, u64, i64, datetime], got \
+                 {actual}"
+            ))
+            .to_string();
+            let error = validate_aggregation_fields_exist(&aggs, &searcher.segment_readers()[0])
+                .unwrap_err();
+            assert_eq!(error.to_string(), expected_error);
+            let collector = AggregationCollector::from_aggs(aggs, AggContextParams::default());
+            let error = searcher.search(&AllQuery, &collector).unwrap_err();
+            assert_eq!(error.to_string(), expected_error);
+        }
         Ok(())
     }
 

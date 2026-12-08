@@ -33,7 +33,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use super::accessor_helpers::{
-    get_numeric_or_date_column_types, validate_selective_json_fast_field,
+    get_numeric_or_date_column_types, validate_json_aggregation_column_type,
 };
 use super::bucket::{
     CompositeAggregation, CompositeAggregationSource, DateHistogramAggregationReq,
@@ -170,6 +170,11 @@ pub fn validate_aggregation_fields_exist(
             let (field, path) = schema
                 .find_field(field_name)
                 .ok_or_else(|| crate::TantivyError::FieldNotFound(field_name.to_string()))?;
+            validate_json_aggregation_column_type(
+                schema,
+                field_name,
+                agg.agg.required_column_types(field_name),
+            )?;
             let field_type = schema.get_field_entry(field).field_type();
             let is_fast = match field_type {
                 FieldType::JsonObject(options) => options.is_fast_for_path(path),
@@ -180,11 +185,6 @@ pub fn validate_aggregation_fields_exist(
                     "Field '{field_name}' is not a fast field. Aggregations require fast fields."
                 )));
             }
-            validate_selective_json_fast_field(
-                schema,
-                field_name,
-                agg.agg.required_column_types(field_name),
-            )?;
         }
         validate_aggregation_fields_exist(&agg.sub_aggregation, reader)?;
     }
