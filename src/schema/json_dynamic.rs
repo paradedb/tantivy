@@ -17,6 +17,7 @@
 use common::json_path_writer::JSON_PATH_SEGMENT_SEP;
 use serde::{Deserialize, Serialize};
 
+use super::text_options::is_false;
 use crate::schema::{IndexRecordOption, TextFieldIndexing, Type};
 
 /// Type a json leaf should be indexed as.
@@ -239,6 +240,7 @@ pub struct JsonDynamicRule {
     pattern: JsonPathPattern,
     leaf_type: JsonLeafType,
     compiled: CompiledPattern,
+    fast: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -247,13 +249,17 @@ struct JsonDynamicRuleRepr {
     pattern: JsonPathPattern,
     #[serde(flatten)]
     leaf_type: JsonLeafType,
+    #[serde(default, skip_serializing_if = "is_false")]
+    fast: bool,
 }
 
 impl TryFrom<JsonDynamicRuleRepr> for JsonDynamicRule {
     type Error = regex::Error;
 
     fn try_from(repr: JsonDynamicRuleRepr) -> Result<Self, Self::Error> {
-        JsonDynamicRule::new(repr.pattern, repr.leaf_type)
+        let mut rule = JsonDynamicRule::new(repr.pattern, repr.leaf_type)?;
+        rule.fast = repr.fast;
+        Ok(rule)
     }
 }
 
@@ -262,13 +268,16 @@ impl From<JsonDynamicRule> for JsonDynamicRuleRepr {
         JsonDynamicRuleRepr {
             pattern: rule.pattern,
             leaf_type: rule.leaf_type,
+            fast: rule.fast,
         }
     }
 }
 
 impl PartialEq for JsonDynamicRule {
     fn eq(&self, other: &Self) -> bool {
-        self.pattern == other.pattern && self.leaf_type == other.leaf_type
+        self.pattern == other.pattern
+            && self.leaf_type == other.leaf_type
+            && self.fast == other.fast
     }
 }
 
@@ -283,7 +292,20 @@ impl JsonDynamicRule {
             pattern,
             leaf_type,
             compiled,
+            fast: false,
         })
+    }
+
+    /// Enables fast fields for this rule, even when the whole JSON field is not fast.
+    #[must_use]
+    pub fn set_fast(mut self) -> Self {
+        self.fast = true;
+        self
+    }
+
+    /// Whether this rule independently enables fast fields.
+    pub fn is_fast(&self) -> bool {
+        self.fast
     }
 
     /// The pattern selecting the leaves this rule applies to.
@@ -334,8 +356,17 @@ impl JsonDynamicMapping {
         pattern: JsonPathPattern,
         leaf_type: JsonLeafType,
     ) -> Result<(), regex::Error> {
-        self.rules.push(JsonDynamicRule::new(pattern, leaf_type)?);
+        self.push_rule(JsonDynamicRule::new(pattern, leaf_type)?);
         Ok(())
+    }
+
+    /// Appends a compiled rule to the mapping.
+    pub fn push_rule(&mut self, rule: JsonDynamicRule) {
+        self.rules.push(rule);
+    }
+
+    pub(crate) fn is_fast(&self, resolved: ResolvedLeaf) -> bool {
+        matches!(resolved, ResolvedLeaf::Rule(idx) if self.rules[idx].is_fast())
     }
 
     /// Sets the fallback type.

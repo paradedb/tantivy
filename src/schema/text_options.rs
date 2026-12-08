@@ -98,7 +98,7 @@ fn is_true(val: &bool) -> bool {
     *val
 }
 
-fn is_false(val: &bool) -> bool {
+pub(super) fn is_false(val: &bool) -> bool {
     !val
 }
 
