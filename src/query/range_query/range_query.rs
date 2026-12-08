@@ -1,7 +1,8 @@
 use std::io;
 use std::ops::Bound;
+use std::str::from_utf8;
 
-use common::bounds::{map_bound, BoundsRange};
+use common::bounds::{inner_bound, map_bound, BoundsRange};
 use common::BitSet;
 use tantivy_fst::automaton::AlwaysMatch;
 
@@ -10,7 +11,9 @@ use crate::index::SegmentReader;
 use crate::query::explanation::does_not_match;
 use crate::query::range_query::is_type_valid_for_fastfield_range_query;
 use crate::query::{BitSetDocSet, ConstScorer, EnableScoring, Explanation, Query, Scorer, Weight};
-use crate::schema::{Field, FieldType, IndexRecordOption, Term, Type};
+use crate::schema::{
+    Field, FieldType, IndexRecordOption, JsonFastField, JsonObjectOptions, Term, Type,
+};
 use crate::termdict::{TermDictionary, TermStreamer, WithoutKeys};
 use crate::{DocId, Score};
 
@@ -94,6 +97,49 @@ impl RangeQuery {
         self.get_term().typ()
     }
 
+    /// Validates both bounds against the configured fast field types of their JSON paths.
+    pub fn validate_json_bounds(&self, options: &JsonObjectOptions) -> crate::Result<()> {
+        Self::validate_json_range(options, &self.bounds.lower_bound, &self.bounds.upper_bound)
+    }
+
+    pub(crate) fn validate_json_range(
+        options: &JsonObjectOptions,
+        lower: &Bound<Term>,
+        upper: &Bound<Term>,
+    ) -> crate::Result<()> {
+        let first = inner_bound(lower).or_else(|| inner_bound(upper));
+        for term in [inner_bound(lower), inner_bound(upper)]
+            .into_iter()
+            .flatten()
+        {
+            let invalid = || {
+                crate::TantivyError::InvalidArgument(
+                    "JSON range bounds require the same columnar path and a compatible value type"
+                        .to_string(),
+                )
+            };
+            if first.is_some_and(|first| !first.same_field_and_json_path(term)) {
+                return Err(invalid());
+            }
+            let value = term.value();
+            let (path, inner) = value.as_json().ok_or_else(invalid)?;
+            let path = from_utf8(&path[..path.len() - 1]).map_err(|_| invalid())?;
+            if !options
+                .fast_field_for_internal_path(path)
+                .supports_range_bound(inner.typ())
+                || !is_type_valid_for_fastfield_range_query(inner.typ())
+                || first
+                    .and_then(|first| first.value().json_path_type())
+                    .is_some_and(|first_type| {
+                        !JsonFastField::Mapped(first_type).supports_range_bound(inner.typ())
+                    })
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn get_term(&self) -> &Term {
         self.bounds
             .get_inner()
@@ -106,21 +152,13 @@ impl Query for RangeQuery {
         let schema = enable_scoring.schema();
         let field_type = schema.get_field_entry(self.field()).field_type();
 
-        let is_fast = match field_type {
-            FieldType::JsonObject(options) => self
-                .get_term()
-                .get_json_path()
-                .is_some_and(|path| options.is_fast_for_internal_path(&path)),
-            _ => field_type.is_fast(),
-        };
-        if is_fast && is_type_valid_for_fastfield_range_query(self.value_type()) {
+        if let FieldType::JsonObject(options) = field_type {
+            self.validate_json_bounds(options)?;
+            return Ok(Box::new(FastFieldRangeWeight::new(self.bounds.clone())));
+        }
+        if field_type.is_fast() && is_type_valid_for_fastfield_range_query(self.value_type()) {
             Ok(Box::new(FastFieldRangeWeight::new(self.bounds.clone())))
         } else {
-            if field_type.is_json() {
-                return Err(crate::TantivyError::InvalidArgument(
-                    "RangeQuery on JSON is only supported for fast fields currently".to_string(),
-                ));
-            }
             Ok(Box::new(InvertedIndexRangeWeight::new(
                 self.field(),
                 &self.bounds.lower_bound,

@@ -1,13 +1,89 @@
 #[cfg(test)]
 mod tests {
+    use crate::aggregation::agg_req::{validate_aggregation_fields_exist, Aggregations};
+    use crate::aggregation::{AggContextParams, AggregationCollector};
     use crate::collector::Count;
     use crate::indexer::NoMergePolicy;
-    use crate::query::{ExistsQuery, QueryParser};
+    use crate::query::{AllQuery, ExistsQuery, QueryParser, SynonymQuery};
     use crate::schema::{
-        JsonLeafType, JsonObjectOptions, JsonPathPattern, OwnedValue, Schema, Value, FAST, STORED,
-        TEXT,
+        JsonDynamicMapping, JsonDynamicRule, JsonLeafType, JsonObjectOptions, JsonPathPattern,
+        OwnedValue, Schema, Value, FAST, STORED, TEXT,
     };
-    use crate::{DateTime, Index, IndexWriter, Searcher, TantivyDocument};
+    use crate::tokenizer::{LowerCaser, RawTokenizer, TextAnalyzer};
+    use crate::{DateTime, Index, IndexWriter, Searcher, TantivyDocument, Term};
+
+    #[test]
+    fn test_selective_json_queries_validate_fast_fields() -> crate::Result<()> {
+        let mut mapping = JsonDynamicMapping::default();
+        mapping.push_rule(
+            JsonDynamicRule::new(JsonPathPattern::leaf_match("count"), JsonLeafType::I64)
+                .unwrap()
+                .set_fast(),
+        );
+        mapping
+            .add_rule(
+                JsonPathPattern::leaf_match("body"),
+                JsonLeafType::text("default"),
+            )
+            .unwrap();
+        let options = JsonObjectOptions::from(TEXT)
+            .set_dynamic_mapping(mapping)
+            .set_fast_inferred_strings(Some("fold_case"));
+        let mut builder = Schema::builder();
+        let field = builder.add_json_field("attrs", options);
+        let schema = builder.build();
+        let index = Index::create_in_ram(schema.clone());
+        index.fast_field_tokenizer().register(
+            "fold_case",
+            TextAnalyzer::builder(RawTokenizer::default())
+                .filter(LowerCaser)
+                .build(),
+        );
+        let mut writer = index.writer_for_tests()?;
+        writer.add_document(TantivyDocument::parse_json(
+            &schema,
+            r#"{"attrs":{"count":7,"price":42,"body":"hello","label":"Apple"}}"#,
+        )?)?;
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let parser = QueryParser::for_index(&index, vec![field]);
+        for query in [
+            "attrs.count:*",
+            "attrs.count:[1 TO 10]",
+            "attrs.label:[Apple TO Apple]",
+        ] {
+            assert_eq!(searcher.search(&*parser.parse_query(query)?, &Count)?, 1);
+        }
+        for query in [
+            "attrs.body:*",
+            "attrs.label:*",
+            "attrs:*",
+            "attrs.price:[40 TO 50]",
+        ] {
+            assert!(parser.parse_query(query).is_err(), "{query}");
+        }
+        assert!(searcher
+            .search(&ExistsQuery::new("attrs.count".to_string(), true), &Count)
+            .is_err());
+        let aggs: Aggregations =
+            serde_json::from_str(r#"{"avg_price":{"avg":{"field":"attrs.price"}}}"#)?;
+        assert!(validate_aggregation_fields_exist(&aggs, &searcher.segment_readers()[0]).is_err());
+        let collector = AggregationCollector::from_aggs(aggs, AggContextParams::default());
+        assert!(searcher.search(&AllQuery, &collector).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[should_panic(expected = "same field and JSON path")]
+    fn test_json_synonyms_reject_mixed_paths() {
+        let mut schema = Schema::builder();
+        let field = schema.add_json_field("attrs", TEXT);
+        let mut left = Term::from_field_json_path(field, "title", false);
+        left.append_type_and_str("first");
+        let mut right = Term::from_field_json_path(field, "body", false);
+        right.append_type_and_str("second");
+        SynonymQuery::new(vec![left, right]);
+    }
 
     const DOCS: [&str; 3] = [
         r#"{"attributes": {
