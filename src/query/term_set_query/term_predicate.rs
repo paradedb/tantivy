@@ -3692,10 +3692,11 @@ mod tests {
         ]);
         let expected_top = searcher.search(&infer_q, &TopDocs::with_limit(10).order_by_score())?;
         assert_eq!(expected_top.len(), 10);
-        assert_eq!(
-            infer_sink.load(Ordering::Relaxed),
-            StrategyTag::Automaton as u8
-        );
+        #[cfg(feature = "quickwit")]
+        let expected_infer_tag = StrategyTag::Bitset as u8;
+        #[cfg(not(feature = "quickwit"))]
+        let expected_infer_tag = StrategyTag::Automaton as u8;
+        assert_eq!(infer_sink.load(Ordering::Relaxed), expected_infer_tag);
 
         let pred_infer_sink = Arc::new(AtomicU8::new(0));
         let pred_infer_q = BooleanQuery::new(vec![
