@@ -1,10 +1,14 @@
 use std::ops::BitOr;
 
 use columnar::StrColumnCodec;
+use common::JsonPathWriter;
 use serde::{Deserialize, Serialize};
 
-use super::json_dynamic::{JsonDynamicMapping, JsonLeafType, JsonPathPattern};
+use super::json_dynamic::{
+    JsonDynamicMapping, JsonDynamicRule, JsonLeafType, JsonPathPattern, ResolvedLeaf,
+};
 use super::text_options::{merge_fast_field_options, FastFieldTextOptions};
+use crate::json_utils::split_json_path;
 use crate::schema::flags::{FastFlag, SchemaFlagList, StoredFlag};
 use crate::schema::{IndexRecordOption, TextFieldIndexing, TextOptions};
 use crate::TantivyError;
@@ -25,7 +29,10 @@ pub struct JsonObjectOptions {
     // Store all field as fast fields with an optional tokenizer for text.
     #[serde(default)]
     #[serde(with = "super::text_options::fast_field_text_options_serde")]
-    fast: Option<FastFieldTextOptions>,
+    pub(crate) fast: Option<FastFieldTextOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "super::text_options::fast_field_text_options_serde")]
+    pub(crate) fast_inferred_strings: Option<FastFieldTextOptions>,
     /// tantivy will generate paths to the different nodes of the json object
     /// both in:
     /// - the inverted index (for the terms)
@@ -68,6 +75,9 @@ struct UnvalidatedJsonObjectOptions {
     #[serde(default)]
     #[serde(with = "super::text_options::fast_field_text_options_serde")]
     fast: Option<FastFieldTextOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "super::text_options::fast_field_text_options_serde")]
+    fast_inferred_strings: Option<FastFieldTextOptions>,
     #[serde(default)]
     expand_dots_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,10 +104,12 @@ impl TryFrom<UnvalidatedJsonObjectOptions> for JsonObjectOptions {
 
     fn try_from(unvalidated: UnvalidatedJsonObjectOptions) -> crate::Result<Self> {
         validate_json_fast_field_options(unvalidated.fast.as_ref())?;
+        validate_json_fast_field_options(unvalidated.fast_inferred_strings.as_ref())?;
         Ok(JsonObjectOptions {
             stored: unvalidated.stored,
             indexing: unvalidated.indexing,
             fast: unvalidated.fast,
+            fast_inferred_strings: unvalidated.fast_inferred_strings,
             expand_dots_enabled: unvalidated.expand_dots_enabled,
             dynamic: unvalidated.dynamic,
         })
@@ -117,11 +129,68 @@ impl JsonObjectOptions {
         self.indexing.is_some()
     }
 
-    /// Returns true if and only if the json object fields are
-    /// to be treated as fast fields.
+    /// Returns whether any JSON path can be stored as a fast field.
     #[inline]
     pub fn is_fast(&self) -> bool {
         self.fast.is_some()
+            || self.fast_inferred_strings.is_some()
+            || self
+                .dynamic
+                .as_ref()
+                .is_some_and(|mapping| mapping.rules().iter().any(JsonDynamicRule::is_fast))
+    }
+
+    /// Returns whether fast fields are enabled for the entire JSON field.
+    pub fn is_fast_for_all_paths(&self) -> bool {
+        self.fast.is_some()
+    }
+
+    /// Returns whether a dotted JSON path can be stored as a fast field.
+    pub fn is_fast_for_path(&self, path: &str) -> bool {
+        if self.is_fast_for_all_paths() {
+            return true;
+        }
+        let mut writer = JsonPathWriter::with_expand_dots(self.expand_dots_enabled);
+        if !path.is_empty() {
+            for segment in split_json_path(path) {
+                writer.push(&segment);
+            }
+        }
+        self.is_fast_for_internal_path(writer.as_str())
+    }
+
+    pub(crate) fn is_fast_for_internal_path(&self, path: &str) -> bool {
+        if self.is_fast_for_all_paths() {
+            return true;
+        }
+        let resolved = self
+            .dynamic
+            .as_ref()
+            .map_or(ResolvedLeaf::Inferred, |mapping| mapping.resolve(path));
+        match resolved {
+            ResolvedLeaf::Inferred => self.fast_inferred_strings.is_some(),
+            _ => self
+                .dynamic
+                .as_ref()
+                .is_some_and(|mapping| mapping.is_fast(resolved)),
+        }
+    }
+
+    /// Records inferred strings as fast fields, with an optional normalizer.
+    #[must_use]
+    pub fn set_fast_inferred_strings(mut self, tokenizer: Option<&str>) -> Self {
+        self.fast_inferred_strings = Some(FastFieldTextOptions {
+            tokenizer: tokenizer.map(str::to_string),
+            codec: StrColumnCodec::Dictionary,
+        });
+        self
+    }
+
+    pub(crate) fn inferred_fast_field_tokenizer_name(&self) -> Option<&str> {
+        self.fast_inferred_strings
+            .as_ref()
+            .or(self.fast.as_ref())
+            .and_then(|options| options.tokenizer.as_deref())
     }
 
     /// Returns the tokenizer used for the fast field, if the json object
@@ -328,6 +397,7 @@ impl From<StoredFlag> for JsonObjectOptions {
             stored: true,
             indexing: None,
             fast: None,
+            fast_inferred_strings: None,
             expand_dots_enabled: false,
             dynamic: None,
         }
@@ -340,6 +410,7 @@ impl From<FastFlag> for JsonObjectOptions {
             stored: false,
             indexing: None,
             fast: Some(FastFieldTextOptions::default()),
+            fast_inferred_strings: None,
             expand_dots_enabled: false,
             dynamic: None,
         }
@@ -361,6 +432,10 @@ impl<T: Into<JsonObjectOptions>> BitOr<T> for JsonObjectOptions {
             indexing: self.indexing.or(other.indexing),
             stored: self.stored | other.stored,
             fast: merge_fast_field_options(self.fast, other.fast),
+            fast_inferred_strings: merge_fast_field_options(
+                self.fast_inferred_strings,
+                other.fast_inferred_strings,
+            ),
             expand_dots_enabled: self.expand_dots_enabled | other.expand_dots_enabled,
             dynamic: self.dynamic.or(other.dynamic),
         }
@@ -391,6 +466,7 @@ impl From<TextOptions> for JsonObjectOptions {
             stored: text_options.is_stored(),
             indexing: text_options.get_indexing_options().cloned(),
             fast: text_options.fast,
+            fast_inferred_strings: None,
             expand_dots_enabled: false,
             dynamic: None,
         }

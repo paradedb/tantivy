@@ -40,6 +40,7 @@ use super::metric::{
     MaxAggregation, MinAggregation, PercentilesAggregationReq, StatsAggregation, SumAggregation,
     TopHitsAggregationReq,
 };
+use crate::schema::FieldType;
 
 /// The top-level aggregation request structure, which contains [`Aggregation`] and their user
 /// defined names. It is also used in buckets aggregations to define sub-aggregations.
@@ -164,9 +165,13 @@ pub fn validate_aggregation_fields_exist(
     for field_name in field_names {
         // Check if the field is either directly in the schema or could be part of a json field
         // present in the schema, and verify it's a fast field.
-        if let Some((field, _path)) = schema.find_field(&field_name) {
+        if let Some((field, path)) = schema.find_field(&field_name) {
             let field_type = schema.get_field_entry(field).field_type();
-            if !field_type.is_fast() {
+            let is_fast = match field_type {
+                FieldType::JsonObject(options) => options.is_fast_for_path(path),
+                _ => field_type.is_fast(),
+            };
+            if !is_fast {
                 return Err(crate::TantivyError::SchemaError(format!(
                     "Field '{}' is not a fast field. Aggregations require fast fields.",
                     field_name
