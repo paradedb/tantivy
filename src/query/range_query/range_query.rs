@@ -10,7 +10,7 @@ use crate::index::SegmentReader;
 use crate::query::explanation::does_not_match;
 use crate::query::range_query::is_type_valid_for_fastfield_range_query;
 use crate::query::{BitSetDocSet, ConstScorer, EnableScoring, Explanation, Query, Scorer, Weight};
-use crate::schema::{Field, IndexRecordOption, Term, Type};
+use crate::schema::{Field, FieldType, IndexRecordOption, Term, Type};
 use crate::termdict::{TermDictionary, TermStreamer, WithoutKeys};
 use crate::{DocId, Score};
 
@@ -106,7 +106,14 @@ impl Query for RangeQuery {
         let schema = enable_scoring.schema();
         let field_type = schema.get_field_entry(self.field()).field_type();
 
-        if field_type.is_fast() && is_type_valid_for_fastfield_range_query(self.value_type()) {
+        let is_fast = match field_type {
+            FieldType::JsonObject(options) => self
+                .get_term()
+                .get_json_path()
+                .is_some_and(|path| options.is_fast_for_internal_path(&path)),
+            _ => field_type.is_fast(),
+        };
+        if is_fast && is_type_valid_for_fastfield_range_query(self.value_type()) {
             Ok(Box::new(FastFieldRangeWeight::new(self.bounds.clone())))
         } else {
             if field_type.is_json() {
