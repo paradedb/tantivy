@@ -295,11 +295,10 @@ pub trait Directory: DirectoryClone + fmt::Debug + Send + Sync + 'static {
         ))
     }
 
-    /// Allows the directory to load IndexMeta, overriding the SegmentUpdater's default load_meta
+    /// Loads index metadata from custom storage. Return
+    /// [`crate::TantivyError::MetadataLoadingUnsupported`] to use the default metadata file.
     fn load_metas(&self, _inventory: &SegmentMetaInventory) -> crate::Result<IndexMeta> {
-        Err(crate::TantivyError::InternalError(
-            "load_metas not implemented".to_string(),
-        ))
+        Err(crate::TantivyError::MetadataLoadingUnsupported)
     }
 
     /// Returns true if this directory supports garbage collection.  The default assumption is
