@@ -44,7 +44,7 @@ fn load_metas(
 ) -> crate::Result<IndexMeta> {
     match directory.load_metas(inventory) {
         Ok(metas) => Ok(metas),
-        Err(crate::TantivyError::InternalError(_)) => {
+        Err(TantivyError::MetadataLoadingUnsupported) => {
             let meta_data = directory.atomic_read(&META_FILEPATH)?;
             let meta_string = String::from_utf8(meta_data).map_err(|_utf8_err| {
                 error!("Meta data is not valid utf8.");
