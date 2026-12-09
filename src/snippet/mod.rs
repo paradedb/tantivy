@@ -374,10 +374,19 @@ impl<'a> FragmentAccumulator<'a> {
     }
 }
 
+/// Accepts the match of a token: the field of the source it matched in, and the byte offset
+/// the token starts at in the text.
+pub type MatchFilter<'a> = &'a dyn Fn(Field, usize) -> bool;
+
+/// The fragments of `text` for one source: the terms `terms` of `field`, as `tokenizer`
+/// analyzes it, with the matches `keep` accepts.
+#[allow(clippy::too_many_arguments)]
 fn search_fragments(
     tokenizer: &mut TextAnalyzer,
     text: &str,
     terms: &BTreeMap<String, Score>,
+    field: Field,
+    keep: MatchFilter,
     max_num_chars: usize,
     matches_limit: Option<usize>,
     matches_offset: Option<usize>,
@@ -386,12 +395,10 @@ fn search_fragments(
     let mut accumulator = FragmentAccumulator::new(text, max_num_chars);
 
     // Process all fragments first, without applying offset/limit to token stream
-    while let Some(next) = token_stream.next() {
-        accumulator.observe(
-            next.offset_from,
-            next.offset_to,
-            terms.get(&next.text.to_lowercase()).copied(),
-        );
+    while let Some((offset_from, offset_to, score)) =
+        next_event(&mut token_stream, terms, field, keep)
+    {
+        accumulator.observe(offset_from, offset_to, score);
     }
 
     apply_matches_window(accumulator.finish(), matches_limit, matches_offset)
@@ -403,10 +410,11 @@ fn search_fragments(
 /// the accumulator sees one interleaved walk: fragment boundaries fall where they would for
 /// a single stream, and a fragment collects the matches of every source that scored inside
 /// it. Tokens are ordered by (offset_from, offset_to), with the source index as a
-/// deterministic tie break.
+/// deterministic tie break. Only the matches `keep` accepts are scored.
 fn search_fragments_merged<S: std::borrow::Borrow<SnippetSource>>(
     sources: &[S],
     text: &str,
+    keep: MatchFilter,
     max_num_chars: usize,
     matches_limit: Option<usize>,
     matches_offset: Option<usize>,
@@ -422,7 +430,10 @@ fn search_fragments_merged<S: std::borrow::Borrow<SnippetSource>>(
     let mut heads: Vec<Option<(usize, usize, Option<Score>)>> = streams
         .iter_mut()
         .zip(sources)
-        .map(|(stream, source)| next_event(stream, &source.borrow().terms_text))
+        .map(|(stream, source)| {
+            let source = source.borrow();
+            next_event(stream, &source.terms_text, source.field, keep)
+        })
         .collect();
 
     let mut accumulator = FragmentAccumulator::new(text, max_num_chars);
@@ -434,24 +445,28 @@ fn search_fragments_merged<S: std::borrow::Borrow<SnippetSource>>(
     {
         let (_, _, index) = next;
         let (offset_from, offset_to, score) = heads[index].take().unwrap();
-        heads[index] = next_event(&mut streams[index], &sources[index].borrow().terms_text);
+        let source = sources[index].borrow();
+        heads[index] = next_event(&mut streams[index], &source.terms_text, source.field, keep);
         accumulator.observe(offset_from, offset_to, score);
     }
 
     apply_matches_window(accumulator.finish(), matches_limit, matches_offset)
 }
 
-/// The next token of `stream` as (offset_from, offset_to, matched score).
+/// The next token of `stream` as (offset_from, offset_to, matched score). A match that `keep`
+/// rejects carries no score, as if its term were not in the query.
 fn next_event(
     stream: &mut BoxTokenStream,
     terms: &BTreeMap<String, Score>,
+    field: Field,
+    keep: MatchFilter,
 ) -> Option<(usize, usize, Option<Score>)> {
     stream.next().map(|token| {
-        (
-            token.offset_from,
-            token.offset_to,
-            terms.get(&token.text.to_lowercase()).copied(),
-        )
+        let score = terms
+            .get(&token.text.to_lowercase())
+            .copied()
+            .filter(|_| keep(field, token.offset_from));
+        (token.offset_from, token.offset_to, score)
     })
 }
 
@@ -875,12 +890,23 @@ impl SnippetGenerator {
 
     /// Generates a snippet for the given text.
     pub fn snippet(&self, text: &str) -> Snippet {
-        let fragment_candidates = self.search_all_fragments(text);
+        self.snippet_filtered(text, &|_, _| true)
+    }
+
+    /// Generates a snippet for the given text, from the matches `keep` accepts.
+    ///
+    /// `keep` gets the field of the source a token matched in and the byte offset the token
+    /// starts at in `text`. A rejected match is neither highlighted nor scored, so a fragment
+    /// holding only rejected matches is never selected.
+    /// This lets a caller that knows which occurrences actually matched, such as those of a
+    /// positional query, highlight those alone.
+    pub fn snippet_filtered(&self, text: &str, keep: MatchFilter) -> Snippet {
+        let fragment_candidates = self.search_all_fragments(text, keep);
         select_best_fragment_combination(&fragment_candidates[..], text)
     }
 
     /// Fragment candidates for `text`, across every active source of the generator.
-    fn search_all_fragments(&self, text: &str) -> Vec<FragmentCandidate> {
+    fn search_all_fragments(&self, text: &str, keep: MatchFilter) -> Vec<FragmentCandidate> {
         let active_sources: Vec<&SnippetSource> = self
             .sources
             .iter()
@@ -892,6 +918,8 @@ impl SnippetGenerator {
                 &mut source.tokenizer.clone(),
                 text,
                 &source.terms_text,
+                source.field,
+                keep,
                 self.max_num_chars,
                 self.matches_limit,
                 self.matches_offset,
@@ -899,6 +927,7 @@ impl SnippetGenerator {
             _ => search_fragments_merged(
                 &active_sources,
                 text,
+                keep,
                 self.max_num_chars,
                 self.matches_limit,
                 self.matches_offset,
@@ -915,7 +944,15 @@ impl SnippetGenerator {
     /// If `snippets_limit` is set to 0 (via `set_snippets_limit`), all matching snippets
     /// are returned.
     pub fn snippets(&self, text: &str) -> Vec<Snippet> {
-        let fragment_candidates = self.search_all_fragments(text);
+        self.snippets_filtered(text, &|_, _| true)
+    }
+
+    /// Generates multiple snippets for the given text, from the matches `keep` accepts.
+    ///
+    /// See [`SnippetGenerator::snippet_filtered`] for `keep`, and
+    /// [`SnippetGenerator::snippets`] for the selection and paging of the snippets.
+    pub fn snippets_filtered(&self, text: &str, keep: MatchFilter) -> Vec<Snippet> {
+        let fragment_candidates = self.search_all_fragments(text, keep);
         select_top_fragments(
             &fragment_candidates[..],
             text,
@@ -975,14 +1012,53 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        collapse_overlapped_ranges, search_fragments, select_best_fragment_combination,
-        select_top_fragments, FragmentCandidate, SnippetSource,
+        collapse_overlapped_ranges, select_best_fragment_combination, select_top_fragments,
+        FragmentCandidate, SnippetSource,
     };
     use crate::query::QueryParser;
     use crate::schema::{Schema, TEXT};
     use crate::snippet::{SnippetGenerator, SnippetSortOrder};
     use crate::tokenizer::{NgramTokenizer, RawTokenizer, SimpleTokenizer, TextAnalyzer};
     use crate::{Index, Score, Term};
+
+    /// `super::search_fragments` with every match kept.
+    fn search_fragments(
+        tokenizer: &mut TextAnalyzer,
+        text: &str,
+        terms: &BTreeMap<String, Score>,
+        max_num_chars: usize,
+        matches_limit: Option<usize>,
+        matches_offset: Option<usize>,
+    ) -> Vec<FragmentCandidate> {
+        super::search_fragments(
+            tokenizer,
+            text,
+            terms,
+            crate::schema::Field::from_field_id(0),
+            &|_, _| true,
+            max_num_chars,
+            matches_limit,
+            matches_offset,
+        )
+    }
+
+    /// `super::search_fragments_merged` with every match kept.
+    fn search_fragments_merged(
+        sources: &[SnippetSource],
+        text: &str,
+        max_num_chars: usize,
+        matches_limit: Option<usize>,
+        matches_offset: Option<usize>,
+    ) -> Vec<FragmentCandidate> {
+        super::search_fragments_merged(
+            sources,
+            text,
+            &|_, _| true,
+            max_num_chars,
+            matches_limit,
+            matches_offset,
+        )
+    }
 
     const TEST_TEXT: &str = r#"Rust is a systems programming language sponsored by
 Mozilla which describes it as a "safe, concurrent, practical language", supporting functional and
@@ -1510,7 +1586,7 @@ Survey in 2016, 2017, and 2018."#;
 
             // Single-source equivalence check
             if sources.len() == 1 {
-                let single = super::search_fragments(
+                let single = search_fragments(
                     &mut sources[0].tokenizer.clone(),
                     &text,
                     &sources[0].terms_text,
@@ -1518,7 +1594,7 @@ Survey in 2016, 2017, and 2018."#;
                     None,
                     None,
                 );
-                let merged = super::search_fragments_merged(&sources, &text, max_num_chars, None, None);
+                let merged = search_fragments_merged(&sources, &text, max_num_chars, None, None);
                 prop_assert_eq!(single.len(), merged.len());
                 for (s, m) in single.iter().zip(&merged) {
                     prop_assert_eq!(s.start_offset, m.start_offset);
@@ -1528,7 +1604,7 @@ Survey in 2016, 2017, and 2018."#;
             }
 
             // Universal invariants across 1, 2, or 3 fields:
-            let all_fragments = super::search_fragments_merged(&sources, &text, max_num_chars, None, None);
+            let all_fragments = search_fragments_merged(&sources, &text, max_num_chars, None, None);
 
             // 1. Bounds and slice safety
             for fragment in &all_fragments {
@@ -1561,7 +1637,7 @@ Survey in 2016, 2017, and 2018."#;
                 .flat_map(|f| f.highlighted.iter().map(|(r, _)| r.clone()))
                 .collect();
 
-            let windowed_fragments = super::search_fragments_merged(
+            let windowed_fragments = search_fragments_merged(
                 &sources,
                 &text,
                 max_num_chars,
@@ -2256,5 +2332,60 @@ Survey in 2016, 2017, and 2018."#;
         // And it should be the one from the 3rd match, not the first fragment which has 2 matches.
         assert_eq!(snippets[0].to_html(), "<b>rust</b> d e f");
         assert!(!snippets[0].fragment().contains("rust rust"));
+    }
+
+    fn rust_generator(max_num_chars: usize) -> SnippetGenerator {
+        SnippetGenerator::new(
+            btreemap! { String::from("rust") => 1.0 },
+            From::from(SimpleTokenizer::default()),
+            crate::schema::Field::from_field_id(0),
+            max_num_chars,
+        )
+    }
+
+    #[test]
+    fn test_snippet_filtered_skips_rejected_matches() {
+        // the two `rust` start at bytes 8 and 18
+        let text = "no more rust then rust on node";
+        let generator = rust_generator(150);
+        assert_eq!(
+            generator
+                .snippet_filtered(text, &|_, offset| offset != 8)
+                .to_html(),
+            "no more rust then <b>rust</b> on node"
+        );
+        assert_eq!(
+            generator.snippet_filtered(text, &|_, _| true).to_html(),
+            generator.snippet(text).to_html()
+        );
+        assert!(generator.snippet_filtered(text, &|_, _| false).is_empty());
+    }
+
+    #[test]
+    fn test_snippet_filtered_selects_a_fragment_with_kept_matches() {
+        // the first fragment holds two matches, the last one a single match, at byte 26
+        let text = "rust rust a b c d e f g h rust";
+        let generator = rust_generator(10);
+        assert_eq!(generator.snippet(text).to_html(), "<b>rust</b> <b>rust</b>");
+        let snippet = generator.snippet_filtered(text, &|_, offset| offset == 26);
+        assert_eq!(snippet.to_html(), "f g h <b>rust</b>");
+        assert_eq!(snippet.fragment_range(), 20..30);
+    }
+
+    #[test]
+    fn test_snippets_filtered_gets_the_field_of_each_source() {
+        // `rust` starts at bytes 0 and 9, `and` at byte 5
+        let text = "rust and rust";
+        let mut generator = rust_generator(150);
+        generator.sources.push(source(
+            btreemap! { String::from("and") => 1.0 },
+            From::from(SimpleTokenizer::default()),
+            1,
+        ));
+        let keep =
+            |field: crate::schema::Field, offset: usize| field.field_id() == 1 || offset == 9;
+        let snippets = generator.snippets_filtered(text, &keep);
+        assert_eq!(snippets.len(), 1);
+        assert_eq!(snippets[0].to_html(), "rust <b>and</b> <b>rust</b>");
     }
 }

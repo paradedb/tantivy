@@ -16,7 +16,8 @@ use crate::schema::{Field, Schema, Type};
 use crate::tokenizer::{Token, TokenStream, MAX_TOKEN_LEN};
 use crate::DocId;
 
-const POSITION_GAP: u32 = 1;
+/// The gap left between the token positions of two values of a field.
+pub const POSITION_GAP: u32 = 1;
 
 fn make_field_partition(
     term_offsets: &[(Field, OrderedPathId, &[u8], Addr)],
