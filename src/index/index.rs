@@ -44,7 +44,7 @@ fn load_metas(
 ) -> crate::Result<IndexMeta> {
     match directory.load_metas(inventory) {
         Ok(metas) => Ok(metas),
-        Err(crate::TantivyError::InternalError(_)) => {
+        Err(TantivyError::MetadataLoadingUnsupported) => {
             let meta_data = directory.atomic_read(&META_FILEPATH)?;
             let meta_string = String::from_utf8(meta_data).map_err(|_utf8_err| {
                 error!("Meta data is not valid utf8.");
@@ -1093,5 +1093,66 @@ impl Index {
 impl fmt::Debug for Index {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "Index({:?})", self.directory)
+    }
+}
+
+#[cfg(test)]
+mod metadata_loading_tests {
+    use std::io;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::directory::error::{DeleteError, OpenWriteError};
+    use crate::directory::{FileHandle, InnerWritePtr, WatchCallback, WatchHandle};
+
+    #[derive(Clone, Debug)]
+    struct FailingMetadataDirectory;
+
+    impl Directory for FailingMetadataDirectory {
+        fn load_metas(&self, _: &SegmentMetaInventory) -> crate::Result<IndexMeta> {
+            Err(TantivyError::InternalError("metadata load failed".into()))
+        }
+
+        fn atomic_read(&self, _: &Path) -> Result<Vec<u8>, OpenReadError> {
+            panic!("metadata loading must not fall back to atomic_read on error");
+        }
+
+        fn get_file_handle(&self, _: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+            unreachable!()
+        }
+
+        fn delete(&self, _: &Path) -> Result<(), DeleteError> {
+            unreachable!()
+        }
+
+        fn exists(&self, _: &Path) -> Result<bool, OpenReadError> {
+            unreachable!()
+        }
+
+        fn open_write_inner(&self, _: &Path) -> Result<InnerWritePtr, OpenWriteError> {
+            unreachable!()
+        }
+
+        fn atomic_write(&self, _: &Path, _: &[u8]) -> io::Result<()> {
+            unreachable!()
+        }
+
+        fn sync_directory(&self) -> io::Result<()> {
+            unreachable!()
+        }
+
+        fn watch(&self, _: WatchCallback) -> crate::Result<WatchHandle> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn preserves_directory_metadata_error() {
+        let result = load_metas(&FailingMetadataDirectory, &SegmentMetaInventory::default());
+        assert!(matches!(
+            result,
+            Err(TantivyError::InternalError(message)) if message == "metadata load failed"
+        ));
     }
 }

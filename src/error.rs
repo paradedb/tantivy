@@ -107,6 +107,9 @@ pub enum TantivyError {
     /// e.g. a datastructure is incorrectly initialized.
     #[error("Internal error: '{0}'")]
     InternalError(String),
+    /// The directory leaves index metadata loading to Tantivy.
+    #[error("Directory does not implement index metadata loading")]
+    MetadataLoadingUnsupported,
     #[error("Deserialize error: {0}")]
     /// An error occurred while attempting to deserialize a document.
     DeserializeError(DeserializeError),
