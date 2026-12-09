@@ -12,7 +12,7 @@
 //! floor via [`PruningBound::shared_threshold`]. An exact score is a zero-width interval. Admission
 //! drops a row only when its upper endpoint is strictly below the floor.
 
-use std::cell::Cell;
+use std::cmp::Ordering;
 use std::mem::swap;
 use std::sync::Arc;
 
@@ -105,15 +105,20 @@ pub(crate) struct ExactMerge {
 
 /// The `k` best candidates by lower endpoint, keyed by [`RowAddress`].
 ///
-/// Exact scores and quantized intervals share one map. `offer` / upsert replaces the same address
-/// in place so an exact cannot double-count with a leftover interval. Once every entry is exact,
-/// [`TopK::kth_lower`] is the exact-only k-th.
+/// Exact scores and quantized intervals share one indexed binary min-heap (`heap` + `pos`).
+/// `offer` / upsert replaces the same address in place so an exact cannot double-count with a
+/// leftover interval, while keeping the worst entry at `heap[0]` in `O(1)` and maintaining the
+/// heap in `O(log k)`. Once every entry is exact, [`TopK::kth_lower`] is the exact-only k-th.
 #[derive(Clone, Debug)]
 pub(crate) struct TopK {
     k: usize,
-    by_addr: FxHashMap<RowAddress, Bound>,
-    /// The worst entry of the full map, computed on first use and cleared by any change.
-    worst: Cell<Option<Worst>>,
+    /// Binary min-heap ordered by [`worst_cmp`]; the worst candidate sits at index `0`.
+    heap: Vec<Candidate>,
+    /// Index of each stored [`RowAddress`] in `heap`.
+    pos: FxHashMap<RowAddress, usize>,
+    /// Number of entries in `heap` whose `bound.lower().is_nan()`. Only when `0` can an offer
+    /// strictly below `heap[0]` be turned away before consulting `pos`.
+    nan_count: usize,
 }
 
 /// An exact score is final: an offer that would lower one is a bug.
@@ -126,22 +131,22 @@ fn debug_assert_exact_not_lowered(address: RowAddress, existing: &Bound, new_low
     );
 }
 
-/// A full map's worst entry, by lower endpoint then address.
-#[derive(Clone, Copy, Debug)]
-struct Worst {
-    address: RowAddress,
-    lower: f32,
-    /// Whether no entry's lower endpoint is NaN; only then can an offer below `lower` be turned
-    /// away before the map is searched.
-    ordered: bool,
+/// Total order placing the worst candidate first: smallest lower endpoint, then smallest address.
+#[inline]
+fn worst_cmp(a: &Candidate, b: &Candidate) -> Ordering {
+    a.bound
+        .lower()
+        .total_cmp(&b.bound.lower())
+        .then_with(|| a.address.cmp(&b.address))
 }
 
 impl TopK {
     pub(crate) fn new(k: usize) -> Self {
         Self {
             k,
-            by_addr: FxHashMap::default(),
-            worst: Cell::new(None),
+            heap: Vec::new(),
+            pos: FxHashMap::default(),
+            nan_count: 0,
         }
     }
 
@@ -151,38 +156,39 @@ impl TopK {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.by_addr.len()
+        self.heap.len()
     }
 
     /// The entries currently held, for seeding another bound.
     pub(crate) fn candidates(&self) -> impl Iterator<Item = Candidate> + '_ {
-        self.by_addr
-            .iter()
-            .map(|(&address, &bound)| Candidate { address, bound })
+        self.heap.iter().copied()
     }
 
     /// Whether the map holds `address` with a lower endpoint at or above `floor`.
     fn holds_at_or_above(&self, address: &RowAddress, floor: f32) -> bool {
-        self.by_addr
+        self.pos
             .get(address)
-            .is_some_and(|bound| bound.lower() >= floor)
+            .is_some_and(|&idx| self.heap[idx].bound.lower() >= floor)
     }
 
     /// The worst lower endpoint once `k` candidates are in.
     pub(crate) fn kth_lower(&self) -> Option<f32> {
-        let lower = self.full_worst()?.lower;
+        if self.k == 0 || self.heap.len() != self.k {
+            return None;
+        }
+        let lower = self.heap[0].bound.lower();
         lower.is_finite().then_some(lower)
     }
 
     /// The k-th of the estimates in the map, once it is full. It carries no confidence margin.
     #[cfg(test)]
     pub(crate) fn kth_estimate(&self) -> Option<f32> {
-        if self.k == 0 || self.by_addr.len() != self.k {
+        if self.k == 0 || self.heap.len() != self.k {
             return None;
         }
-        self.by_addr
-            .values()
-            .map(|bound| bound.estimate())
+        self.heap
+            .iter()
+            .map(|candidate| candidate.bound.estimate())
             .min_by(|a, b| a.total_cmp(b))
     }
 
@@ -190,9 +196,9 @@ impl TopK {
     #[cfg(test)]
     pub(crate) fn exact_kth(&self) -> Option<f32> {
         let exact = self.kth_lower()?;
-        self.by_addr
-            .values()
-            .all(|bound| matches!(bound, Bound::Exact(_)))
+        self.heap
+            .iter()
+            .all(|candidate| matches!(candidate.bound, Bound::Exact(_)))
             .then_some(exact)
     }
 
@@ -206,74 +212,136 @@ impl TopK {
             return;
         }
         let Candidate { address, bound } = candidate;
-        // An offer strictly below a full map's worst entry changes nothing: a new address cannot
-        // beat the worst, and an address already in the map sits at or above it, so it keeps its
-        // better lower. Turned away before the map is searched.
-        if self
-            .full_worst()
-            .is_some_and(|worst| worst.ordered && bound.lower() < worst.lower)
+        // An offer strictly below a full heap's worst entry changes nothing: a new address cannot
+        // beat the worst, and an address already in the heap sits at or above it, so it keeps its
+        // better lower. Turned away before `pos` is searched.
+        if self.heap.len() == self.k
+            && self.nan_count == 0
+            && bound.lower() < self.heap[0].bound.lower()
         {
             // Debug builds still check the entry the offer would have lowered.
             #[cfg(debug_assertions)]
-            if let Some(existing) = self.by_addr.get(&address) {
-                debug_assert_exact_not_lowered(address, existing, bound.lower());
+            if let Some(&idx) = self.pos.get(&address) {
+                debug_assert_exact_not_lowered(address, &self.heap[idx].bound, bound.lower());
             }
             return;
         }
-        if let Some(existing) = self.by_addr.get(&address) {
+        if let Some(&idx) = self.pos.get(&address) {
+            let existing = self.heap[idx].bound;
             let new_lower = bound.lower();
-            if new_lower < existing.lower() {
-                debug_assert_exact_not_lowered(address, existing, new_lower);
+            let old_lower = existing.lower();
+            if new_lower < old_lower {
+                debug_assert_exact_not_lowered(address, &existing, new_lower);
                 return;
             }
-            self.by_addr.insert(address, bound);
-            self.worst.set(None);
+            if old_lower.is_nan() != new_lower.is_nan() {
+                if new_lower.is_nan() {
+                    self.nan_count += 1;
+                } else {
+                    self.nan_count -= 1;
+                }
+            }
+            self.heap[idx].bound = bound;
+            match new_lower.total_cmp(&old_lower) {
+                Ordering::Greater => self.sift_down(idx),
+                Ordering::Less => self.sift_up(idx),
+                Ordering::Equal => {}
+            }
             return;
         }
-        if self.by_addr.len() < self.k {
-            self.by_addr.insert(address, bound);
-            self.worst.set(None);
+        if self.heap.len() < self.k {
+            let idx = self.heap.len();
+            if bound.lower().is_nan() {
+                self.nan_count += 1;
+            }
+            self.heap.push(candidate);
+            self.pos.insert(address, idx);
+            self.sift_up(idx);
             return;
         }
-        let Some(worst) = self.full_worst() else {
-            return;
-        };
+        let worst = self.heap[0];
         let beats = bound
             .lower()
-            .total_cmp(&worst.lower)
+            .total_cmp(&worst.bound.lower())
             .then_with(|| worst.address.cmp(&address))
             .is_gt();
         if beats {
-            self.by_addr.remove(&worst.address);
-            self.by_addr.insert(address, bound);
-            self.worst.set(None);
+            if worst.bound.lower().is_nan() {
+                self.nan_count -= 1;
+            }
+            if bound.lower().is_nan() {
+                self.nan_count += 1;
+            }
+            self.pos.remove(&worst.address);
+            self.heap[0] = candidate;
+            self.pos.insert(address, 0);
+            // Note: on an equal-lower tie-break, `address < worst.address` leaves the new root
+            // strictly smaller under `worst_cmp` than the old root (which was already `<=` its
+            // children), so `sift_down(0)` is a valid no-op in that case.
+            self.sift_down(0);
         }
     }
 
-    /// The worst entry once `k` candidates are in: kept from the last search of the map until
-    /// the map changes. A search is a linear scan, fine while k (= limit + offset) is small.
-    fn full_worst(&self) -> Option<Worst> {
-        if self.k == 0 || self.by_addr.len() != self.k {
-            return None;
+    fn sift_up(&mut self, start: usize) {
+        let mut idx = start;
+        let item = self.heap[idx];
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if worst_cmp(&item, &self.heap[parent]) != Ordering::Less {
+                break;
+            }
+            let moved = self.heap[parent];
+            self.heap[idx] = moved;
+            *self
+                .pos
+                .get_mut(&moved.address)
+                .expect("heap entry must exist in pos map") = idx;
+            idx = parent;
         }
-        if let Some(worst) = self.worst.get() {
-            return Some(worst);
+        if idx != start {
+            self.heap[idx] = item;
+            *self
+                .pos
+                .get_mut(&item.address)
+                .expect("heap entry must exist in pos map") = idx;
         }
-        let (address, lower) = self
-            .by_addr
-            .iter()
-            .map(|(&addr, bound)| (addr, bound.lower()))
-            .min_by(|(a_addr, a_lo), (b_addr, b_lo)| {
-                a_lo.total_cmp(b_lo).then_with(|| a_addr.cmp(b_addr))
-            })?;
-        let ordered = self.by_addr.values().all(|bound| !bound.lower().is_nan());
-        let worst = Worst {
-            address,
-            lower,
-            ordered,
-        };
-        self.worst.set(Some(worst));
-        Some(worst)
+    }
+
+    fn sift_down(&mut self, start: usize) {
+        let len = self.heap.len();
+        let mut idx = start;
+        let item = self.heap[idx];
+        loop {
+            let left = idx * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let smallest = if right < len
+                && worst_cmp(&self.heap[right], &self.heap[left]) == Ordering::Less
+            {
+                right
+            } else {
+                left
+            };
+            if worst_cmp(&self.heap[smallest], &item) != Ordering::Less {
+                break;
+            }
+            let moved = self.heap[smallest];
+            self.heap[idx] = moved;
+            *self
+                .pos
+                .get_mut(&moved.address)
+                .expect("heap entry must exist in pos map") = idx;
+            idx = smallest;
+        }
+        if idx != start {
+            self.heap[idx] = item;
+            *self
+                .pos
+                .get_mut(&item.address)
+                .expect("heap entry must exist in pos map") = idx;
+        }
     }
 
     /// Takes exact scores from a finished segment. Non-finite scores are skipped.
@@ -305,8 +373,9 @@ impl TopK {
     /// Drops every candidate.
     #[cfg(test)]
     pub(crate) fn clear(&mut self) {
-        self.by_addr.clear();
-        self.worst.set(None);
+        self.heap.clear();
+        self.pos.clear();
+        self.nan_count = 0;
     }
 }
 
@@ -507,10 +576,10 @@ mod tests {
             }
         }
 
-        fn entries<S>(by_addr: &HashMap<RowAddress, Bound, S>) -> Vec<(RowAddress, u32, u32)> {
-            let mut entries: Vec<_> = by_addr
-                .iter()
-                .map(|(&address, bound)| {
+        fn entries(candidates: impl IntoIterator<Item = Candidate>) -> Vec<(RowAddress, u32, u32)> {
+            let mut entries: Vec<_> = candidates
+                .into_iter()
+                .map(|Candidate { address, bound }| {
                     let exact = matches!(bound, Bound::Exact(_));
                     (
                         address,
@@ -523,13 +592,40 @@ mod tests {
             entries
         }
 
-        /// The cached worst entry leaves every upsert as a map searched on each offer leaves it:
+        fn assert_heap_invariants(top: &TopK) {
+            assert_eq!(top.heap.len(), top.pos.len());
+            assert!(top.heap.len() <= top.k);
+            let mut nan_count = 0;
+            for (idx, candidate) in top.heap.iter().enumerate() {
+                assert_eq!(top.pos.get(&candidate.address), Some(&idx));
+                if candidate.bound.lower().is_nan() {
+                    nan_count += 1;
+                }
+                if idx > 0 {
+                    let parent = (idx - 1) / 2;
+                    assert_ne!(
+                        super::super::worst_cmp(&top.heap[parent], candidate),
+                        std::cmp::Ordering::Greater,
+                        "min-heap invariant violated between parent {parent} and child {idx}"
+                    );
+                }
+            }
+            assert_eq!(top.nan_count, nan_count);
+        }
+
+        /// The indexed min-heap leaves every upsert as a map searched on each offer leaves it:
         /// the same entries and k-th lower after every offer, with ties, signed zeros, NaN lowers
         /// and re-offered addresses.
         #[test]
         fn worst_entry_cache_matches_the_scanning_map() {
-            let lowers = [-1.0, -0.0, 0.0, 0.25, 0.5, 1.0, 2.0, f32::NAN];
-            for k in [1, 2, 5, 10] {
+            let lowers = [-1.0, -0.0, 0.0, 0.25, 0.5, 1.0, 2.0, f32::NAN, -f32::NAN];
+            for (k, steps) in [
+                (1, 20_000),
+                (2, 20_000),
+                (5, 20_000),
+                (10, 20_000),
+                (128, 2_000),
+            ] {
                 let mut rng = Lcg(k as u64 + 1);
                 let mut top = TopK::new(k);
                 let mut scanning = ScanningTopK {
@@ -537,7 +633,7 @@ mod tests {
                     by_addr: HashMap::new(),
                 };
                 let mut next_exact = 1_000;
-                for step in 0..20_000 {
+                for step in 0..steps {
                     let pick = rng.next_f32();
                     let lower = if pick < 0.0 {
                         lowers[((pick + 1.0) * lowers.len() as f32) as usize % lowers.len()]
@@ -550,14 +646,20 @@ mod tests {
                         next_exact += 1;
                         Candidate::exact(addr(next_exact), lower)
                     } else {
-                        let row = ((rng.next_f32() + 1.0) * 12.0) as u32;
+                        let row = ((rng.next_f32() + 1.0) * (k.max(12) as f32)) as u32;
                         Candidate::interval(addr(row), lower, lower + 0.5)
                     };
                     top.upsert(candidate);
                     scanning.upsert(candidate);
+                    assert_heap_invariants(&top);
                     assert_eq!(
-                        entries(&top.by_addr),
-                        entries(&scanning.by_addr),
+                        entries(top.candidates()),
+                        entries(
+                            scanning
+                                .by_addr
+                                .iter()
+                                .map(|(&address, &bound)| Candidate { address, bound })
+                        ),
                         "k={k} step={step}"
                     );
                     assert_eq!(
