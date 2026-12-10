@@ -74,6 +74,25 @@ impl Unique for ByRow {
     }
 }
 
+/// A row's value in the distinct-by column: the stored bits for an integer-family column, a 64-bit
+/// hash of the term for a dictionary column, and `None` for a row without a value, so every such
+/// row shares one slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct GroupKey(pub(crate) Option<u64>);
+
+/// One slot per group: rows holding the same [`GroupKey`] share a slot, which keeps the best.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ByGroup(pub(crate) GroupKey);
+
+impl Unique for ByGroup {
+    type Key = GroupKey;
+
+    #[inline]
+    fn key(self, _address: RowAddress) -> GroupKey {
+        self.0
+    }
+}
+
 /// A row, the bound admission computed for it, and the slot identity it competes under.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Candidate<U: Unique = ByRow> {
@@ -91,6 +110,7 @@ impl<U: Unique> Candidate<U> {
     }
 }
 
+#[cfg(test)]
 impl Candidate {
     pub(crate) fn exact(address: RowAddress, score: f32) -> Self {
         Self {
@@ -498,6 +518,12 @@ impl<U: Unique> PruningBound<U> {
         score < kth && !self.counts(address, by, kth)
     }
 
+    /// Whether an offer with lower endpoint `lower` changes nothing in the local top-k.
+    #[inline]
+    pub(crate) fn rejects(&self, lower: f32) -> bool {
+        self.top.rejects(lower)
+    }
+
     /// Number of candidates currently held in the local top-k.
     pub(crate) fn len(&self) -> usize {
         self.top.len()
@@ -878,6 +904,139 @@ mod tests {
             let mut sorted = scores.to_vec();
             sorted.sort_by(|a, b| b.total_cmp(a));
             sorted.get(k - 1).copied()
+        }
+    }
+
+    mod by_group {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use proptest::prelude::*;
+
+        use super::addr;
+        use crate::collector::{AtomicSharedThreshold, SharedThreshold};
+        use crate::vector::search::scan::bound::{
+            Bound, ByGroup, Candidate, GroupKey, PruningBound, TopK,
+        };
+        use crate::Score;
+
+        fn row(row: u32, key: Option<u64>, bound: Bound) -> Candidate<ByGroup> {
+            Candidate {
+                address: addr(row),
+                bound,
+                by: ByGroup(GroupKey(key)),
+            }
+        }
+
+        fn exact(row_id: u32, key: Option<u64>, score: f32) -> Candidate<ByGroup> {
+            row(row_id, key, Bound::Exact(score))
+        }
+
+        fn bound(k: usize) -> (PruningBound<ByGroup>, Arc<AtomicSharedThreshold>) {
+            let slot = Arc::new(AtomicSharedThreshold::default());
+            let shared: Arc<dyn SharedThreshold<Score>> = slot.clone();
+            (PruningBound::new(k, shared), slot)
+        }
+
+        /// A key keeps the better lower and the row that set it; an equal lower from another row
+        /// leaves the stored row.
+        #[test]
+        fn test_key_keeps_better_lower_and_its_row() {
+            let mut top = TopK::<ByGroup>::new(2);
+            top.upsert(exact(0, Some(7), 0.5));
+            top.upsert(exact(1, Some(7), 0.4));
+            top.upsert(exact(2, Some(7), 0.5));
+            assert_eq!(top.len(), 1);
+            let held = top.candidates().next().unwrap();
+            assert_eq!((held.address, held.bound.lower()), (addr(0), 0.5));
+            top.upsert(exact(3, Some(7), 0.9));
+            let held = top.candidates().next().unwrap();
+            assert_eq!((held.address, held.bound.lower()), (addr(3), 0.9));
+        }
+
+        /// The k-th lower is the k-th best key, and rows without a key share one slot.
+        #[test]
+        fn test_kth_is_kth_distinct_key() {
+            let mut top = TopK::<ByGroup>::new(3);
+            for (i, (key, score)) in [
+                (Some(1), 0.9),
+                (Some(1), 0.8),
+                (None, 0.7),
+                (None, 0.6),
+                (Some(2), 0.5),
+                (Some(1), 0.95),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                top.upsert(exact(i as u32, key, score));
+            }
+            assert_eq!(top.len(), 3);
+            assert_eq!(top.kth_lower(), Some(0.5));
+            top.upsert(exact(9, Some(3), 0.6));
+            assert_eq!(top.kth_lower(), Some(0.6), "key 2 leaves for key 3");
+        }
+
+        /// A row below the threshold is protected only when it is the row its key's slot stores.
+        #[test]
+        fn test_stored_row_is_protected_and_others_of_its_key_are_not() {
+            let (mut bound, _) = bound(2);
+            bound.offer([
+                row(0, Some(1), Bound::Interval { lo: 0.5, est: 0.6 }),
+                exact(1, Some(2), 0.8),
+            ]);
+            let kth = bound.shared_threshold().unwrap();
+            assert_eq!(kth, 0.5);
+            let key = ByGroup(GroupKey(Some(1)));
+            assert!(bound.counts(addr(0), key, kth));
+            assert!(!bound.counts(addr(5), key, kth));
+            // The stored row's exact score lands below its own lower and stays in.
+            assert!(!bound.excludes_exact(addr(0), key, 0.49));
+            assert!(bound.excludes_exact(addr(5), key, 0.49));
+        }
+
+        /// The k-th best score among groups of `rows`.
+        fn true_kth(rows: &[(Option<u64>, f32)], k: usize) -> Option<f32> {
+            let mut best: HashMap<Option<u64>, f32> = HashMap::new();
+            for &(key, score) in rows {
+                let entry = best.entry(key).or_insert(f32::NEG_INFINITY);
+                *entry = entry.max(score);
+            }
+            let mut scores: Vec<f32> = best.into_values().collect();
+            scores.sort_by(|a, b| b.total_cmp(a));
+            scores.get(k - 1).copied()
+        }
+
+        proptest! {
+            /// Every threshold the bound publishes is at most the k-th best group score of the
+            /// rows offered so far, whether rows arrive as intervals below their score or exact.
+            #[test]
+            fn test_threshold_never_exceeds_true_kth_group(
+                k in 1usize..6,
+                rows in prop::collection::vec(
+                    (prop::option::of(0u64..8), -1.0f32..1.0, 0.0f32..0.5, any::<bool>()),
+                    1..60,
+                ),
+            ) {
+                let (mut bound, slot) = bound(k);
+                let mut offered = Vec::new();
+                for (i, &(key, score, width, interval)) in rows.iter().enumerate() {
+                    let address = i as u32;
+                    if interval {
+                        bound.offer([row(address, key, Bound::Interval {
+                            lo: score - width,
+                            est: score,
+                        })]);
+                    }
+                    bound.offer([exact(address, key, score)]);
+                    offered.push((key, score));
+                    if let Some((published, _)) = slot.load() {
+                        let kth = true_kth(&offered, k);
+                        prop_assert!(kth.is_some_and(|kth| published <= kth),
+                            "published {published} above the k-th group {kth:?}");
+                    }
+                }
+            }
         }
     }
 
@@ -1275,7 +1434,7 @@ mod tests {
                     harness.candidates.remove_rows(b, &removed);
                     rows.retain(|row| removed.binary_search(&(row.0 as u32)).is_err());
                 }
-                harness.candidates.band(None, |_| false);
+                harness.candidates.band(None, |_, _| false);
                 let expected = harness_of(&kept);
                 assert_eq!(
                     harness.candidates.column_trace(true),

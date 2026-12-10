@@ -282,6 +282,9 @@ pub(crate) struct FixtureSpec {
     pub(crate) segments: usize,
     /// Doc ordinals deleted after the build.
     pub(crate) deletes: Vec<usize>,
+    /// Each doc's distinct key, written to the `group` u64 and `group_text` text fast fields;
+    /// `None` leaves the doc without one. Without keys the schema has neither field.
+    pub(crate) groups: Option<Vec<Option<u64>>>,
 }
 
 impl FixtureSpec {
@@ -303,6 +306,7 @@ impl FixtureSpec {
             router: RouterKind::Exact,
             segments: 1,
             deletes: Vec::new(),
+            groups: None,
         }
     }
 
@@ -346,6 +350,7 @@ impl FixtureSpec {
             router: RouterKind::Exact,
             segments: 1,
             deletes: Vec::new(),
+            groups: None,
         }
     }
 
@@ -395,6 +400,12 @@ impl FixtureSpec {
         self
     }
 
+    /// Gives each doc the distinct key `key(ordinal)`.
+    pub(crate) fn groups(mut self, key: impl Fn(usize) -> Option<u64>) -> Self {
+        self.groups = Some((0..self.vectors.len()).map(key).collect());
+        self
+    }
+
     /// Drops the vectors of the docs `select` accepts; the docs stay.
     pub(crate) fn without_vectors(mut self, select: impl Fn(usize) -> bool) -> Self {
         for (ordinal, vector) in self.vectors.iter_mut().enumerate() {
@@ -435,6 +446,7 @@ impl FixtureSpec {
             label,
             metric: self.metric,
             directory,
+            groups: self.groups.clone(),
         })
     }
 
@@ -447,6 +459,10 @@ impl FixtureSpec {
         );
         let label = schema.add_text_field("label", STRING | STORED);
         schema.add_u64_field("ordinal", FAST | INDEXED);
+        if self.groups.is_some() {
+            schema.add_u64_field("group", FAST);
+            schema.add_text_field("group_text", STRING | FAST);
+        }
         let ivf = matches!(self.layout, Layout::Ivf(_));
         let settings = IndexSettings {
             vector_clustering_threshold: if ivf { 1 } else { usize::MAX },
@@ -475,6 +491,13 @@ impl FixtureSpec {
     fn write(&self, index: &Index, field: Field, label: Field) -> crate::Result<()> {
         let ivf = matches!(self.layout, Layout::Ivf(_));
         let ordinal_field = index.schema().get_field("ordinal")?;
+        let group_fields = match self.groups {
+            Some(_) => Some((
+                index.schema().get_field("group")?,
+                index.schema().get_field("group_text")?,
+            )),
+            None => None,
+        };
         let mut writer: IndexWriter = index.writer_with_num_threads(1, 30_000_000)?;
         writer.set_merge_policy(Box::new(NoMergePolicy));
         let commits = if ivf {
@@ -489,6 +512,12 @@ impl FixtureSpec {
             doc.add_u64(ordinal_field, ordinal as u64);
             for extra in &self.labels[ordinal] {
                 doc.add_text(label, extra);
+            }
+            if let (Some((group, group_text)), Some(groups)) = (group_fields, &self.groups) {
+                if let Some(key) = groups[ordinal] {
+                    doc.add_u64(group, key);
+                    doc.add_text(group_text, format!("g{key}"));
+                }
             }
             if let Some(vector) = vector {
                 doc.add_vector(field, vector.as_slice());
@@ -521,6 +550,8 @@ pub(crate) struct Fixture {
     pub(crate) metric: Metric,
     /// The read log, for paged fixtures.
     pub(crate) directory: Option<PagedDirectory>,
+    /// Each doc's distinct key, by ordinal.
+    pub(crate) groups: Option<Vec<Option<u64>>>,
 }
 
 impl From<TestVectorIndex> for Fixture {
@@ -531,6 +562,7 @@ impl From<TestVectorIndex> for Fixture {
             metric: index.vector_options().metric(),
             index: index.index,
             directory: None,
+            groups: None,
         }
     }
 }
@@ -916,6 +948,26 @@ impl Fixture {
         ranked.retain(|(_, address)| matching.contains(address));
         ranked.truncate(k);
         Ok(ranked)
+    }
+
+    /// The brute-force best doc of each distinct key among alive docs `filter` matches, the top
+    /// `k` keys after skipping `offset`. Docs without a key form one group.
+    pub(crate) fn distinct_oracle(
+        &self,
+        filter: &dyn Query,
+        query: &[f32],
+        offset: usize,
+        k: usize,
+    ) -> crate::Result<Vec<(Score, DocAddress)>> {
+        let groups = self.groups.as_ref().expect("fixture with distinct keys");
+        let mut seen = HashSet::new();
+        let mut best = Vec::new();
+        for (score, address) in self.oracle(filter, query, usize::MAX)? {
+            if seen.insert(groups[self.ordinal(address)?]) {
+                best.push((score, address));
+            }
+        }
+        Ok(best.into_iter().skip(offset).take(k).collect())
     }
 
     /// The ordinal a doc was written with.

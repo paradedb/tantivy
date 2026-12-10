@@ -4,6 +4,7 @@
 
 use crate::vector::router::RouterMetrics;
 use crate::vector::search::scan::bound::ExactMerge;
+use crate::vector::search::scan::keys::DistinctReport;
 use crate::vector::search::scan::ScanReport;
 #[cfg(test)]
 use crate::vector::search::scan::ScanTrace;
@@ -360,6 +361,19 @@ pub struct ProbeStats {
     /// IVF clusters in the segment.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub segment_clusters: Option<usize>,
+    /// Groups among the segment's hits under a distinct key; zero and omitted otherwise.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub distinct_groups: usize,
+    /// Rows whose distinct key was read.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub distinct_key_reads: usize,
+    /// Text or bytes keys decoded from the term dictionary and hashed.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub distinct_term_decodes: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 // --- Segment report ---
@@ -367,7 +381,10 @@ pub struct ProbeStats {
 /// What one segment search reports; its statistics are built from it once its measure ends.
 pub(crate) enum SegmentReport {
     /// A segment without an IVF index: rows scored by the flat scan.
-    Flat { rows_read: usize },
+    Flat {
+        rows_read: usize,
+        distinct: DistinctReport,
+    },
     /// Nothing could match; the located cap still reports.
     Empty { located_cap: usize },
     /// A routed IVF segment the global ranking gave no cluster: nothing was probed, but its plan
@@ -389,13 +406,17 @@ impl ProbeStats {
     /// Statistics of one segment search from its report and the totals of its measure.
     pub(crate) fn new(report: SegmentReport, totals: StageTotals) -> Self {
         let mut stats = match report {
-            SegmentReport::Flat { rows_read } => {
+            SegmentReport::Flat {
+                rows_read,
+                distinct,
+            } => {
                 let mut stats = Self {
                     kind: SegmentScanKind::Flat,
                     exact_rows: rows_read,
                     exact_scan_ns: Some(0),
                     ..Self::default()
                 };
+                stats.record_distinct(distinct);
                 stats.record_io(&totals);
                 stats
             }
@@ -463,6 +484,7 @@ impl ProbeStats {
             located_cap: plan.located_cap,
             ..Self::default()
         };
+        stats.record_distinct(scan.distinct);
         match source {
             SourceReport::Router(routed) => stats.record_routed(routed),
             SourceReport::Matches(matches) => stats.record_matches(matches),
@@ -476,6 +498,12 @@ impl ProbeStats {
             "one read per centroid row"
         );
         stats
+    }
+
+    fn record_distinct(&mut self, report: DistinctReport) {
+        self.distinct_groups = report.groups;
+        self.distinct_key_reads = report.key_reads;
+        self.distinct_term_decodes = report.term_decodes;
     }
 
     fn record_routed(&mut self, report: RouterReport) {
@@ -807,6 +835,9 @@ impl ProbeStats {
             shared_bound_tightenings,
             segment_rows,
             segment_clusters,
+            distinct_groups,
+            distinct_key_reads,
+            distinct_term_decodes,
         } = later;
         if self.kind != SegmentScanKind::Ivf {
             self.kind = kind;
@@ -857,6 +888,9 @@ impl ProbeStats {
             .absorb(shared_bound_tightenings);
         self.segment_rows = self.segment_rows.max(segment_rows);
         self.segment_clusters = self.segment_clusters.max(segment_clusters);
+        self.distinct_groups = self.distinct_groups.max(distinct_groups);
+        self.distinct_key_reads.absorb(distinct_key_reads);
+        self.distinct_term_decodes.absorb(distinct_term_decodes);
     }
 }
 
@@ -1374,7 +1408,13 @@ mod tests {
             )),
             expected(&full_precision, 0)
         );
-        let flat = ProbeStats::new(SegmentReport::Flat { rows_read: 3 }, StageTotals::default());
+        let flat = ProbeStats::new(
+            SegmentReport::Flat {
+                rows_read: 3,
+                distinct: DistinctReport::default(),
+            },
+            StageTotals::default(),
+        );
         assert_eq!(keys(&flat), expected(&["exact_scan_ns"], 0));
         assert_eq!(serde_json::to_value(&flat).unwrap()["planned_clusters"], 0);
         let empty = ProbeStats::new(
@@ -1524,7 +1564,13 @@ mod tests {
     }
 
     fn flat(rows_read: usize) -> ProbeStats {
-        let mut stats = ProbeStats::new(SegmentReport::Flat { rows_read }, StageTotals::default());
+        let mut stats = ProbeStats::new(
+            SegmentReport::Flat {
+                rows_read,
+                distinct: DistinctReport::default(),
+            },
+            StageTotals::default(),
+        );
         stats.exact_scan_ns = Some(31);
         stats
     }

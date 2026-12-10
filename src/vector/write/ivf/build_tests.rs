@@ -66,6 +66,7 @@ fn handle(index: &Index, field: Field, label: Field) -> Fixture {
         label,
         metric: Metric::L2,
         directory: None,
+        groups: None,
     }
 }
 

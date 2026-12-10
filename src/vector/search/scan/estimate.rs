@@ -1047,7 +1047,11 @@ mod tests {
                     docs: Some(&docs),
                     centroid: None,
                 };
-                let at = scan.candidates.push_block(&rows, Similarity::new(0.0));
+                let at = scan.candidates.push_block(
+                    &rows,
+                    Similarity::new(0.0),
+                    &vec![crate::vector::search::scan::bound::ByRow; n],
+                );
                 combine_initial(
                     &combine,
                     &decoded(
