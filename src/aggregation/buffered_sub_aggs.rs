@@ -67,6 +67,10 @@ impl<Backend: SubAggBuffer + Debug> BufferedSubAggs<Backend> {
         &mut *self.sub_agg_collector
     }
 
+    pub fn sub_agg_collector(&self) -> &dyn SegmentAggregationCollector {
+        &*self.sub_agg_collector
+    }
+
     #[inline]
     pub fn push(&mut self, bucket_id: BucketId, doc_id: DocId) {
         self.buffer.push(bucket_id, doc_id);

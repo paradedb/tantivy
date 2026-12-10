@@ -150,12 +150,22 @@ fn merge_fruits(
     }
 }
 
+/// Documents an [`AggregationSegmentCollector`] collects between two reports to
+/// [`super::SharedCounts`].
+const REPORT_COUNTS_EVERY: usize = 1024;
+
 /// `AggregationSegmentCollector` does the aggregation collection on a segment.
 pub struct AggregationSegmentCollector {
     aggs_with_accessor: AggregationsSegmentCtx,
     agg_collector: LowCardBufferedSubAggs,
     error: Option<TantivyError>,
     supports_bitmap_collection: bool,
+    /// The counts of the request as of the last report to the shared totals, and room
+    /// for the next.
+    reported: Vec<u64>,
+    counts: Vec<u64>,
+    /// Documents collected since the last report.
+    unreported_docs: usize,
 }
 
 impl AggregationSegmentCollector {
@@ -192,7 +202,37 @@ impl AggregationSegmentCollector {
             agg_collector: result,
             error: None,
             supports_bitmap_collection,
+            reported: Vec::new(),
+            counts: Vec::new(),
+            unreported_docs: 0,
         })
+    }
+}
+
+impl AggregationSegmentCollector {
+    /// Adds what the counts of the request have collected since the last report to the
+    /// shared totals, if the caller attached any.
+    fn report_counts(&mut self) {
+        let Some(shared_counts) = &self.aggs_with_accessor.context.shared_counts else {
+            return;
+        };
+        self.unreported_docs = 0;
+        self.counts.clear();
+        if !self
+            .agg_collector
+            .sub_agg_collector()
+            .collected_counts(0, &mut self.counts)
+        {
+            return;
+        }
+        self.reported.resize(self.counts.len(), 0);
+        for (count, (collected, reported)) in self.counts.iter().zip(&mut self.reported).enumerate()
+        {
+            if collected > reported {
+                shared_counts.add(count, collected - *reported);
+                *reported = *collected;
+            }
+        }
     }
 }
 
@@ -225,7 +265,14 @@ impl SegmentCollector for AggregationSegmentCollector {
             docs,
             &mut self.aggs_with_accessor,
         ) {
-            Ok(_) => {}
+            Ok(_) => {
+                // A report walks the collectors and writes totals that other threads or
+                // processes read, so it is not made for every block.
+                self.unreported_docs += docs.len();
+                if self.unreported_docs >= REPORT_COUNTS_EVERY {
+                    self.report_counts();
+                }
+            }
             Err(e) => {
                 self.error = Some(e);
             }
@@ -247,7 +294,9 @@ impl SegmentCollector for AggregationSegmentCollector {
             &mut self.aggs_with_accessor,
         ) {
             self.error = Some(error);
+            return;
         }
+        self.report_counts();
     }
 
     fn harvest(mut self) -> Self::Fruit {
@@ -255,6 +304,8 @@ impl SegmentCollector for AggregationSegmentCollector {
             return Err(err);
         }
         self.agg_collector.flush(&mut self.aggs_with_accessor)?;
+        // The counts of documents that were still buffered for sub-aggregations.
+        self.report_counts();
 
         let mut sub_aggregation_res = IntermediateAggregationResults::default();
         self.agg_collector
