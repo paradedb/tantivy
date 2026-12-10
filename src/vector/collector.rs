@@ -16,11 +16,9 @@ use crate::collector::{
 };
 use crate::index::SegmentReader;
 use crate::query::Weight;
-use crate::schema::{Field, FieldType, Metric, Schema};
+use crate::schema::{Field, Metric, Schema};
 use crate::vector::filter::DocFilter;
-use crate::vector::maxsim::{
-    decode_group_key, group_column, group_field, GroupCandidate, MaxSimHit,
-};
+use crate::vector::maxsim::{group_field, GroupCandidate, GroupColumn, MaxSimGroupKey, MaxSimHit};
 use crate::vector::params::ProbeParams;
 use crate::vector::router::global::GlobalRanking;
 use crate::vector::router::RoutingParams;
@@ -124,7 +122,8 @@ impl<T: VectorElement> TopDocsByVectorSimilarityBuilder<T, NoTieBreak> {
     }
 
     /// Ranks distinct groups by the best similarity of their matching chunks.
-    /// The grouping field must be a single-valued `i64` or `u64` fast field.
+    /// The field must be a single-valued integer, boolean, date, or dictionary-encoded string
+    /// fast field.
     /// The limit and offset count groups. Chunks without a group key are skipped.
     pub fn maxsim(mut self, field: Field) -> MaxSimBuilder<T> {
         self.maxsim_field = Some(field);
@@ -420,7 +419,7 @@ pub struct VectorSimilarityFruit {
     pub stats: Vec<ProbeStats>,
 }
 
-/// Builds a MaxSim collector for an integer grouping fast field.
+/// Builds a MaxSim collector for a grouping fast field.
 #[derive(Clone)]
 pub struct MaxSimBuilder<T: VectorElement>(TopDocsByVectorSimilarityBuilder<T>);
 
@@ -469,8 +468,6 @@ pub struct MaxSimFruit {
     pub stats: Vec<ProbeStats>,
 }
 
-type GroupKey = (u64, bool);
-
 impl<T: VectorElement> MaxSim<T> {
     /// Scans an explicit segment assignment with a shared vector work budget.
     pub fn collect_segments(
@@ -478,7 +475,7 @@ impl<T: VectorElement> MaxSim<T> {
         weight: &dyn Weight,
         segments: &[VectorSegment],
         on_segment: impl FnMut(SegmentOrdinal),
-    ) -> Result<Vec<SegmentVectorFruit<GroupKey>>> {
+    ) -> Result<Vec<SegmentVectorFruit<MaxSimGroupKey>>> {
         self.0
             .collect_segments(weight, segments, on_segment)?
             .into_iter()
@@ -491,24 +488,16 @@ impl<T: VectorElement> MaxSim<T> {
         &self,
         fruit: SegmentVectorFruit<()>,
         reader: &SegmentReader,
-    ) -> Result<SegmentVectorFruit<GroupKey>> {
+    ) -> Result<SegmentVectorFruit<MaxSimGroupKey>> {
         let results = if fruit.results.is_empty() {
             Vec::new()
         } else {
-            let field = self.0.maxsim_field.unwrap();
-            let column = group_column(reader, field)?;
-            let signed = matches!(
-                reader.schema().get_field_entry(field).field_type(),
-                FieldType::I64(_)
-            );
+            let column = GroupColumn::open(reader, self.0.maxsim_field.unwrap())?;
             fruit
                 .results
                 .into_iter()
-                .map(|((score, ()), doc)| {
-                    let key = column.first(doc.doc_id).expect("MaxSim winner has a key");
-                    ((score, (key, signed)), doc)
-                })
-                .collect()
+                .map(|((score, ()), doc)| Ok(((score, column.key(doc.doc_id)?), doc)))
+                .collect::<Result<_>>()?
         };
         Ok(SegmentVectorFruit {
             results,
@@ -519,7 +508,7 @@ impl<T: VectorElement> MaxSim<T> {
 
 impl<T: VectorElement> Collector for MaxSim<T> {
     type Fruit = MaxSimFruit;
-    type Child = NoOpSegmentCollector<GroupKey>;
+    type Child = NoOpSegmentCollector<MaxSimGroupKey>;
 
     fn check_schema(&self, schema: &Schema) -> Result<()> {
         self.0.check_schema(schema)?;
@@ -540,21 +529,17 @@ impl<T: VectorElement> Collector for MaxSim<T> {
         weight: &dyn Weight,
         segment_ord: SegmentOrdinal,
         reader: &SegmentReader,
-    ) -> Result<SegmentVectorFruit<GroupKey>> {
+    ) -> Result<SegmentVectorFruit<MaxSimGroupKey>> {
         self.with_group_keys(self.0.collect_segment(weight, segment_ord, reader)?, reader)
     }
 
-    fn merge_fruits(&self, fruits: Vec<SegmentVectorFruit<GroupKey>>) -> Result<Self::Fruit> {
+    fn merge_fruits(&self, fruits: Vec<SegmentVectorFruit<MaxSimGroupKey>>) -> Result<Self::Fruit> {
         let (mut merged, totals) = measure(|| {
             let _assembly = enter_vector_stage(VectorStage::ResultAssembly);
             let mut winners = TopK::new(self.0.segment_top_n());
-            let mut stats = Vec::with_capacity(fruits.len());
-            let mut signed = false;
-            for fruit in fruits {
-                stats.push(fruit.stats);
-                for ((score, (key, key_signed)), doc) in fruit.results {
-                    signed = key_signed;
-                    winners.upsert(GroupCandidate::exact(key, doc, score));
+            for fruit in &fruits {
+                for ((score, key), doc) in &fruit.results {
+                    winners.upsert(GroupCandidate::exact(key, *doc, *score));
                 }
             }
             let mut winners: Vec<_> = winners.candidates().collect();
@@ -563,18 +548,21 @@ impl<T: VectorElement> Collector for MaxSim<T> {
                     .bound
                     .lower()
                     .total_cmp(&a.candidate.bound.lower())
-                    .then_with(|| a.key.cmp(&b.key))
+                    .then_with(|| a.key.cmp(b.key))
             });
             let results = winners
                 .into_iter()
                 .skip(self.0.offset)
                 .map(|hit| MaxSimHit {
-                    group_key: decode_group_key(hit.key, signed),
+                    group_key: hit.key.into(),
                     similarity: hit.candidate.bound.lower(),
                     best_chunk: hit.address(),
                 })
                 .collect();
-            MaxSimFruit { results, stats }
+            MaxSimFruit {
+                results,
+                stats: fruits.into_iter().map(|fruit| fruit.stats).collect(),
+            }
         });
         if let Some(first) = merged.stats.first_mut() {
             first.add_assembly(&totals);
@@ -1459,9 +1447,7 @@ mod ivf_e2e_tests {
     use crate::index::IndexSettings;
     use crate::indexer::NoMergePolicy;
     use crate::query::{AllQuery, EnableScoring, Query, RangeQuery};
-    use crate::schema::{
-        Field, Metric, OwnedValue, Schema, VectorDType, VectorOptions, FAST, STORED, STRING,
-    };
+    use crate::schema::{Field, Metric, Schema, VectorDType, VectorOptions, FAST, STORED, STRING};
     use crate::vector::diagnostics::VectorStorageFormat;
     use crate::vector::distance::l2_squared_bytes;
     use crate::vector::params::{LocatedPath, ProbeParams};
@@ -1471,12 +1457,13 @@ mod ivf_e2e_tests {
         exhaustive_params, ground_truth, routed_exhaustive_params, Grid2DClusterer, TestVectorIndex,
     };
     use crate::vector::{
-        AdaptiveProbeParams, Candidate, ClusterRef, MaxSimHit, PostFilterStage, ProbeTermination,
-        RouterKind, TopClustersBySimilarityCollector, VectorFilterStrategy, VectorSearchBudget,
-        VectorStage,
+        AdaptiveProbeParams, Candidate, ClusterRef, MaxSimGroupKey, MaxSimHit, PostFilterStage,
+        ProbeTermination, RouterKind, TopClustersBySimilarityCollector, VectorFilterStrategy,
+        VectorSearchBudget, VectorStage,
     };
     use crate::{
-        DocAddress, Index, IndexWriter, Order, Result, Score, TantivyDocument, TantivyError, Term,
+        DateTime, DocAddress, Index, IndexWriter, Order, Result, Score, TantivyDocument,
+        TantivyError, Term,
     };
 
     fn build_routed<T, S>(
@@ -2991,6 +2978,22 @@ mod ivf_e2e_tests {
 
     #[test]
     fn maxsim_matches_grouped_oracle() -> Result<()> {
+        for keys in [
+            [-5, -1, 2, 9].map(MaxSimGroupKey::I64),
+            [0, 1, 2, u64::MAX].map(MaxSimGroupKey::U64),
+            [true, false, false, true].map(MaxSimGroupKey::Bool),
+            [-5, -1, 2, 9]
+                .map(|seconds| MaxSimGroupKey::Date(DateTime::from_timestamp_secs(seconds))),
+            [1, 2, 3, 4].map(|suffix| {
+                MaxSimGroupKey::Str(format!("550e8400-e29b-41d4-a716-44665544000{suffix}"))
+            }),
+        ] {
+            check_maxsim_grouped_oracle(&keys)?;
+        }
+        Ok(())
+    }
+
+    fn check_maxsim_grouped_oracle(keys: &[MaxSimGroupKey; 4]) -> Result<()> {
         let dim = 128;
         let mut query = vec![0.0; dim];
         query[0] = 1.0;
@@ -3000,12 +3003,14 @@ mod ivf_e2e_tests {
             .label("eligible", |doc| doc % 16 != 0);
         spec.group_keys = (0..spec.vectors.len())
             .map(|doc| match doc % 16 {
-                0 => Some(9),
+                0 if doc == 0 && matches!(keys[0], MaxSimGroupKey::Str(_)) => Some(
+                    MaxSimGroupKey::Str("00000000-0000-0000-0000-000000000000".into()),
+                ),
+                0 | 5 => Some(keys[3].clone()),
                 1 => None,
-                2 | 3 => Some(-5),
-                4 => Some(2),
-                5 => Some(9),
-                _ => Some(-1),
+                2 | 3 => Some(keys[0].clone()),
+                4 => Some(keys[2].clone()),
+                _ => Some(keys[1].clone()),
             })
             .collect();
         for (doc, vector) in spec.vectors.iter_mut().enumerate() {
@@ -3026,9 +3031,9 @@ mod ivf_e2e_tests {
             let filter = fixture.filter("eligible");
             let mut best = BTreeMap::new();
             for (similarity, doc) in fixture.oracle(&filter, &query, usize::MAX)? {
-                if let Some(key) = spec.group_keys[fixture.ordinal(doc)?] {
+                if let Some(key) = &spec.group_keys[fixture.ordinal(doc)?] {
                     best.entry(key).or_insert(MaxSimHit {
-                        group_key: OwnedValue::I64(key),
+                        group_key: key.into(),
                         similarity,
                         best_chunk: doc,
                     });
@@ -3036,12 +3041,28 @@ mod ivf_e2e_tests {
             }
             let mut expected: Vec<_> = best.into_values().collect();
             expected.sort_by(|a, b| b.similarity.total_cmp(&a.similarity));
+            let limit = 2;
+            let expected_window = |offset| {
+                expected
+                    .iter()
+                    .skip(offset)
+                    .take(limit)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
             let segments: Vec<_> = searcher
                 .segment_readers()
                 .iter()
                 .enumerate()
                 .map(|(ord, reader)| VectorSegment::from((ord as u32, reader)))
                 .collect();
+            if let MaxSimGroupKey::Str(key) = &keys[0] {
+                let ordinal = |segment: &VectorSegment| -> Result<u64> {
+                    let column = segment.reader.fast_fields().str("group")?.unwrap();
+                    Ok(column.dictionary().term_ord(key)?.unwrap())
+                };
+                assert_ne!(ordinal(&segments[0])?, ordinal(&segments[1])?);
+            }
             let weight = fixture.weight(&filter)?;
             let pre = Some(VectorFilterStrategy::Pre {
                 uses_fast_fields: false,
@@ -3057,7 +3078,7 @@ mod ivf_e2e_tests {
             };
             for &strategy in strategies {
                 let builder = |offset| {
-                    TopDocs::with_limit(2)
+                    TopDocs::with_limit(limit)
                         .and_offset(offset)
                         .order_by_similarity(fixture.field, query.clone())
                         .maxsim(group)
@@ -3068,11 +3089,11 @@ mod ivf_e2e_tests {
                 };
                 let collector = builder(0).build_for_searcher(&searcher, &filter)?;
                 let actual = searcher.search(&filter, &collector)?;
-                assert_eq!(actual.results, expected[..2]);
+                assert_eq!(actual.results, expected_window(0));
                 let collector = builder(1).build_for_searcher(&searcher, &filter)?;
                 let fruits = collector.collect_segments(weight.as_ref(), &segments, |_| {})?;
                 let actual = collector.merge_fruits(fruits)?;
-                assert_eq!(actual.results, expected[1..3]);
+                assert_eq!(actual.results, expected_window(1));
                 if !spec.schedule.is_empty() {
                     assert!(actual.stats.iter().any(|stat| stat.layers.get(0).is_some()));
                 }

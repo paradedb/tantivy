@@ -22,7 +22,7 @@ use crate::collector::{
 use crate::query::Weight;
 use crate::schema::Field;
 use crate::vector::filter::DocFilter;
-use crate::vector::maxsim::{group_column, GroupWinners};
+use crate::vector::maxsim::{GroupColumn, GroupWinners};
 use crate::vector::params::ProbeParams;
 use crate::vector::router::global::GlobalRanking;
 use crate::vector::router::{RouterIter, RoutingParams};
@@ -203,7 +203,7 @@ impl<T: VectorElement> SegmentSearcher<T> {
 
     pub(super) fn group_column(&self) -> Result<Option<Column<u64>>> {
         self.maxsim_field
-            .map(|field| group_column(&self.segment.reader, field))
+            .map(|field| GroupColumn::open(&self.segment.reader, field).map(|keys| keys.ordinals))
             .transpose()
     }
 

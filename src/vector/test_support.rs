@@ -15,8 +15,8 @@ use crate::query::{
     Weight,
 };
 use crate::schema::{
-    Field, IndexRecordOption, Metric, Schema, Term, Value, VectorDType, VectorOptions, FAST,
-    INDEXED, STORED, STRING,
+    Field, IndexRecordOption, Metric, OwnedValue, Schema, Term, Value, VectorDType, VectorOptions,
+    FAST, INDEXED, STORED, STRING,
 };
 use crate::vector::clustering::{
     for_each_batch, IvfCentroids, IvfClusterer, IvfMatrix, IvfTrainingVectors, VectorSource,
@@ -38,7 +38,7 @@ use crate::vector::storage::quantized::ReadScratch;
 use crate::vector::storage::reader::VectorIndexReader;
 use crate::vector::tests::TestVectorIndex;
 use crate::vector::{
-    BlockAddress, ProbeStats, RouterKind, TopClustersBySimilarityCollector,
+    BlockAddress, MaxSimGroupKey, ProbeStats, RouterKind, TopClustersBySimilarityCollector,
     VectorQuantizationConfig, VectorQuantizationLayer, VectorScanInputs, VectorSearchBudget,
     VectorSegment, VectorSimilarityFruit, VectorStage,
 };
@@ -268,7 +268,7 @@ pub(crate) struct FixtureSpec {
     pub(crate) dim: usize,
     pub(crate) vectors: Vec<Option<Vec<f32>>>,
     pub(crate) labels: Vec<Vec<String>>,
-    pub(crate) group_keys: Vec<Option<i64>>,
+    pub(crate) group_keys: Vec<Option<MaxSimGroupKey>>,
     pub(crate) layout: Layout,
     /// Quantization layer bits; empty for full precision.
     pub(crate) schedule: Vec<u8>,
@@ -450,8 +450,14 @@ impl FixtureSpec {
         );
         let label = schema.add_text_field("label", STRING | STORED);
         schema.add_u64_field("ordinal", FAST | INDEXED);
-        if !self.group_keys.is_empty() {
-            schema.add_i64_field("group", FAST);
+        if let Some(key) = self.group_keys.iter().flatten().next() {
+            match key {
+                MaxSimGroupKey::I64(_) => schema.add_i64_field("group", FAST),
+                MaxSimGroupKey::U64(_) => schema.add_u64_field("group", FAST),
+                MaxSimGroupKey::Bool(_) => schema.add_bool_field("group", FAST),
+                MaxSimGroupKey::Date(_) => schema.add_date_field("group", FAST),
+                MaxSimGroupKey::Str(_) => schema.add_text_field("group", FAST),
+            };
         }
         let ivf = matches!(self.layout, Layout::Ivf(_));
         let settings = IndexSettings {
@@ -494,8 +500,10 @@ impl FixtureSpec {
             let mut doc = TantivyDocument::new();
             doc.add_text(label, format!("d{ordinal}"));
             doc.add_u64(ordinal_field, ordinal as u64);
-            if let Some((field, key)) = group.zip(self.group_keys.get(ordinal).copied().flatten()) {
-                doc.add_i64(field, key);
+            if let Some((field, key)) =
+                group.zip(self.group_keys.get(ordinal).and_then(Option::as_ref))
+            {
+                doc.add_field_value(field, &OwnedValue::from(key));
             }
             for extra in &self.labels[ordinal] {
                 doc.add_text(label, extra);
