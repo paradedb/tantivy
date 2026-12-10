@@ -381,9 +381,7 @@ impl FieldType {
             FieldType::Str(options) => options
                 .get_indexing_options()
                 .is_some_and(|indexing| indexing.bitmap_postings()),
-            FieldType::JsonObject(options) => options
-                .get_text_indexing_options()
-                .is_some_and(|indexing| indexing.bitmap_postings()),
+            FieldType::JsonObject(options) => options.has_bitmap_postings(),
             _ => false,
         }
     }

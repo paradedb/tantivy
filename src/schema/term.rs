@@ -100,6 +100,12 @@ impl Term {
         field
     }
 
+    pub(crate) fn same_field_and_json_path(&self, other: &Self) -> bool {
+        self.field() == other.field()
+            && self.value().as_json().map(|(path, _)| path)
+                == other.value().as_json().map(|(path, _)| path)
+    }
+
     /// Gets the json path if the type is JSON
     ///
     /// The public API (`append_bytes`, `set_bytes`, `Term::wrap`, serde, ...) can put

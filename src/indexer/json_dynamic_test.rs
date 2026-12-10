@@ -1,13 +1,101 @@
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    use crate::aggregation::agg_req::{validate_aggregation_fields_exist, Aggregations};
+    use crate::aggregation::{AggContextParams, AggregationCollector};
     use crate::collector::Count;
     use crate::indexer::NoMergePolicy;
-    use crate::query::{ExistsQuery, QueryParser};
+    use crate::query::{AllQuery, ExistsQuery, QueryParser, SynonymQuery};
     use crate::schema::{
-        JsonLeafType, JsonObjectOptions, JsonPathPattern, OwnedValue, Schema, Value, FAST, STORED,
-        TEXT,
+        JsonDynamicMapping, JsonDynamicRule, JsonLeafType, JsonObjectOptions, JsonPathPattern,
+        OwnedValue, Schema, Value, FAST, STORED, TEXT,
     };
-    use crate::{DateTime, Index, IndexWriter, Searcher, TantivyDocument};
+    use crate::tokenizer::{LowerCaser, RawTokenizer, TextAnalyzer};
+    use crate::{DateTime, Index, IndexWriter, Searcher, TantivyDocument, TantivyError, Term};
+
+    #[test]
+    fn test_selective_json_queries_validate_fast_fields() -> crate::Result<()> {
+        let mut mapping = JsonDynamicMapping::default();
+        mapping.push_rule(
+            JsonDynamicRule::new(JsonPathPattern::leaf_match("count"), JsonLeafType::I64)
+                .unwrap()
+                .set_fast(),
+        );
+        mapping
+            .add_rule(
+                JsonPathPattern::leaf_match("body"),
+                JsonLeafType::text("default"),
+            )
+            .unwrap();
+        let options = JsonObjectOptions::from(TEXT)
+            .set_dynamic_mapping(mapping)
+            .set_fast_inferred_strings(Some("fold_case"));
+        let mut builder = Schema::builder();
+        let field = builder.add_json_field("attrs", options);
+        let schema = builder.build();
+        let index = Index::create_in_ram(schema.clone());
+        index.fast_field_tokenizer().register(
+            "fold_case",
+            TextAnalyzer::builder(RawTokenizer::default())
+                .filter(LowerCaser)
+                .build(),
+        );
+        let mut writer = index.writer_for_tests()?;
+        writer.add_document(TantivyDocument::parse_json(
+            &schema,
+            r#"{"attrs":{"count":7,"price":42,"body":"hello","label":"Apple"}}"#,
+        )?)?;
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let parser = QueryParser::for_index(&index, vec![field]);
+        for query in [
+            "attrs.count:*",
+            "attrs.count:[1 TO 10]",
+            "attrs.label:[Apple TO Apple]",
+        ] {
+            assert_eq!(searcher.search(&*parser.parse_query(query)?, &Count)?, 1);
+        }
+        for query in [
+            "attrs.body:*",
+            "attrs.label:*",
+            "attrs:*",
+            "attrs.price:[40 TO 50]",
+        ] {
+            assert!(parser.parse_query(query).is_err(), "{query}");
+        }
+        assert!(searcher
+            .search(&ExistsQuery::new("attrs.count".to_string(), true), &Count)
+            .is_err());
+        for (path, actual) in [("attrs.price", "str"), ("attrs.body", "no columnar type")] {
+            let aggs: Aggregations =
+                serde_json::from_value(json!({ "avg": { "avg": { "field": path } } }))?;
+            let expected_error = TantivyError::SchemaError(format!(
+                "Aggregation on JSON path '{path}' expected one of [f64, u64, i64, datetime], got \
+                 {actual}"
+            ))
+            .to_string();
+            let error = validate_aggregation_fields_exist(&aggs, &searcher.segment_readers()[0])
+                .unwrap_err();
+            assert_eq!(error.to_string(), expected_error);
+            let collector = AggregationCollector::from_aggs(aggs, AggContextParams::default());
+            let error = searcher.search(&AllQuery, &collector).unwrap_err();
+            assert_eq!(error.to_string(), expected_error);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[should_panic(expected = "same field and JSON path")]
+    fn test_json_synonyms_reject_mixed_paths() {
+        let mut schema = Schema::builder();
+        let field = schema.add_json_field("attrs", TEXT);
+        let mut left = Term::from_field_json_path(field, "title", false);
+        left.append_type_and_str("first");
+        let mut right = Term::from_field_json_path(field, "body", false);
+        right.append_type_and_str("second");
+        SynonymQuery::new(vec![left, right]);
+    }
 
     const DOCS: [&str; 3] = [
         r#"{"attributes": {
@@ -204,15 +292,21 @@ mod shape_tests {
     use crate::aggregation::agg_req::Aggregations;
     use crate::aggregation::agg_result::AggregationResults;
     use crate::aggregation::AggregationCollector;
-    use crate::collector::{Count, DocSetCollector};
+    use crate::collector::{Count, DocSetCollector, TopDocs};
+    use crate::index::BitmapPostingsConfig;
     use crate::indexer::NoMergePolicy;
-    use crate::query::{ExistsQuery, QueryParser, QueryParserError};
+    use crate::query::{
+        Bm25StatisticsProvider, Bm25Weight, ExistsQuery, QueryParser, QueryParserError, TermQuery,
+    };
     use crate::schema::{
         Field, IndexRecordOption, JsonLeafType, JsonObjectOptions, JsonPathPattern, OwnedValue,
         Schema, TextFieldIndexing, FAST, STORED, STRING, TEXT,
     };
     use crate::tokenizer::{LowerCaser, RawTokenizer, TextAnalyzer, TokenizerManager};
-    use crate::{DocAddress, Index, IndexSettings, IndexSortByField, IndexWriter, Order, Searcher};
+    use crate::{
+        Bm25Params, DocAddress, Index, IndexSettings, IndexSortByField, IndexWriter, Order,
+        Searcher, Term,
+    };
 
     /// Builds a single segment index with one json field named `attributes`.
     fn build(options: JsonObjectOptions, docs: Vec<OwnedValue>) -> (Index, Field) {
@@ -240,6 +334,82 @@ mod shape_tests {
     fn count(index: &Index, field: Field, query: &str) -> usize {
         try_count(index, field, query)
             .unwrap_or_else(|err| panic!("failed to parse {query:?}: {err:?}"))
+    }
+
+    #[test]
+    fn test_path_scoring_and_bitmap_options_survive_merge() -> crate::Result<()> {
+        const CUSTOM_K1: f32 = 2.0;
+        const CUSTOM_B: f32 = 1.0;
+        const SEGMENT_COUNT: usize = 2;
+        const TERM_FREQUENCY: u32 = 2;
+        const SCORE_TOLERANCE: f32 = 0.00001;
+        let custom_params = Bm25Params::new(CUSTOM_K1, CUSTOM_B);
+        let dense_docs = BitmapPostingsConfig::default().min_docs;
+        for fallback_bitmaps in [false, true] {
+            let fallback = TextFieldIndexing::default()
+                .set_tokenizer("default")
+                .set_index_option(IndexRecordOption::WithFreqsAndPositions)
+                .set_bitmap_postings(fallback_bitmaps);
+            let custom = fallback
+                .clone()
+                .set_bm25_params(custom_params)
+                .set_bitmap_postings(!fallback_bitmaps);
+            let options = JsonObjectOptions::default()
+                .set_indexing_options(fallback)
+                .add_dynamic_rule(
+                    JsonPathPattern::leaf_match("custom"),
+                    JsonLeafType::text_with_indexing(custom),
+                );
+            let mut schema = Schema::builder();
+            let field = schema.add_json_field("attributes", options);
+            let index = Index::create_in_ram(schema.build());
+            let mut writer: IndexWriter = index.writer_for_tests()?;
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+            for _ in 0..SEGMENT_COUNT {
+                for _ in 0..dense_docs {
+                    writer.add_document(crate::doc!(field => obj(json!({
+                        "custom": "rust rust", "nested": {"custom": "rust rust"}, "other": "rust rust"
+                    }))))?;
+                    writer.add_document(crate::doc!(field => obj(json!({}))))?;
+                }
+                writer.commit()?;
+            }
+            for merged in [false, true] {
+                if merged {
+                    writer.merge(&index.searchable_segment_ids()?).wait()?;
+                }
+                let searcher = index.reader()?.searcher();
+                for (path, expected_params, expected_bitmap) in [
+                    ("custom", custom_params, !fallback_bitmaps),
+                    ("nested.custom", custom_params, !fallback_bitmaps),
+                    ("other", Bm25Params::default(), fallback_bitmaps),
+                ] {
+                    let mut term = Term::from_field_json_path(field, path, true);
+                    term.append_type_and_str("rust");
+                    assert_eq!(searcher.bm25_params_for_term(&term), expected_params);
+                    let expected_weight = Bm25Weight::for_one_term(
+                        searcher.doc_freq(&term)?,
+                        searcher.total_num_docs()?,
+                        searcher.total_num_tokens(field)? as f32
+                            / searcher.total_num_docs()? as f32,
+                        expected_params,
+                    );
+                    let query = TermQuery::new(term.clone(), IndexRecordOption::WithFreqs);
+                    let hits = searcher.search(&query, &TopDocs::with_limit(1).order_by_score())?;
+                    assert_eq!(hits.len(), 1);
+                    assert!(
+                        (hits[0].0 - expected_weight.score(1, TERM_FREQUENCY)).abs()
+                            < SCORE_TOLERANCE
+                    );
+                    for segment in searcher.segment_readers() {
+                        let inverted = segment.inverted_index(field)?;
+                        let info = inverted.get_term_info(&term)?.unwrap();
+                        assert_eq!(info.bitmap_offset.is_some(), expected_bitmap);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

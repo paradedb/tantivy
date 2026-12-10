@@ -25,7 +25,7 @@ use crate::{DocId, Score, Term};
 /// * documents containing several variants outscoring documents containing a single variant, purely
 ///   because scores of separate clauses are summed.
 ///
-/// All terms must belong to the same field.
+/// All terms must belong to the same field and, for JSON, the same path.
 #[derive(Clone)]
 pub struct SynonymQuery {
     terms: Vec<Term>,
@@ -41,13 +41,14 @@ impl SynonymQuery {
     /// Creates a new `SynonymQuery` from the given terms.
     ///
     /// Panics if `terms` is empty or if the terms do not all belong to the
-    /// same field.
+    /// same field and, for JSON, the same path.
     pub fn new(terms: Vec<Term>) -> SynonymQuery {
         assert!(!terms.is_empty(), "SynonymQuery requires at least one term");
-        let field = terms[0].field();
         assert!(
-            terms[1..].iter().all(|term| term.field() == field),
-            "All SynonymQuery terms must belong to the same field."
+            terms[1..]
+                .iter()
+                .all(|term| terms[0].same_field_and_json_path(term)),
+            "All SynonymQuery terms must belong to the same field and JSON path."
         );
         let mut terms = terms;
         terms.sort();
@@ -79,7 +80,7 @@ impl SynonymQuery {
                 let total_num_tokens = statistics_provider.total_num_tokens(field)?;
                 let total_num_docs = statistics_provider.total_num_docs()?;
                 let average_fieldnorm = total_num_tokens as Score / total_num_docs as Score;
-                let params = statistics_provider.bm25_params(field);
+                let params = statistics_provider.bm25_params_for_term(&self.terms[0]);
                 // The largest document frequency, as in Lucene, so a rare synonym gets no idf
                 // boost.
                 let mut max_doc_freq: u64 = 0;

@@ -11,8 +11,8 @@ use crate::indexer::doc_id_mapping::DocIdMapping;
 use crate::json_utils::{coerce_leaf, CoercedLeaf};
 use crate::schema::document::{Document, ReferenceValue, ReferenceValueLeaf, Value};
 use crate::schema::{
-    value_type_to_column_type, Field, FieldType, JsonDynamicMapping, JsonLeafType, ResolvedLeaf,
-    Schema, Type,
+    value_type_to_column_type, Field, FieldType, JsonDynamicMapping, JsonLeafType,
+    JsonObjectOptions, ResolvedLeaf, Schema, Type,
 };
 use crate::tokenizer::{TextAnalyzer, TokenizerManager};
 use crate::{DocId, TantivyError};
@@ -95,18 +95,12 @@ impl FastFieldsWriter {
             if let FieldType::JsonObject(json_object_options) = field_entry.field_type() {
                 per_field_tokenizer[field_id.field_id() as usize] = resolve_fast_field_tokenizer(
                     &tokenizer_manager,
-                    json_object_options.get_fast_field_tokenizer_name(),
+                    json_object_options.inferred_fast_field_tokenizer_name(),
                 )?;
                 expand_dots[field_id.field_id() as usize] =
                     json_object_options.is_expand_dots_enabled();
-                if let Some(mapping) = json_object_options.get_dynamic_mapping() {
-                    per_field_json_dynamic[field_id.field_id() as usize] =
-                        Some(JsonDynamicFastFields::new(
-                            mapping,
-                            json_object_options.get_fast_field_tokenizer_name(),
-                            &tokenizer_manager,
-                        )?);
-                }
+                per_field_json_dynamic[field_id.field_id() as usize] =
+                    JsonDynamicFastFields::new(json_object_options, &tokenizer_manager)?;
             }
             if let FieldType::Str(text_options) = field_entry.field_type() {
                 per_field_tokenizer[field_id.field_id() as usize] = resolve_fast_field_tokenizer(
@@ -180,28 +174,25 @@ impl FastFieldsWriter {
             Some(name) => name,
         };
 
-        let value = value.as_value();
-        if let (ReferenceValue::Leaf(_), Some(dynamic)) = (
-            &value,
+        let value = match (
+            value.as_value(),
             &mut self.per_field_json_dynamic[field.field_id() as usize],
         ) {
-            // A non-object value at the root of a json field with a dynamic mapping.
-            let resolved = dynamic.resolve(JsonPathTrie::ROOT, field_name);
-            if resolved != ResolvedLeaf::Inferred {
-                let ReferenceValue::Leaf(leaf) = value else {
-                    unreachable!()
-                };
-                record_typed_json_leaf(
+            (ReferenceValue::Leaf(leaf), Some(dynamic)) => {
+                let Some(leaf) = record_dynamic_json_leaf(
                     doc_id,
                     leaf,
                     field_name,
                     JsonPathTrie::ROOT,
                     dynamic,
                     &mut self.columnar_writer,
-                );
-                return Ok(());
+                ) else {
+                    return Ok(());
+                };
+                ReferenceValue::Leaf(leaf)
             }
-        }
+            (value, _) => value,
+        };
         match value {
             ReferenceValue::Leaf(leaf) => match leaf {
                 ReferenceValueLeaf::Null => {}
@@ -366,18 +357,22 @@ fn record_json_value_to_columnar_writer<'a, V: Value<'a>>(
     }
     remaining_depth_limit -= 1;
 
-    let value = json_val.as_value();
-    if let (ReferenceValue::Leaf(_), Some(dynamic)) = (&value, dynamic.as_deref_mut()) {
-        let column_name = json_path_writer.as_str();
-        let resolved = dynamic.resolve(node, column_name);
-        if resolved != ResolvedLeaf::Inferred {
-            let ReferenceValue::Leaf(leaf) = value else {
-                unreachable!()
+    let value = match (json_val.as_value(), dynamic.as_deref_mut()) {
+        (ReferenceValue::Leaf(leaf), Some(dynamic)) => {
+            let Some(leaf) = record_dynamic_json_leaf(
+                doc,
+                leaf,
+                json_path_writer.as_str(),
+                node,
+                dynamic,
+                columnar_writer,
+            ) else {
+                return;
             };
-            record_typed_json_leaf(doc, leaf, column_name, node, dynamic, columnar_writer);
-            return;
+            ReferenceValue::Leaf(leaf)
         }
-    }
+        (value, _) => value,
+    };
     match value {
         ReferenceValue::Leaf(leaf) => match leaf {
             ReferenceValueLeaf::Null => {} // TODO: Handle null
@@ -470,6 +465,8 @@ fn record_json_value_to_columnar_writer<'a, V: Value<'a>>(
 /// Fast field state for a json field with a [`JsonDynamicMapping`].
 struct JsonDynamicFastFields {
     mapping: JsonDynamicMapping,
+    all_leaves_fast: bool,
+    inferred_strings_fast: bool,
     /// One fast field analyzer per leaf type (rules, then fallback).
     /// `None` for non-text types, or text recorded as is.
     analyzers: Vec<Option<TextAnalyzer>>,
@@ -587,10 +584,16 @@ impl JsonPathTrie {
 
 impl JsonDynamicFastFields {
     fn new(
-        mapping: &JsonDynamicMapping,
-        field_fast_tokenizer: Option<&str>,
+        options: &JsonObjectOptions,
         tokenizer_manager: &TokenizerManager,
-    ) -> crate::Result<Self> {
+    ) -> crate::Result<Option<Self>> {
+        let inferred_strings_fast = options.fast_inferred_strings.is_some();
+        let mapping = options.get_dynamic_mapping();
+        if mapping.is_none() && !inferred_strings_fast {
+            return Ok(None);
+        }
+        let mapping = mapping.cloned().unwrap_or_default();
+        let field_fast_tokenizer = options.get_fast_field_tokenizer_name();
         let analyzers = mapping
             .leaf_types()
             .map(|leaf_type| match leaf_type {
@@ -601,11 +604,13 @@ impl JsonDynamicFastFields {
                 _ => Ok(None),
             })
             .collect::<crate::Result<Vec<_>>>()?;
-        Ok(JsonDynamicFastFields {
-            mapping: mapping.clone(),
+        Ok(Some(JsonDynamicFastFields {
+            mapping,
+            all_leaves_fast: options.fast.is_some(),
+            inferred_strings_fast,
             analyzers,
             trie: JsonPathTrie::new(),
-        })
+        }))
     }
 
     /// Resolves the leaf at `node`, whose column name is `column_name`.
@@ -623,23 +628,25 @@ impl JsonDynamicFastFields {
     }
 }
 
-/// Records a leaf whose path is mapped to a type by the dynamic mapping.
-fn record_typed_json_leaf(
+/// Records a mapped leaf or returns an inferred leaf for normal recording.
+fn record_dynamic_json_leaf<'a>(
     doc: DocId,
-    leaf: ReferenceValueLeaf,
+    leaf: ReferenceValueLeaf<'a>,
     column_name: &str,
     node: u32,
     dynamic: &mut JsonDynamicFastFields,
     columnar_writer: &mut ColumnarWriter,
-) {
+) -> Option<ReferenceValueLeaf<'a>> {
     let resolved = dynamic.resolve(node, column_name);
     let Some(leaf_type) = dynamic.mapping.leaf_type(resolved) else {
-        return;
+        return (dynamic.all_leaves_fast
+            || (dynamic.inferred_strings_fast && matches!(leaf, ReferenceValueLeaf::Str(_))))
+        .then_some(leaf);
     };
-    // Nulls and values that cannot be coerced to the mapped type are not recorded.
-    let Some(coerced) = coerce_leaf(leaf, leaf_type) else {
-        return;
-    };
+    if !dynamic.all_leaves_fast && !dynamic.mapping.is_fast(resolved) {
+        return None;
+    }
+    let coerced = coerce_leaf(leaf, leaf_type)?;
     if matches!(
         leaf_type,
         JsonLeafType::U64 | JsonLeafType::I64 | JsonLeafType::F64
@@ -681,16 +688,20 @@ fn record_typed_json_leaf(
         CoercedLeaf::Bool(val) => columnar_writer.record_bool(doc, column_name, val),
         CoercedLeaf::Date(val) => columnar_writer.record_datetime(doc, column_name, val),
     }
+    None
 }
 
 #[cfg(test)]
 mod tests {
-    use columnar::{Column, ColumnarReader, ColumnarWriter, StrColumn};
+    use columnar::{Column, ColumnarReader, ColumnarWriter, StrColumn, DEFAULT_CODEC_TYPES};
     use common::JsonPathWriter;
 
     use super::{record_json_value_to_columnar_writer, FastFieldsWriter, JsonPathTrie};
     use crate::fastfield::writer::JSON_DEPTH_LIMIT;
-    use crate::schema::{JsonLeafType, JsonObjectOptions, OwnedValue, Schema, FAST};
+    use crate::schema::{
+        JsonDynamicMapping, JsonDynamicRule, JsonLeafType, JsonObjectOptions, JsonPathPattern,
+        OwnedValue, Schema, FAST,
+    };
     use crate::DocId;
 
     #[test]
@@ -763,6 +774,46 @@ mod tests {
             writer.add_document(&doc)?;
             assert_eq!(writer.mem_usage(), after);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_json_rule_and_inferred_string_fast_fields() -> crate::Result<()> {
+        let mut mapping = JsonDynamicMapping::default();
+        mapping.push_rule(
+            JsonDynamicRule::new(JsonPathPattern::leaf_match("count"), JsonLeafType::I64)
+                .unwrap()
+                .set_fast(),
+        );
+        mapping
+            .add_rule(
+                JsonPathPattern::leaf_match("body"),
+                JsonLeafType::text("default"),
+            )
+            .unwrap();
+        let options = JsonObjectOptions::default()
+            .set_dynamic_mapping(mapping)
+            .set_fast_inferred_strings(None);
+        let options: JsonObjectOptions = serde_json::from_value(serde_json::to_value(options)?)?;
+        let mut schema = Schema::builder();
+        let field = schema.add_json_field("json", options);
+        let mut writer = FastFieldsWriter::from_schema(&schema.build())?;
+        let document = crate::doc!(field => OwnedValue::Object(vec![
+            ("count".to_string(), OwnedValue::Str("42".to_string())),
+            ("body".to_string(), OwnedValue::Str("tokenized text".to_string())),
+            ("code".to_string(), OwnedValue::Str("inferred text".to_string())),
+            ("other".to_string(), OwnedValue::I64(7)),
+        ]));
+        writer.add_document(&document)?;
+        let mut bytes = Vec::new();
+        writer.serialize(&DEFAULT_CODEC_TYPES, &mut bytes, None)?;
+        let reader = ColumnarReader::open(bytes)?;
+        let columns: Vec<_> = reader
+            .list_columns()?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(columns, ["json\u{1}code", "json\u{1}count"]);
         Ok(())
     }
 

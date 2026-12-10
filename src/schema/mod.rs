@@ -151,7 +151,7 @@ pub use self::ip_options::{IntoIpv6Addr, IpAddrOptions};
 pub use self::json_dynamic::{
     JsonDynamicMapping, JsonDynamicRule, JsonLeafType, JsonPathPattern, ResolvedLeaf,
 };
-pub use self::json_object_options::JsonObjectOptions;
+pub use self::json_object_options::{JsonFastField, JsonObjectOptions};
 pub use self::named_field_document::NamedFieldDocument;
 pub use self::numeric_options::NumericOptions;
 pub use self::schema::{Schema, SchemaBuilder};

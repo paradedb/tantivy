@@ -1,11 +1,43 @@
 use std::ops::BitOr;
 
+use common::JsonPathWriter;
 use serde::{Deserialize, Serialize};
 
-use super::json_dynamic::{JsonDynamicMapping, JsonLeafType, JsonPathPattern};
+use super::json_dynamic::{JsonDynamicMapping, JsonDynamicRule, JsonLeafType, JsonPathPattern};
 use super::text_options::{merge_fast_field_options, FastFieldTextOptions};
+use crate::json_utils::split_json_path;
 use crate::schema::flags::{FastFlag, SchemaFlagList, StoredFlag};
-use crate::schema::{IndexRecordOption, TextFieldIndexing, TextOptions};
+use crate::schema::{IndexRecordOption, TextFieldIndexing, TextOptions, Type};
+
+/// Fast-field coverage at one JSON path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonFastField {
+    /// The path has no fast field.
+    None,
+    /// All inferred values are stored.
+    All,
+    /// Values are mapped to this type before indexing and storage.
+    Mapped(Type),
+    /// Only inferred strings are stored.
+    InferredStrings,
+}
+
+impl JsonFastField {
+    /// Whether every indexed value at the path is represented in fast fields.
+    pub fn covers_all_values(self) -> bool {
+        matches!(self, Self::All | Self::Mapped(_))
+    }
+
+    pub(crate) fn supports_range_bound(self, bound: Type) -> bool {
+        let numeric = |typ| matches!(typ, Type::I64 | Type::U64 | Type::F64);
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Mapped(typ) => typ == bound || (numeric(typ) && numeric(bound)),
+            Self::InferredStrings => bound == Type::Str,
+        }
+    }
+}
 
 /// The `JsonObjectOptions` make it possible to
 /// configure how a json object field should be indexed and stored.
@@ -19,6 +51,9 @@ pub struct JsonObjectOptions {
     #[serde(default)]
     #[serde(with = "super::text_options::fast_field_text_options_serde")]
     pub(crate) fast: Option<FastFieldTextOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "super::text_options::fast_field_text_options_serde")]
+    pub(crate) fast_inferred_strings: Option<FastFieldTextOptions>,
     /// tantivy will generate paths to the different nodes of the json object
     /// both in:
     /// - the inverted index (for the terms)
@@ -64,11 +99,73 @@ impl JsonObjectOptions {
         self.indexing.is_some()
     }
 
-    /// Returns true if and only if the json object fields are
-    /// to be treated as fast fields.
+    /// Returns whether any JSON path can be stored as a fast field.
     #[inline]
     pub fn is_fast(&self) -> bool {
         self.fast.is_some()
+            || self.fast_inferred_strings.is_some()
+            || self
+                .dynamic
+                .as_ref()
+                .is_some_and(|mapping| mapping.rules().iter().any(JsonDynamicRule::is_fast))
+    }
+
+    /// Returns whether fast fields are enabled for the entire JSON field.
+    pub fn is_fast_for_all_paths(&self) -> bool {
+        self.fast.is_some()
+    }
+
+    /// Returns whether a dotted JSON path can store any values as a fast field.
+    pub fn is_fast_for_path(&self, path: &str) -> bool {
+        self.fast_field_for_path(path) != JsonFastField::None
+    }
+
+    /// Returns the fast-field coverage for a dotted JSON path.
+    pub fn fast_field_for_path(&self, path: &str) -> JsonFastField {
+        let mut writer = JsonPathWriter::with_expand_dots(self.expand_dots_enabled);
+        if !path.is_empty() {
+            for segment in split_json_path(path) {
+                writer.push(&segment);
+            }
+        }
+        self.fast_field_for_internal_path(writer.as_str())
+    }
+
+    pub(crate) fn fast_field_for_internal_path(&self, path: &str) -> JsonFastField {
+        let all_paths_fast = self.is_fast_for_all_paths();
+        if let Some(mapping) = &self.dynamic {
+            let resolved = mapping.resolve(path);
+            if let Some(leaf_type) = mapping.leaf_type(resolved) {
+                return if all_paths_fast || mapping.is_fast(resolved) {
+                    JsonFastField::Mapped(leaf_type.value_type())
+                } else {
+                    JsonFastField::None
+                };
+            }
+        }
+        if all_paths_fast {
+            JsonFastField::All
+        } else if self.fast_inferred_strings.is_some() {
+            JsonFastField::InferredStrings
+        } else {
+            JsonFastField::None
+        }
+    }
+
+    /// Records inferred strings as fast fields, with an optional normalizer.
+    #[must_use]
+    pub fn set_fast_inferred_strings(mut self, tokenizer: Option<&str>) -> Self {
+        self.fast_inferred_strings = Some(FastFieldTextOptions {
+            tokenizer: tokenizer.map(str::to_string),
+        });
+        self
+    }
+
+    pub(crate) fn inferred_fast_field_tokenizer_name(&self) -> Option<&str> {
+        self.fast_inferred_strings
+            .as_ref()
+            .or(self.fast.as_ref())
+            .and_then(|options| options.tokenizer.as_deref())
     }
 
     /// Returns the tokenizer used for the fast field, if the json object
@@ -115,6 +212,27 @@ impl JsonObjectOptions {
     #[inline]
     pub fn get_text_indexing_options(&self) -> Option<&TextFieldIndexing> {
         self.indexing.as_ref()
+    }
+
+    /// Returns the text indexing options for an internal JSON path.
+    pub fn text_indexing_for_path(&self, path: &str) -> Option<&TextFieldIndexing> {
+        self.dynamic
+            .as_ref()
+            .and_then(|mapping| mapping.resolve_leaf_type(path))
+            .and_then(JsonLeafType::text_indexing)
+            .or(self.indexing.as_ref())
+    }
+
+    pub(crate) fn has_bitmap_postings(&self) -> bool {
+        self.indexing
+            .as_ref()
+            .is_some_and(TextFieldIndexing::bitmap_postings)
+            || self.dynamic.as_ref().is_some_and(|mapping| {
+                mapping
+                    .leaf_types()
+                    .filter_map(JsonLeafType::text_indexing)
+                    .any(TextFieldIndexing::bitmap_postings)
+            })
     }
 
     /// Sets the field as stored
@@ -253,6 +371,7 @@ impl From<StoredFlag> for JsonObjectOptions {
             stored: true,
             indexing: None,
             fast: None,
+            fast_inferred_strings: None,
             expand_dots_enabled: false,
             dynamic: None,
         }
@@ -265,6 +384,7 @@ impl From<FastFlag> for JsonObjectOptions {
             stored: false,
             indexing: None,
             fast: Some(FastFieldTextOptions::default()),
+            fast_inferred_strings: None,
             expand_dots_enabled: false,
             dynamic: None,
         }
@@ -286,6 +406,10 @@ impl<T: Into<JsonObjectOptions>> BitOr<T> for JsonObjectOptions {
             indexing: self.indexing.or(other.indexing),
             stored: self.stored | other.stored,
             fast: merge_fast_field_options(self.fast, other.fast),
+            fast_inferred_strings: merge_fast_field_options(
+                self.fast_inferred_strings,
+                other.fast_inferred_strings,
+            ),
             expand_dots_enabled: self.expand_dots_enabled | other.expand_dots_enabled,
             dynamic: self.dynamic.or(other.dynamic),
         }
@@ -309,6 +433,7 @@ impl From<TextOptions> for JsonObjectOptions {
             stored: text_options.is_stored(),
             indexing: text_options.get_indexing_options().cloned(),
             fast: text_options.fast,
+            fast_inferred_strings: None,
             expand_dots_enabled: false,
             dynamic: None,
         }
