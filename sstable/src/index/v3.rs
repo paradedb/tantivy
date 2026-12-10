@@ -1054,6 +1054,50 @@ mod paging_tests {
             .collect::<io::Result<Vec<_>>>()
             .unwrap();
         assert_eq!(values.len(), 2);
+
+        // Gap-heavy sparse batch inside a block and dense batch (`k >= num_terms`) must avoid
+        // per-key FST lookups on page-backed storage.
+        let gap_keys: Vec<Vec<u8>> = (0..500u32)
+            .map(|i| format!("term-05000-{i:04}").into_bytes())
+            .collect();
+        file.reads.lock().unwrap().clear();
+        let gap_hits = dictionary
+            .batch_term_info_exact(SortedTermSlice::new(&gap_keys).unwrap())
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        assert!(gap_hits.is_empty());
+        let gap_reads = file.reads.lock().unwrap().len();
+        assert!(
+            gap_reads < 32,
+            "gap-heavy batch should not perform per-key FST reads (got {gap_reads} reads for {} \
+             keys)",
+            gap_keys.len()
+        );
+
+        let dense_keys: Vec<Vec<u8>> = (0..10_000u64)
+            .flat_map(|i| {
+                [
+                    format!("term-{i:05}").into_bytes(),
+                    format!("term-{i:05}-miss").into_bytes(),
+                ]
+            })
+            .collect();
+        file.reads.lock().unwrap().clear();
+        let dense_hits = dictionary
+            .batch_term_info_exact(SortedTermSlice::new(&dense_keys).unwrap())
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(dense_hits.len(), 10_000);
+        let dense_reads = file.reads.lock().unwrap().len();
+        // ~10k terms span ~20-100 SSTable blocks; sequential streaming does <= 2 FST lookups plus
+        // one block-addr + one data read per block, far below `dense_keys.len()` (20_000).
+        assert!(
+            dense_reads < 1_000,
+            "dense batch should stream sequentially without per-key FST reads (got {dense_reads} \
+             reads for {} keys)",
+            dense_keys.len()
+        );
+
         file.fail.store(true, Ordering::Relaxed);
         assert!(dictionary.get(b"term-05000").is_err());
         assert!(dictionary.range().ge(b"term-05000").into_stream().is_err());
