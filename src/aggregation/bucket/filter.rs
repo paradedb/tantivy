@@ -667,6 +667,18 @@ impl<B: SubAggBuffer> SegmentAggregationCollector for SegmentFilterCollector<B> 
         Ok(())
     }
 
+    fn collected_counts(&self, parent_bucket_id: BucketId, counts: &mut Vec<u64>) -> bool {
+        let Some(bucket) = self.parent_buckets.get(parent_bucket_id as usize) else {
+            return false;
+        };
+        counts.push(bucket.doc_count);
+        self.sub_aggregations.as_ref().is_none_or(|sub_aggs| {
+            sub_aggs
+                .sub_agg_collector()
+                .collected_counts(bucket.bucket_id, counts)
+        })
+    }
+
     fn prepare_max_bucket(
         &mut self,
         max_bucket: BucketId,
@@ -960,6 +972,75 @@ mod tests {
         });
 
         assert_agg_results!(&result, expected);
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct Totals(std::sync::Mutex<Vec<u64>>);
+
+    impl crate::aggregation::SharedCounts for Totals {
+        fn add(&self, count: usize, collected: u64) {
+            let mut totals = self.0.lock().unwrap();
+            if totals.len() <= count {
+                totals.resize(count + 1, 0);
+            }
+            totals[count] += collected;
+        }
+    }
+
+    fn search_with_shared_counts(agg: Value) -> crate::Result<(AggregationResults, Vec<u64>)> {
+        let index = create_standard_test_index()?;
+        let totals = std::sync::Arc::new(Totals::default());
+        let collector = AggregationCollector::from_aggs(
+            serde_json::from_value(agg)?,
+            AggContextParams::new(Default::default(), index.tokenizers().clone())
+                .with_shared_counts(totals.clone()),
+        );
+        let result = index.reader()?.searcher().search(&AllQuery, &collector)?;
+        let totals = totals.0.lock().unwrap().clone();
+        Ok((result, totals))
+    }
+
+    #[test]
+    fn test_shared_counts_add_up_over_segments() -> crate::Result<()> {
+        let (result, mut totals) = search_with_shared_counts(json!({
+            "all": { "filter": "*" },
+            "electronics": {
+                "filter": "category:electronics",
+                "aggs": { "in_stock": { "filter": "in_stock:true" } }
+            },
+            "in_stock": { "filter": "in_stock:true" }
+        }))?;
+
+        assert_agg_results!(
+            &result,
+            json!({
+                "all": { "doc_count": 4 },
+                "electronics": { "doc_count": 2, "in_stock": { "doc_count": 2 } },
+                "in_stock": { "doc_count": 3 }
+            })
+        );
+        // One total per filter, each the sum over both segments. Their order follows
+        // the request, a hash map.
+        totals.sort_unstable();
+        assert_eq!(totals, vec![2, 2, 3, 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_shared_counts_ignore_other_aggregations() -> crate::Result<()> {
+        let (result, totals) = search_with_shared_counts(json!({
+            "electronics": {
+                "filter": "category:electronics",
+                "aggs": { "avg_price": { "avg": { "field": "price" } } }
+            }
+        }))?;
+
+        assert!(totals.is_empty());
+        assert_agg_results!(
+            &result,
+            json!({ "electronics": { "doc_count": 2, "avg_price": { "value": 899.0 } } })
+        );
         Ok(())
     }
 
