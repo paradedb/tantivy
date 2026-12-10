@@ -15,7 +15,7 @@ use crate::vector::search::interval::LowerEndpoint;
 use crate::vector::search::interval::{Estimate, Threshold, UpperEndpoint};
 use crate::vector::search::scan::bound::Candidate;
 #[cfg(test)]
-use crate::vector::search::scan::bound::PruningBound;
+use crate::vector::search::scan::bound::{ByRow, PruningBound};
 use crate::vector::write::RowAddress;
 use crate::vector::BlockAddress;
 use crate::{DocId, SegmentOrdinal};
@@ -528,6 +528,15 @@ impl QuantizedCandidates {
 
 // --- Test harness ---
 
+/// The address of `row` in segment 0, where the harness keeps its rows.
+#[cfg(test)]
+fn test_address(row: BlockAddress) -> RowAddress {
+    RowAddress {
+        segment_ord: 0,
+        block_address: row,
+    }
+}
+
 /// Drives candidate admission, the bound and boundaries without a segment.
 #[cfg(test)]
 pub(crate) struct BoundaryHarness {
@@ -633,7 +642,7 @@ impl BoundaryHarness {
         let kth = bound.shared_threshold();
         self.candidates
             .band(kth.map(|score| Threshold(LowerEndpoint(score))), |row| {
-                kth.is_some_and(|kth| bound.counts(0, row, kth))
+                kth.is_some_and(|kth| bound.counts(test_address(row), ByRow, kth))
             });
     }
 
@@ -664,7 +673,7 @@ impl BoundaryHarness {
         let bound = self.bound.as_ref();
         self.candidates
             .recheck(b, Threshold(LowerEndpoint(threshold)), |row| {
-                bound.is_some_and(|bound| bound.counts(0, row, threshold))
+                bound.is_some_and(|bound| bound.counts(test_address(row), ByRow, threshold))
             })
     }
 }

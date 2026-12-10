@@ -24,7 +24,7 @@ use crate::vector::router::RoutingParams;
 use crate::vector::search::cluster_source::ClusterSource;
 use crate::vector::search::prepared::{invalid_query, QuantizedQueryCtx, VectorQuery};
 use crate::vector::search::scan::bound::{
-    Candidate as ScanCandidate, ExactMerge, PruningBound, TopK,
+    ByRow, Candidate as ScanCandidate, ExactMerge, PruningBound, TopK,
 };
 use crate::vector::search::scan::heap::TieBreakHits;
 use crate::vector::search::scan::{
@@ -612,6 +612,7 @@ where
                                 block_address: BlockAddress::new(u32::MAX, address.doc_id),
                             },
                             *score,
+                            ByRow,
                         )
                     }));
                 let mut stats = ProbeStats::new(report, totals);
@@ -730,6 +731,7 @@ where
                             block_address: BlockAddress::new(u32::MAX, address.doc_id),
                         },
                         *score,
+                        ByRow,
                     )
                 }))
         };
@@ -852,6 +854,7 @@ where
                                 block_address: BlockAddress::new(u32::MAX, address.doc_id),
                             },
                             *score,
+                            ByRow,
                         )
                     }));
                     Ok((None, Some((hits, report))))

@@ -12,7 +12,7 @@ use crate::schema::Metric;
 use crate::vector::params::{LocatedPath, ProbeParams, Selectivity};
 use crate::vector::quantization::QUANTIZED_BOUNDARY_KAPPA;
 use crate::vector::search::interval::Estimate;
-use crate::vector::search::scan::bound::TopK;
+use crate::vector::search::scan::bound::{ByRow, TopK};
 use crate::vector::search::scan::layer_read::LayerRead;
 use crate::vector::search::scan::plan::{ExactRule, PlanOverride};
 use crate::vector::search::scan::{BEST_ESTIMATES_FIRST_OFF, WHOLE_BAND_ADMISSION_OFF};
@@ -753,6 +753,7 @@ fn assert_case(
                     block_address: BlockAddress::new(0, i as u32),
                 },
                 seed,
+                ByRow,
             )
         }));
         let (seeded, seeded_stats) = planned_top_k_with(
