@@ -1220,7 +1220,12 @@ mod tests {
         ) -> ColumnarReader {
             let mut buffer: Vec<u8> = Vec::new();
             columnar_writer
-                .serialize(num_docs, old_to_new_row_ids, &mut buffer)
+                .serialize(
+                    num_docs,
+                    old_to_new_row_ids,
+                    &crate::DEFAULT_CODEC_TYPES,
+                    &mut buffer,
+                )
                 .unwrap();
             ColumnarReader::open(buffer).unwrap()
         }

@@ -256,6 +256,7 @@ where
             lower: self.lower,
             upper: self.upper,
             limit: self.limit,
+            interruptible: self.interruptible,
             _key_tracking: PhantomData,
         };
         let mut streamer = builder_without_keys.into_stream()?;

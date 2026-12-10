@@ -709,7 +709,9 @@ mod plain {
             columnars,
             required_columns,
             merge_row_order,
+            &crate::DEFAULT_CODEC_TYPES,
             &mut buffer,
+            || false,
         )
         .unwrap();
         ColumnarReader::open(buffer).unwrap()
@@ -833,7 +835,12 @@ mod plain {
             }
             let mut buffer: Vec<u8> = Vec::new();
             columnar_writer
-                .serialize(num_rows as RowId, None, &mut buffer)
+                .serialize(
+                    num_rows as RowId,
+                    None,
+                    &crate::DEFAULT_CODEC_TYPES,
+                    &mut buffer,
+                )
                 .unwrap();
             ColumnarReader::open(buffer).unwrap()
         };
@@ -900,7 +907,9 @@ mod plain {
         columnar_writer.record_str(0, "field", "str");
         columnar_writer.record_bool(0, "field", true);
         let mut buffer: Vec<u8> = Vec::new();
-        columnar_writer.serialize(1, None, &mut buffer).unwrap();
+        columnar_writer
+            .serialize(1, None, &crate::DEFAULT_CODEC_TYPES, &mut buffer)
+            .unwrap();
         let columnar = ColumnarReader::open(buffer).unwrap();
         let columnars = &[&columnar, &columnar];
         let merged = merge(columnars, &[], stack(columnars));
@@ -936,7 +945,9 @@ fn test_merge_columnar_required_plain_without_feature_returns_error() {
         columnars,
         &required_columns,
         MergeRowOrder::Stack(StackMergeOrder::stack(columnars)),
+        &crate::DEFAULT_CODEC_TYPES,
         &mut buffer,
+        || false,
     )
     .unwrap_err();
     assert_eq!(merge_error.kind(), io::ErrorKind::InvalidInput);
@@ -965,7 +976,9 @@ fn test_merge_columnar_keeps_subpath_columns_contiguous() {
             }
         }
         let mut buffer: Vec<u8> = Vec::new();
-        columnar_writer.serialize(1, None, &mut buffer).unwrap();
+        columnar_writer
+            .serialize(1, None, &crate::DEFAULT_CODEC_TYPES, &mut buffer)
+            .unwrap();
         ColumnarReader::open(buffer).unwrap()
     }
 
@@ -979,7 +992,9 @@ fn test_merge_columnar_keeps_subpath_columns_contiguous() {
         columnars,
         &[],
         MergeRowOrder::Stack(StackMergeOrder::stack(columnars)),
+        &crate::DEFAULT_CODEC_TYPES,
         &mut buffer,
+        || false,
     )
     .unwrap();
     let merged_columnar = ColumnarReader::open(buffer).unwrap();
