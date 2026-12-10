@@ -55,6 +55,7 @@ pub(crate) struct RouterClusters<'a> {
     meter: WorkMeter,
     controller: ProbeController,
     gate: RowGate<'a>,
+    rejected_docs: &'a [DocId],
     /// Whether a document may sit in two clusters: the scan then needs every opened cluster's
     /// doc ids to score each document once.
     replicated: bool,
@@ -84,6 +85,7 @@ impl<'a> RouterClusters<'a> {
             meter: WorkMeter::new(budget, shared_work),
             controller: ProbeController::new(index.num_clusters()),
             gate: RowGate::new(filter, segment.alive_bitset()),
+            rejected_docs: &[],
             replicated: reader.replicated(),
             docs: Vec::new(),
             offsets: Vec::new(),
@@ -91,6 +93,11 @@ impl<'a> RouterClusters<'a> {
             counters: RouterCounters::default(),
             visited: BitSet::with_max_value(index.num_clusters() as u32),
         }
+    }
+
+    pub(crate) fn with_rejected_docs(mut self, docs: &'a [DocId]) -> Self {
+        self.rejected_docs = docs;
+        self
     }
 
     pub(crate) fn replace_ranking(&mut self, ranked: RouterIter) {
@@ -172,7 +179,7 @@ impl<'a> RouterClusters<'a> {
     fn open_cluster(&mut self, cluster: usize) -> crate::Result<usize> {
         // DocIds alone, then the gate, before any payload read; a replicated segment reads them for
         // every cluster so the scan can drop a document's second copy.
-        if !self.gate.is_open() || self.replicated {
+        if self.needs_doc_ids() {
             self.reader.read_doc_ids(cluster, &mut self.docs)?;
             Ok(self.docs.len())
         } else {
@@ -180,12 +187,17 @@ impl<'a> RouterClusters<'a> {
         }
     }
 
+    fn needs_doc_ids(&self) -> bool {
+        !self.gate.is_open() || self.replicated || !self.rejected_docs.is_empty()
+    }
+
     /// Selects the opened cluster's `rows` into `offsets` and counts what the gate pruned.
     fn gate_cluster(&mut self, rows: usize) -> GatedRows {
-        debug_assert!((self.gate.is_open() && !self.replicated) || self.docs.len() == rows);
+        debug_assert!(!self.needs_doc_ids() || self.docs.len() == rows);
         let gated = {
             let _routing = enter_vector_stage(VectorStage::Routing);
-            self.gate.select(&self.docs, &mut self.offsets)
+            self.gate
+                .select(&self.docs, &mut self.offsets, self.rejected_docs)
         };
         self.counters.vectors_visited += rows;
         self.counters.pruned_filter += gated.pruned_filter;

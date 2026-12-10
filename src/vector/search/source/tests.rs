@@ -387,7 +387,7 @@ fn row_gates_match_the_branching_reference() {
                 }
             }
             let mut offsets = vec![7; 3];
-            let gated = gate.select(docs, &mut offsets);
+            let gated = gate.select(docs, &mut offsets, &[]);
             assert_eq!(offsets, want);
             assert_eq!(
                 gated,
@@ -408,8 +408,11 @@ fn row_gate_bookkeeping() -> crate::Result<()> {
     filter.insert(4);
     filter.insert(12);
     let mut offsets = Vec::new();
-    let gated =
-        RowGate::new(DocFilter::Docs(filter.into()), None).select(&[4, 9, 12, 22], &mut offsets);
+    let gated = RowGate::new(DocFilter::Docs(filter.into()), None).select(
+        &[4, 9, 12, 22],
+        &mut offsets,
+        &[],
+    );
     assert_eq!(
         gated,
         GatedRows {
@@ -421,7 +424,7 @@ fn row_gate_bookkeeping() -> crate::Result<()> {
     assert_eq!(offsets, [0, 2]);
     let open = RowGate::new(DocFilter::All, None);
     assert!(open.is_open());
-    assert!(open.select(&[], &mut offsets).all);
+    assert!(open.select(&[], &mut offsets, &[]).all);
     assert!(offsets.is_empty());
 
     // A gated cluster carries its rows' doc ids, aligned with its offsets; an open one reads none.

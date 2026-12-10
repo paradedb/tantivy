@@ -52,14 +52,19 @@ impl<'a> MatchClusters<'a> {
         mut docs: Vec<DocId>,
         segment: &SegmentReader,
         budget: WorkBudget,
+        rejected: &[DocId],
     ) -> crate::Result<Self> {
         let index = reader
             .index()
             .expect("the filter source runs on an IVF segment");
         let _locate = enter_vector_stage(VectorStage::Locate);
         let matched = docs.len();
-        if let Some(alive) = segment.alive_bitset() {
-            docs.retain(|&doc| alive.is_alive(doc));
+        let alive = segment.alive_bitset();
+        if alive.is_some() || !rejected.is_empty() {
+            docs.retain(|doc| {
+                alive.is_none_or(|alive| alive.is_alive(*doc))
+                    && rejected.binary_search(doc).is_err()
+            });
         }
         let mut located = Vec::with_capacity(docs.len());
         reader.locate_docs(&docs, &mut located)?;

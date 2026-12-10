@@ -209,20 +209,16 @@ pub trait SortKeyComputer: Sync {
 
         let initial_pruning_threshold = get_pruning_threshold(top_n, segment_sort_key_computer);
 
-        if let Some(alive_bitset) = reader.alive_bitset() {
-            weight.for_each_pruning(initial_pruning_threshold, reader, &mut |doc, score| {
-                if alive_bitset.is_deleted(doc) {
-                    return get_pruning_threshold(top_n, segment_sort_key_computer);
-                }
+        let alive = reader.alive_bitset();
+        let rejected = segment_collector.rejected_docs.as_deref();
+        weight.for_each_pruning(initial_pruning_threshold, reader, &mut |doc, score| {
+            if alive.is_none_or(|alive| alive.is_alive(doc))
+                && rejected.is_none_or(|docs| docs.binary_search(&doc).is_err())
+            {
                 segment_sort_key_computer.compute_sort_key_and_collect(doc, score, top_n);
-                get_pruning_threshold(top_n, segment_sort_key_computer)
-            })?;
-        } else {
-            weight.for_each_pruning(initial_pruning_threshold, reader, &mut |doc, score| {
-                segment_sort_key_computer.compute_sort_key_and_collect(doc, score, top_n);
-                get_pruning_threshold(top_n, segment_sort_key_computer)
-            })?;
-        }
+            }
+            get_pruning_threshold(top_n, segment_sort_key_computer)
+        })?;
 
         Ok(())
     }
