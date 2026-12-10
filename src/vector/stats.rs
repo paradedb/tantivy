@@ -1008,6 +1008,25 @@ impl ProbeSummary {
         self.time_full_precision_score_ns += stats.exact_score_ns;
     }
 
+    /// Adds routing timing from shared global routing without incrementing segment counters
+    /// (the segments themselves are accounted for once by the scan operator).
+    pub fn add_routing_stats(&mut self, stats: &crate::vector::VectorRoutingStats) {
+        self.time_routing_ns += stats.totals.time_ns(VectorStage::Routing);
+    }
+
+    /// Adds exact full-precision row counts and timings from a batched
+    /// [`VectorIndexReader::score_docs`](crate::vector::VectorIndexReader::score_docs) call
+    /// without incrementing segment counters.
+    pub fn add_exact_score_stats(&mut self, stats: &crate::vector::ExactScoreBatchStats) {
+        if stats.is_clustered {
+            self.rows_full_precision += count(stats.rows_scored);
+        } else {
+            self.rows_flat += count(stats.rows_scored);
+        }
+        self.time_full_precision_fetch_ns += stats.fetch_ns;
+        self.time_full_precision_score_ns += stats.score_ns;
+    }
+
     /// Adds a summary of other segments.
     pub fn merge(&mut self, other: &ProbeSummary) {
         for field in other.fields() {
@@ -1023,9 +1042,11 @@ impl ProbeSummary {
         }
     }
 
-    /// Whether no segment was added.
+    /// Whether no segment or scored rows were added.
     pub fn is_empty(&self) -> bool {
         self.segments_ivf + self.segments_flat + self.segments_empty == 0
+            && self.rows_full_precision == 0
+            && self.rows_flat == 0
     }
 
     /// Every counter with its group and name, in display order.

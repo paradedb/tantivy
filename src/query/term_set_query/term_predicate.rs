@@ -3931,4 +3931,124 @@ mod tests {
         );
         Ok(())
     }
+
+    /// Repeated `scorer_for_candidates_unpositioned` calls (as in per-cluster vector post-filtering)
+    /// must share the opened fast-field column's `BitpackedReader` block cache across probes
+    /// instead of re-reading `.fast` blocks from page-backed storage on every cluster.
+    #[test]
+    fn repeated_candidate_probes_reuse_cached_fast_field_blocks() -> crate::Result<()> {
+        let mut sb = SchemaBuilder::new();
+        let num_field = sb.add_i64_field("post_id", FAST);
+        let str_field = sb.add_text_field("post_uuid", STRING | FAST);
+        let schema = sb.build();
+
+        let ram_dir = RamDirectory::create();
+        let index = Index::create(ram_dir.clone(), schema, IndexSettings::default())?;
+        {
+            let mut writer = index.writer_for_tests()?;
+            for i in 0..8_192i64 {
+                writer.add_document(doc!(
+                    num_field => i * 7,
+                    str_field => format!("uuid-{:06}", i % 512),
+                ))?;
+            }
+            writer.commit()?;
+        }
+
+        let paged_dir = PagedFastDirectory::new(ram_dir, TEST_STORAGE_PAGE_LEN, true);
+        let fast_reads = paged_dir.fast_reads.clone().unwrap();
+        let paged_index = Index::open(paged_dir)?;
+        let searcher = paged_index.reader()?.searcher();
+        let segment = searcher.segment_reader(0);
+        let scoring = EnableScoring::disabled_from_searcher(&searcher);
+
+        let docs: Vec<DocId> = (0..256u32).map(|i| i * 31).collect();
+        let mut mask = vec![TinySet::EMPTY; docs.len().div_ceil(64)];
+
+        // 1. Numeric fast field (`TermPredicateQuery` over `i64`):
+        let num_pred = Arc::new(SetPredicate::from_i64s((0..8_192i64).step_by(4).map(|i| i * 7)));
+        let num_weight = TermPredicateQuery::new(num_field, num_pred)
+            .with_exact_postings(ExactPostings::Unavailable)
+            .weight(scoring)?;
+
+        fast_reads.lock().unwrap().clear();
+        let mut first_hits = Vec::new();
+        for round in 0..10 {
+            let mut scorer = num_weight.scorer_for_candidates_unpositioned(
+                segment,
+                1.0,
+                CandidateHint::Estimated(docs.len() as u32),
+            )?;
+            for word in &mut mask {
+                *word = TinySet::range_greater_or_equal(0);
+            }
+            scorer.seek_danger_batch(&docs, &mut mask);
+            let hits: Vec<DocId> = docs
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &d)| mask[idx / 64].contains((idx % 64) as u32).then_some(d))
+                .collect();
+            if round == 0 {
+                assert!(!hits.is_empty());
+                assert!(
+                    !fast_reads.lock().unwrap().is_empty(),
+                    "first probe should read fast-field blocks"
+                );
+                fast_reads.lock().unwrap().clear();
+                first_hits = hits;
+            } else {
+                assert_eq!(hits, first_hits);
+            }
+        }
+        assert!(
+            fast_reads.lock().unwrap().is_empty(),
+            "subsequent numeric probes re-read .fast blocks: {:?}",
+            fast_reads.lock().unwrap().len()
+        );
+
+        // 2. Dictionary/bytes fast field (`TermPredicateQuery` over `str`):
+        let str_keys: Vec<String> = (0..512).step_by(4).map(|i| format!("uuid-{i:06}")).collect();
+        let str_pred = Arc::new(SetPredicate::from_strings(
+            str_keys.iter().map(String::as_str),
+        ));
+        let str_weight = TermPredicateQuery::new(str_field, str_pred)
+            .with_exact_postings(ExactPostings::Unavailable)
+            .weight(scoring)?;
+
+        fast_reads.lock().unwrap().clear();
+        let mut first_str_hits = Vec::new();
+        for round in 0..10 {
+            let mut scorer = str_weight.scorer_for_candidates_unpositioned(
+                segment,
+                1.0,
+                CandidateHint::Estimated(docs.len() as u32),
+            )?;
+            for word in &mut mask {
+                *word = TinySet::range_greater_or_equal(0);
+            }
+            scorer.seek_danger_batch(&docs, &mut mask);
+            let hits: Vec<DocId> = docs
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &d)| mask[idx / 64].contains((idx % 64) as u32).then_some(d))
+                .collect();
+            if round == 0 {
+                assert!(!hits.is_empty());
+                assert!(
+                    !fast_reads.lock().unwrap().is_empty(),
+                    "first string probe should read fast-field/dictionary blocks"
+                );
+                fast_reads.lock().unwrap().clear();
+                first_str_hits = hits;
+            } else {
+                assert_eq!(hits, first_str_hits);
+            }
+        }
+        assert!(
+            fast_reads.lock().unwrap().is_empty(),
+            "subsequent string probes re-read .fast blocks: {:?}",
+            fast_reads.lock().unwrap().len()
+        );
+        Ok(())
+    }
 }

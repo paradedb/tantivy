@@ -202,6 +202,29 @@ impl fmt::Debug for SegmentDictCache {
     }
 }
 
+#[derive(Clone)]
+enum CachedSegmentColumn {
+    None,
+    Numeric(Column<u64>, ColumnType),
+    Bytes(BytesColumn),
+    Ipv6(Column<Ipv6Addr>),
+}
+
+/// Query-scoped per-segment fast-field column cache shared across clones of a [`TermSetWeight`].
+///
+/// Cloning a cached [`Column`] or [`BytesColumn`] shares the underlying `BitpackedReader`'s
+/// `Arc<[OnceLock<Block>]>` block cache across repeated `scorer_for_candidates_unpositioned`
+/// calls (such as per-cluster vector post-filtering), avoiding redundant fast-field block reads
+/// from page-backed storage while releasing the cache as soon as the query's `Weight` drops.
+#[derive(Clone, Default)]
+struct SegmentColumnCache(Arc<RwLock<FxHashMap<SegmentId, CachedSegmentColumn>>>);
+
+impl fmt::Debug for SegmentColumnCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SegmentColumnCache").finish_non_exhaustive()
+    }
+}
+
 /// Unified `Weight` for single-field set-membership queries (`TermSetQuery`,
 /// `FastFieldTermSetQuery`, and `TermPredicateQuery`).
 #[derive(Clone, Debug)]
@@ -213,6 +236,7 @@ pub struct TermSetWeight {
     strategy_config: TermSetStrategyConfig,
     bitmap_enabled: bool,
     dict_cache: SegmentDictCache,
+    column_cache: SegmentColumnCache,
 }
 
 impl TermSetWeight {
@@ -297,6 +321,7 @@ impl TermSetWeight {
             strategy_config,
             bitmap_enabled: false,
             dict_cache: SegmentDictCache::default(),
+            column_cache: SegmentColumnCache::default(),
         })
     }
 
@@ -340,6 +365,7 @@ impl TermSetWeight {
             strategy_config,
             bitmap_enabled: false,
             dict_cache: SegmentDictCache::default(),
+            column_cache: SegmentColumnCache::default(),
         })
     }
 
@@ -403,6 +429,101 @@ impl TermSetWeight {
         }
     }
 
+    fn get_or_open_ipv6_column(
+        &self,
+        reader: &SegmentReader,
+        field_name: &str,
+    ) -> crate::Result<Option<Column<Ipv6Addr>>> {
+        let segment_id = reader.segment_id();
+        if let Some(cached) = self.column_cache.0.read().unwrap().get(&segment_id) {
+            return Ok(match cached {
+                CachedSegmentColumn::Ipv6(col) => Some(col.clone()),
+                CachedSegmentColumn::None => None,
+                _ => unreachable!("single field substrate per TermSetWeight"),
+            });
+        }
+        let col: Option<Column<Ipv6Addr>> = reader.fast_fields().column_opt(field_name)?;
+        let entry = match &col {
+            Some(c) => CachedSegmentColumn::Ipv6(c.clone()),
+            None => CachedSegmentColumn::None,
+        };
+        let mut cache = self.column_cache.0.write().unwrap();
+        let stored = cache.entry(segment_id).or_insert(entry);
+        Ok(match stored {
+            CachedSegmentColumn::Ipv6(c) => Some(c.clone()),
+            CachedSegmentColumn::None => None,
+            _ => unreachable!("single field substrate per TermSetWeight"),
+        })
+    }
+
+    fn get_or_open_bytes_column(
+        &self,
+        reader: &SegmentReader,
+        field_name: &str,
+    ) -> crate::Result<Option<BytesColumn>> {
+        let segment_id = reader.segment_id();
+        if let Some(cached) = self.column_cache.0.read().unwrap().get(&segment_id) {
+            return Ok(match cached {
+                CachedSegmentColumn::Bytes(col) => Some(col.clone()),
+                CachedSegmentColumn::None => None,
+                _ => unreachable!("single field substrate per TermSetWeight"),
+            });
+        }
+        let col: Option<BytesColumn> = if let Some(str_col) = reader.fast_fields().str(field_name)?
+        {
+            Some(BytesColumn::from(str_col))
+        } else {
+            reader.fast_fields().bytes(field_name)?
+        };
+        let entry = match &col {
+            Some(c) => CachedSegmentColumn::Bytes(c.clone()),
+            None => CachedSegmentColumn::None,
+        };
+        let mut cache = self.column_cache.0.write().unwrap();
+        let stored = cache.entry(segment_id).or_insert(entry);
+        Ok(match stored {
+            CachedSegmentColumn::Bytes(c) => Some(c.clone()),
+            CachedSegmentColumn::None => None,
+            _ => unreachable!("single field substrate per TermSetWeight"),
+        })
+    }
+
+    fn get_or_open_numeric_column(
+        &self,
+        reader: &SegmentReader,
+        field_name: &str,
+    ) -> crate::Result<Option<(Column<u64>, ColumnType)>> {
+        let segment_id = reader.segment_id();
+        if let Some(cached) = self.column_cache.0.read().unwrap().get(&segment_id) {
+            return Ok(match cached {
+                CachedSegmentColumn::Numeric(col, col_type) => Some((col.clone(), *col_type)),
+                CachedSegmentColumn::None => None,
+                _ => unreachable!("single field substrate per TermSetWeight"),
+            });
+        }
+        let opened = reader.fast_fields().u64_lenient_for_type(
+            Some(&[
+                ColumnType::U64,
+                ColumnType::I64,
+                ColumnType::F64,
+                ColumnType::Bool,
+                ColumnType::DateTime,
+            ]),
+            field_name,
+        )?;
+        let entry = match &opened {
+            Some((col, col_type)) => CachedSegmentColumn::Numeric(col.clone(), *col_type),
+            None => CachedSegmentColumn::None,
+        };
+        let mut cache = self.column_cache.0.write().unwrap();
+        let stored = cache.entry(segment_id).or_insert(entry);
+        Ok(match stored {
+            CachedSegmentColumn::Numeric(col, col_type) => Some((col.clone(), *col_type)),
+            CachedSegmentColumn::None => None,
+            _ => unreachable!("single field substrate per TermSetWeight"),
+        })
+    }
+
     fn dispatch_ipv6_fast(
         &self,
         reader: &SegmentReader,
@@ -422,9 +543,7 @@ impl TermSetWeight {
                 )
                 .map(UnpositionedScorer::from_positioned);
         };
-        let Some(ip_addr_column): Option<Column<Ipv6Addr>> =
-            reader.fast_fields().column_opt(field_name)?
-        else {
+        let Some(ip_addr_column) = self.get_or_open_ipv6_column(reader, field_name)? else {
             return Ok(UnpositionedScorer::from_positioned(Box::new(EmptyScorer)));
         };
         self.record_strategy_tag(StrategyTag::Linear);
@@ -504,13 +623,7 @@ impl TermSetWeight {
         boost: Score,
         candidate_hint: Option<CandidateHint>,
     ) -> crate::Result<UnpositionedScorer> {
-        let bytes_col_opt: Option<BytesColumn> =
-            if let Some(str_col) = reader.fast_fields().str(field_name)? {
-                Some(BytesColumn::from(str_col))
-            } else {
-                reader.fast_fields().bytes(field_name)?
-            };
-        let Some(bytes_col) = bytes_col_opt else {
+        let Some(bytes_col) = self.get_or_open_bytes_column(reader, field_name)? else {
             self.record_strategy_tag(StrategyTag::Empty);
             return Ok(UnpositionedScorer::from_positioned(Box::new(EmptyScorer)));
         };
@@ -738,17 +851,7 @@ impl TermSetWeight {
         candidate_hint: Option<CandidateHint>,
     ) -> crate::Result<UnpositionedScorer> {
         let candidate_size = candidate_hint.map(CandidateHint::upper_bound);
-        let Some((column, col_type)) = reader.fast_fields().u64_lenient_for_type(
-            Some(&[
-                ColumnType::U64,
-                ColumnType::I64,
-                ColumnType::F64,
-                ColumnType::Bool,
-                ColumnType::DateTime,
-            ]),
-            field_name,
-        )?
-        else {
+        let Some((column, col_type)) = self.get_or_open_numeric_column(reader, field_name)? else {
             self.record_strategy_tag(StrategyTag::Empty);
             return Ok(UnpositionedScorer::from_positioned(Box::new(EmptyScorer)));
         };

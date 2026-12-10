@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::collector::{Collector, SegmentCollector};
@@ -257,6 +257,194 @@ impl SegmentCollector for ClusterSegmentCollector {
     fn collect(&mut self, _doc: DocId, _score: Score) {}
     fn harvest(self) -> Self {
         self
+    }
+}
+
+/// Stateful, widening global cluster router across segments.
+///
+/// Each call to [`Self::next_batch`] runs global centroid routing at the current window `k`
+/// (starting at `ProbeParams::router_k` and doubling on each subsequent call) and returns only
+/// newly uncovered `(segment_ordinal, cluster_id)` candidates in descending centroid-similarity
+/// order along with incremental per-segment routing telemetry.
+pub struct GlobalClusterStream<T: VectorElement> {
+    query: Arc<VectorQuery<T>>,
+    params: ProbeParams,
+    segments: Vec<ClusterSegmentCollector>,
+    total_clusters: usize,
+    current_k: usize,
+    next_k: usize,
+    emitted: HashSet<ClusterRef>,
+    exhausted: bool,
+}
+
+impl<T: VectorElement> GlobalClusterStream<T> {
+    /// Validates segments and initializes the widening cluster stream.
+    ///
+    /// Pass only IVF segments that require routing (non-IVF/flat segments are ignored for
+    /// cluster counting and routing).
+    pub fn new(
+        field: Field,
+        query: Vec<T>,
+        params: ProbeParams,
+        match_fraction: f64,
+        budget: Option<VectorSearchBudget>,
+        segments: &[VectorSegment],
+        mut on_segment: impl FnMut(SegmentOrdinal),
+    ) -> Result<Self> {
+        let collector =
+            TopClustersBySimilarityCollector::new(field, query, params.clone(), match_fraction)?;
+        let mut prepared = segments
+            .iter()
+            .map(|segment| {
+                let fruit = collector.prepare_segment(segment);
+                on_segment(segment.ordinal);
+                fruit
+            })
+            .collect::<Result<Vec<_>>>()?;
+        prepared.sort_unstable_by_key(|s| s.ordinal);
+        let mut ordinals = HashSet::new();
+        if prepared.iter().any(|s| !ordinals.insert(s.ordinal)) {
+            return Err(TantivyError::InvalidArgument(
+                "duplicate routing segment ordinal".into(),
+            ));
+        }
+        let total_clusters: usize = prepared
+            .iter()
+            .filter_map(|s| s.vectors.index())
+            .map(|i| i.num_clusters())
+            .sum();
+        let total_rows: usize = prepared
+            .iter()
+            .filter_map(|s| s.vectors.index())
+            .map(|i| i.num_rows())
+            .sum();
+        let metric = prepared
+            .first()
+            .map(|s| s.vectors.options().metric())
+            .unwrap_or(crate::schema::Metric::Dot);
+        let prepared_query = Arc::new(
+            VectorQuery::new(metric, Arc::clone(&collector.query)).map_err(invalid_query)?,
+        );
+        if total_clusters == 0 {
+            return Ok(Self {
+                query: prepared_query,
+                params,
+                segments: prepared,
+                total_clusters: 0,
+                current_k: 0,
+                next_k: 0,
+                emitted: HashSet::new(),
+                exhausted: true,
+            });
+        }
+        let (total, _, x) = params.resolved_work_budget(total_clusters, total_rows)?;
+        let (total, x, capacity) = budget.map_or((total, x, total_clusters), |b| {
+            (b.work.total.get(), b.work.per_cluster.get(), b.clusters)
+        });
+        let initial_k = params
+            .router_k(total, x, match_fraction, capacity)
+            .min(total_clusters)
+            .max(1);
+        Ok(Self {
+            query: prepared_query,
+            params,
+            segments: prepared,
+            total_clusters,
+            current_k: 0,
+            next_k: initial_k,
+            emitted: HashSet::new(),
+            exhausted: false,
+        })
+    }
+
+    /// Total number of IVF clusters across the stream's segments.
+    pub fn total_clusters(&self) -> usize {
+        self.total_clusters
+    }
+
+    /// Last executed routing window `k` (`0` before the first [`Self::next_batch`] call).
+    pub fn current_k(&self) -> usize {
+        self.current_k
+    }
+
+    /// Whether all clusters across the stream's segments have been covered.
+    pub fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    /// Runs the next routing epoch and returns only newly uncovered clusters in descending
+    /// centroid-similarity order, together with per-segment incremental routing telemetry.
+    pub fn next_batch(
+        &mut self,
+        mut on_segment: impl FnMut(SegmentOrdinal),
+    ) -> Result<(Vec<Candidate<ClusterRef>>, Vec<VectorRoutingStats>)> {
+        if self.exhausted || self.segments.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let k = self.next_k.min(self.total_clusters);
+        let routing = RoutingParams {
+            k,
+            rerank_factor: self.params.router_rerank_factor,
+            min_beam_fraction: self.params.router_min_beam_fraction,
+            aps: self.params.router_aps,
+            flat: self.params.router_flat,
+        };
+        // Include initial segment-open totals only on the first epoch so incremental widening
+        // stats never double-count opening work.
+        let mut totals = if self.current_k == 0 {
+            self.segments
+                .iter_mut()
+                .map(|s| std::mem::take(&mut s.totals))
+                .collect::<Vec<_>>()
+        } else {
+            vec![StageTotals::default(); self.segments.len()]
+        };
+        let routers = self
+            .segments
+            .iter()
+            .map(|s| s.vectors.index().map(|i| i.opened_router()))
+            .collect::<Vec<_>>();
+        let partitions = self
+            .segments
+            .iter()
+            .map(|s| s.centroid.as_deref())
+            .collect::<Vec<_>>();
+        let ranking = GlobalRanking::from(
+            &routers,
+            &partitions,
+            &self.query,
+            routing,
+            &mut totals,
+            &mut |i| on_segment(self.segments[i].ordinal),
+        );
+        let stats = self
+            .segments
+            .iter()
+            .zip(ranking.metrics)
+            .zip(totals)
+            .map(|((segment, metrics), totals)| VectorRoutingStats {
+                segment_ordinal: segment.ordinal,
+                metrics,
+                totals,
+            })
+            .collect();
+        let mut new_candidates = Vec::new();
+        for (i, candidate) in ranking.clusters.into_iter().take(routing.k) {
+            let cluster_ref = (self.segments[i].ordinal, candidate.node);
+            if self.emitted.insert(cluster_ref) {
+                new_candidates.push(Candidate {
+                    sim: candidate.sim,
+                    node: cluster_ref,
+                });
+            }
+        }
+        self.current_k = k;
+        if k >= self.total_clusters {
+            self.exhausted = true;
+        } else {
+            self.next_k = k.saturating_mul(2).min(self.total_clusters).max(k + 1);
+        }
+        Ok((new_candidates, stats))
     }
 }
 

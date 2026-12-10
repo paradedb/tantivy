@@ -18,6 +18,7 @@ use crate::error::DataCorruption;
 use crate::fastfield::AliveBitSet;
 use crate::index::SegmentComponent;
 use crate::schema::{Field, FieldType, VectorOptions};
+use crate::vector::search::prepared::PreparedVectorQuery;
 use crate::vector::storage::blocks::{Block, BlockMetadata, Blocks};
 use crate::vector::storage::centroids::ClusterIndex;
 use crate::vector::storage::header::{
@@ -30,8 +31,34 @@ use crate::vector::storage::quantized::{
     exact_read_cost, push_consecutive_runs, range_cost, rows_read_cost, QuantizedFieldReader,
     QuantizedIndexCtx, QuantizedLayerReader, ReadCost, ReadScratch,
 };
-use crate::vector::BlockAddress;
-use crate::{DocId, SegmentReader, TantivyError};
+use crate::vector::telemetry::{enter_vector_stage, measure};
+use crate::vector::{BlockAddress, VectorElement, VectorIoStats, VectorStage};
+use crate::{DocId, Score, SegmentReader, TantivyError};
+
+/// Reusable scratch buffers for batched exact vector scoring via [`VectorIndexReader::score_docs`].
+#[derive(Default)]
+pub struct VectorReadScratch {
+    pub(crate) inner: ReadScratch,
+    positions: Vec<usize>,
+    located: Vec<(DocId, BlockAddress)>,
+}
+
+/// Telemetry collected while scoring one batch of documents via [`VectorIndexReader::score_docs`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExactScoreBatchStats {
+    /// Documents that had a stored vector and were scored.
+    pub rows_scored: usize,
+    /// Whether the scored segment is clustered (IVF) rather than flat.
+    pub is_clustered: bool,
+    /// Full-precision read I/O stats.
+    pub io: VectorIoStats,
+    /// Nanoseconds spent reading full-precision vector bytes.
+    pub fetch_ns: u64,
+    /// Nanoseconds spent computing exact similarities.
+    pub score_ns: u64,
+    /// Nanoseconds spent locating plain-clustered documents via IdMap.
+    pub locate_ns: u64,
+}
 
 /// Storage-planned views of selected fp32 rows, borrowing their rows and chunks from the read's
 /// scratch.
@@ -620,6 +647,16 @@ impl VectorIndexReader {
         self.index.as_ref()
     }
 
+    /// Whether the segment's rows are IVF-clustered (`false` means flat storage).
+    pub fn is_clustered(&self) -> bool {
+        self.index.is_some()
+    }
+
+    /// Number of IVF clusters in this segment (`0` for flat segments).
+    pub fn num_clusters(&self) -> usize {
+        self.index.as_ref().map_or(0, |idx| idx.num_clusters())
+    }
+
     /// Whether the full-precision rows live in their own document-ordered entry: quantized
     /// clustered storage.
     pub(crate) fn has_exact_rows(&self) -> bool {
@@ -1103,6 +1140,166 @@ impl VectorIndexReader {
         debug_assert!(self.exact.is_none(), "cluster blocks hold no rows");
         let block = self.rows_slice.block(cluster)?;
         block.read_column(0, block.row_range())
+    }
+
+    /// Scores strictly ascending, deduplicated `doc_ids` against `query`, writing
+    /// `Some(similarity)` for documents with a vector and `None` for documents without one
+    /// (same length and order as `doc_ids`).
+    ///
+    /// Supports flat segments, quantized clustered segments (`ExactRows` in document order),
+    /// and plain clustered segments (`IdMap` locate + cluster block reads).
+    pub fn score_docs<T: VectorElement>(
+        &self,
+        query: &PreparedVectorQuery<T>,
+        doc_ids: &[DocId],
+        scratch: &mut VectorReadScratch,
+        out: &mut Vec<Option<Score>>,
+    ) -> crate::Result<ExactScoreBatchStats> {
+        out.clear();
+        out.resize(doc_ids.len(), None);
+        if doc_ids.is_empty() || !self.present || self.num_vectors == 0 {
+            return Ok(ExactScoreBatchStats::default());
+        }
+        if doc_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(TantivyError::InvalidArgument(
+                "score_docs requires strictly ascending, deduplicated doc_ids".into(),
+            ));
+        }
+        if self.options.dim() != query.dim() {
+            return Err(TantivyError::SchemaError(format!(
+                "query vector length {} does not match field dim {}",
+                query.dim(),
+                self.options.dim(),
+            )));
+        }
+        if self.options.dtype() != T::DTYPE {
+            return Err(TantivyError::SchemaError(format!(
+                "query dtype {:?} does not match field dtype {:?}",
+                T::DTYPE,
+                self.options.dtype(),
+            )));
+        }
+        if self.options.metric() != query.metric() {
+            return Err(TantivyError::InvalidArgument(format!(
+                "query metric {:?} does not match field metric {:?}",
+                query.metric(),
+                self.options.metric(),
+            )));
+        }
+
+        let inner_query = query.inner();
+        let stride = self.options.bytes_per_vector();
+        let (rows_scored, totals) = measure(|| -> crate::Result<usize> {
+            if let Some(flat) = self.flat_rows() {
+                let map = flat.map()?;
+                scratch.inner.rows.clear();
+                scratch.positions.clear();
+                for (pos, &doc) in doc_ids.iter().enumerate() {
+                    if doc < self.max_doc {
+                        if let Some(row) = map.rank_if_exists(doc) {
+                            scratch.inner.rows.push(row as usize);
+                            scratch.positions.push(pos);
+                        }
+                    }
+                }
+                if scratch.inner.rows.is_empty() {
+                    return Ok(0);
+                }
+                let span = flat.span(stride);
+                let total_rows = flat.num_rows();
+                scratch.inner.runs.clear();
+                scratch.inner.blocks.clear();
+                scratch.inner.chunks.clear();
+                {
+                    let _fetch = enter_vector_stage(VectorStage::ExactFetch);
+                    QuantizedLayerReader::plan_slot_reads(
+                        span,
+                        stride,
+                        0,
+                        0..total_rows,
+                        &scratch.inner.rows,
+                        &mut scratch.inner.runs,
+                        &mut scratch.inner.blocks,
+                    );
+                    for range in scratch.inner.runs.iter().cloned() {
+                        let bytes = span.read_vector_bytes_slice(
+                            range.start * stride..range.end * stride,
+                            VectorReadKind::FullPrecision,
+                        )?;
+                        scratch
+                            .inner
+                            .chunks
+                            .push(VectorRowChunk { rows: range, bytes });
+                    }
+                }
+                let batch = VectorRowBatch {
+                    rows: &scratch.inner.rows,
+                    chunks: &scratch.inner.chunks,
+                    stride,
+                };
+                let mut scored = 0usize;
+                {
+                    let _score = enter_vector_stage(VectorStage::ExactScore);
+                    for ((_, bytes), &pos) in batch.iter().zip(&scratch.positions) {
+                        out[pos] = Some(inner_query.score_row(bytes).score());
+                        scored += 1;
+                    }
+                }
+                Ok(scored)
+            } else {
+                // Plain clustered IVF: locate surviving doc_ids into block/row order and read
+                // each touched cluster via storage-aware planned reads.
+                let valid_end = doc_ids.partition_point(|&doc| doc < self.max_doc);
+                let valid_docs = &doc_ids[..valid_end];
+                if valid_docs.is_empty() {
+                    return Ok(0);
+                }
+                scratch.located.clear();
+                {
+                    let _locate = enter_vector_stage(VectorStage::Locate);
+                    self.locate_docs(valid_docs, &mut scratch.located)?;
+                }
+                if scratch.located.is_empty() {
+                    return Ok(0);
+                }
+                let mut scored = 0usize;
+                for group in scratch.located.chunk_by(|a, b| a.1.block == b.1.block) {
+                    let cluster = group[0].1.block as usize;
+                    scratch.inner.rows.clear();
+                    scratch.positions.clear();
+                    for &(doc, addr) in group {
+                        scratch.inner.rows.push(addr.row as usize);
+                        let pos = valid_docs
+                            .binary_search(&doc)
+                            .expect("located doc came from valid_docs");
+                        scratch.positions.push(pos);
+                    }
+                    let batch = {
+                        let _fetch = enter_vector_stage(VectorStage::ExactFetch);
+                        self.read_vector_rows_in_cluster(cluster, &mut scratch.inner)?
+                    };
+                    let _score = enter_vector_stage(VectorStage::ExactScore);
+                    for ((_, bytes), &pos) in batch.iter().zip(&scratch.positions) {
+                        out[pos] = Some(inner_query.score_row(bytes).score());
+                        scored += 1;
+                    }
+                }
+                Ok(scored)
+            }
+        });
+        let rows_scored = rows_scored?;
+        let mut io = totals.io(VectorStage::ExactFetch);
+        io.reads += totals.io(VectorStage::ExactScore).reads;
+        io.bytes_read += totals.io(VectorStage::ExactScore).bytes_read;
+        io.storage_blocks += totals.io(VectorStage::ExactScore).storage_blocks;
+        Ok(ExactScoreBatchStats {
+            rows_scored,
+            is_clustered: self.is_clustered(),
+            io,
+            fetch_ns: totals.time_ns(VectorStage::ExactFetch),
+            score_ns: totals.time_ns(VectorStage::ExactScore),
+            locate_ns: totals.time_ns(VectorStage::Locate),
+        })
     }
 }
 

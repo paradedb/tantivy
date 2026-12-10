@@ -42,13 +42,13 @@ impl Similarity {
     /// better). Callers converting from a distance must negate first — that
     /// negation is exactly what this type exists to make explicit.
     #[inline]
-    pub(crate) fn new(score: f32) -> Self {
+    pub fn new(score: f32) -> Self {
         Similarity(score)
     }
 
     /// The raw score, e.g. to hand off as a document [`Score`](crate::Score).
     #[inline]
-    pub(crate) fn score(self) -> f32 {
+    pub fn score(self) -> f32 {
         self.0
     }
 }

@@ -284,6 +284,38 @@ impl VectorFilterStrategy {
         Ok(())
     }
 
+    /// Evaluates `weight` over strictly ascending `docs` on `segment`, writing the matching
+    /// candidate bitmask into `mask` (bit `i` corresponds to `docs[i]`).
+    /// Returns `Ok(false)` when the scorer's lower bound exceeds all candidates.
+    pub(crate) fn filter_ascending_docs(
+        weight: &dyn Weight,
+        segment: &SegmentReader,
+        docs: &[DocId],
+        mask: &mut Vec<TinySet>,
+    ) -> Result<bool> {
+        debug_assert!(docs.windows(2).all(|pair| pair[0] < pair[1]));
+        if docs.is_empty() {
+            mask.clear();
+            return Ok(false);
+        }
+        let mut scorer = weight.scorer_for_candidates_unpositioned(
+            segment,
+            1.0,
+            CandidateHint::Estimated(docs.len() as u32),
+        )?;
+        let lower_bound = scorer.lower_bound();
+        if lower_bound == TERMINATED || docs[docs.len() - 1] < lower_bound {
+            mask.clear();
+            return Ok(false);
+        }
+        let words = docs.len().div_ceil(64);
+        mask.clear();
+        mask.resize(words, TinySet::EMPTY);
+        fill_all_candidates_mask(docs.len(), mask);
+        scorer.seek_danger_batch(docs, mask);
+        Ok(true)
+    }
+
     /// Iterates over matching doc ids in a flat segment, skipping deletions.
     /// Deferred shortlist filters are checked as each doc is visited; other stages use prepared
     /// matches.

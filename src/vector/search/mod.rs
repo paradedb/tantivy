@@ -7,6 +7,7 @@ pub(crate) mod cluster_source;
 pub(crate) mod input;
 pub(crate) mod interval;
 pub(crate) mod prepared;
+pub mod quantized_stream;
 pub(crate) mod scan;
 pub(crate) mod segment;
 pub(crate) mod source;

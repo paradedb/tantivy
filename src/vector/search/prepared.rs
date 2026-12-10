@@ -414,6 +414,52 @@ impl QuantizedQueryCtx {
     }
 }
 
+/// Public validated and metric-normalized query vector for reuse across segments and batches.
+pub struct PreparedVectorQuery<T: VectorElement> {
+    inner: Arc<VectorQuery<T>>,
+}
+
+impl<T: VectorElement> Clone for PreparedVectorQuery<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T: VectorElement> PreparedVectorQuery<T> {
+    /// Validates and prepares `query` for `metric`.
+    pub fn new(metric: Metric, query: Vec<T>) -> crate::Result<Self> {
+        let inner = VectorQuery::new(metric, Arc::new(query)).map_err(invalid_query)?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Validates `query` against `field` in `schema` and prepares it for the field's metric.
+    pub fn for_schema(field: Field, query: Vec<T>, schema: &Schema) -> crate::Result<Self> {
+        VectorQuery::check_schema(field, &query, schema)?;
+        let FieldType::Vector(options) = schema.get_field_entry(field).field_type() else {
+            unreachable!("VectorQuery::check_schema verified vector field");
+        };
+        Self::new(options.metric(), query)
+    }
+
+    /// Metric this query was prepared for.
+    pub fn metric(&self) -> Metric {
+        self.inner.metric()
+    }
+
+    /// Vector dimensionality.
+    pub fn dim(&self) -> usize {
+        self.inner.widened().len()
+    }
+
+    pub(crate) fn inner(&self) -> &Arc<VectorQuery<T>> {
+        &self.inner
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

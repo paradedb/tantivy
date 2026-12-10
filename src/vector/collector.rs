@@ -56,7 +56,7 @@ use crate::{DocAddress, DocId, Result, Score, SegmentOrdinal, TantivyError};
 
 /// Query identity consists of dimension, metric tag and structural layer metadata.
 #[derive(Clone, Debug)]
-struct PreparedKey(Arc<VectorColMetadata>);
+pub(crate) struct PreparedKey(pub(crate) Arc<VectorColMetadata>);
 impl PreparedKey {
     fn query_fields(&self) -> Option<(u32, u8, &[Quantizer])> {
         match self.0.as_ref() {

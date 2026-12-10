@@ -145,7 +145,7 @@ pub(crate) struct LayerReport {
 
 impl LayerReport {
     /// Counts one cluster's `rows` read as `read`.
-    fn count(&mut self, read: Read, rows: usize) {
+    pub(crate) fn count(&mut self, read: Read, rows: usize) {
         match read {
             Read::Exact => {
                 self.exact_clusters += 1;
@@ -699,11 +699,81 @@ impl RateApsState {
         self.next_refinement = self.rows.saturating_mul(2);
         true
     }
+
+    /// Folds one cluster's Layer-0 upper endpoints into either the prefill sample (capped at
+    /// `max_prefill` entries while preserving the running max) or the active admission histogram.
+    pub(crate) fn fold_cluster_scores(&mut self, scores: &[f32], max_prefill: usize) {
+        if !self.measures_admission {
+            return;
+        }
+        match &mut self.histograms {
+            None => {
+                if self.prefill.len() < max_prefill {
+                    let take = (max_prefill - self.prefill.len()).min(scores.len());
+                    self.prefill.extend_from_slice(&scores[..take]);
+                    // Keep the maximum observed score in prefill so `ScoreGrid::at_fill` never
+                    // under-spans the top of the distribution when prefill caps out.
+                    if take < scores.len() {
+                        if let Some(max_tail) = scores[take..]
+                            .iter()
+                            .copied()
+                            .filter(|s| s.is_finite())
+                            .reduce(f32::max)
+                        {
+                            if let Some(last) = self.prefill.last_mut() {
+                                *last = last.max(max_tail);
+                            }
+                        }
+                    }
+                } else if let Some(max_batch) = scores
+                    .iter()
+                    .copied()
+                    .filter(|s| s.is_finite())
+                    .reduce(f32::max)
+                {
+                    if let Some(last) = self.prefill.last_mut() {
+                        *last = last.max(max_batch);
+                    }
+                }
+            }
+            Some(histograms) => {
+                let grid = histograms.grid();
+                Fold::Binned(histograms.cluster_mut(), grid).scores(scores);
+            }
+        }
+    }
+
+    /// Finishes one cluster of `len` eligible rows and initializes `AdmissionHistograms` on the
+    /// first cluster boundary where an external threshold `bar` is present.
+    pub(crate) fn finish_cluster_with_bar(&mut self, len: usize, bar: Option<f32>) {
+        self.rows += len;
+        if let Some(histograms) = &mut self.histograms {
+            histograms.finish_cluster(len);
+            return;
+        }
+        let Some(bar) = bar else {
+            return;
+        };
+        let w0 = self.rows.max(1);
+        self.next_refinement = w0.saturating_mul(2);
+        if self.measures_admission {
+            self.histograms = Some(AdmissionHistograms::at_fill(bar, &self.prefill, w0));
+            self.prefill = Vec::new();
+        }
+    }
+
+    /// Evaluates whether the admission rate under `bar` has reached `recall_fraction`.
+    pub(crate) fn recall_reached(&self, recall_fraction: f64, bar: f32) -> bool {
+        self.histograms
+            .as_ref()
+            .and_then(|h| h.reading(bar))
+            .is_some_and(|reading| reading.reached(recall_fraction))
+    }
 }
 
 /// The rows of `rows` whose document is not in `seen`, written to `offsets` and `docs`; every
 /// row's document is marked in `seen`, and the rows dropped add to `dropped`.
-fn unseen_rows<'s>(
+pub(crate) fn unseen_rows<'s>(
     seen: &mut BitSet,
     rows: &ClusterRows<'_>,
     offsets: &'s mut Vec<u32>,

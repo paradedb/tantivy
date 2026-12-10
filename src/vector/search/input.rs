@@ -76,6 +76,51 @@ impl VectorSearchBudget {
             },
         })
     }
+
+    /// Total IVF clusters across the snapshot.
+    pub fn clusters(&self) -> usize {
+        self.clusters
+    }
+
+    /// Total IVF rows across the snapshot (including second copies when replicated).
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Exports raw scalar fields for compact shared-memory storage without serialization overhead.
+    pub fn to_raw(self) -> VectorSearchBudgetRaw {
+        VectorSearchBudgetRaw {
+            clusters: self.clusters as u64,
+            rows: self.rows as u64,
+            total: self.work.total.get(),
+            per_cluster: self.work.per_cluster.get(),
+            per_row: self.work.per_row.get(),
+        }
+    }
+
+    /// Reconstructs a budget from [`VectorSearchBudgetRaw`].
+    pub fn from_raw(raw: VectorSearchBudgetRaw) -> Self {
+        Self {
+            clusters: raw.clusters as usize,
+            rows: raw.rows as usize,
+            work: WorkBudget {
+                total: WorkUnits::new(raw.total),
+                per_cluster: WorkUnits::new(raw.per_cluster),
+                per_row: WorkUnits::new(raw.per_row),
+            },
+        }
+    }
+}
+
+/// `#[repr(C)]` layout of [`VectorSearchBudget`] for shared-memory transport.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VectorSearchBudgetRaw {
+    pub clusters: u64,
+    pub rows: u64,
+    pub total: f64,
+    pub per_cluster: f64,
+    pub per_row: f64,
 }
 
 impl VectorSegment {

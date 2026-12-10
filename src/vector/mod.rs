@@ -123,6 +123,7 @@ pub use collector::{
     SegmentVectorFruit, TopDocsByVectorSimilarity, TopDocsByVectorSimilarityBuilder,
     VectorSimilarityFruit,
 };
+pub use distance::Similarity;
 pub use element::{Accumulator, VectorElement, ENTRY_ALIGN};
 pub use filter::{
     PostFilterStage, VectorFilterStrategy, MIN_POST_FILTER_MATCHES, MIN_SHORTLIST_FILTER_MATCHES,
@@ -132,15 +133,24 @@ pub use params::{
 };
 pub use quantization::{VectorQuantizationConfig, VectorQuantizationLayer};
 pub use router::candidate::Candidate;
-pub use router::collector::{TopClustersBySimilarityCollector, VectorRoutingStats};
+pub use router::collector::{
+    GlobalClusterStream, TopClustersBySimilarityCollector, VectorRoutingStats,
+};
 pub use router::{RouterKind, RouterMetrics};
 pub use search::input::{
-    ClusterRef, PreparedVectorSearch, VectorScanInputs, VectorSearchBudget, VectorSegment,
+    ClusterRef, PreparedVectorSearch, VectorScanInputs, VectorSearchBudget, VectorSearchBudgetRaw,
+    VectorSegment,
+};
+pub use search::prepared::PreparedVectorQuery;
+pub use search::quantized_stream::{
+    ClusterStep, ExternalFilterMode, MaxScanLevels, QuantizedClusterBatch,
+    VectorClusterScannerConfig, VectorQuantizedClusterScanner, WarmupTargetRows,
 };
 pub use search::source::controller::{AtomicVectorWork, ProbeTermination, SharedVectorWork};
 pub use stats::{ProbeField, ProbeStats, ProbeSummary, ProbeValue, SegmentScanKind};
 pub use storage::blocks::BlockAddress;
 pub use storage::io::{current_vector_read_kind, VectorReadKind};
+pub use storage::reader::{ExactScoreBatchStats, VectorReadScratch};
 pub use storage::{VectorIndexReader, VectorIoStats};
 pub use telemetry::{current_vector_stage, VectorStage};
 pub use tie_break::NoTieBreak;
