@@ -32,7 +32,9 @@ use crate::vector::search::scan::keys::{DistinctReport, GroupKeys, NoKeys, RowKe
 use crate::vector::search::scan::plan::PlanOverride;
 use crate::vector::search::scan::{ScanConfig, SegmentScan};
 use crate::vector::search::segment::plan::ScanInput;
-use crate::vector::search::source::controller::SharedVectorWork;
+use crate::vector::search::source::controller::{
+    extension, widened, SharedVectorWork, WorkUnits, DISTINCT_STRETCH_CAP,
+};
 use crate::vector::search::source::matches::MatchClusters;
 use crate::vector::search::source::router::RouterClusters;
 use crate::vector::search::source::SourceReport;
@@ -298,6 +300,80 @@ impl<T: VectorElement> SegmentSearcher<T> {
         }
     }
 
+    /// Ranks the segment's clusters again from scratch, the best `window` of them, for
+    /// `clusters` to probe; clusters it opened stay skipped.
+    fn rerank(&self, index: &ClusterIndex, clusters: &mut RouterClusters<'_>, window: usize) {
+        let ranking = GlobalRanking::from(
+            &[Some(index.opened_router())],
+            &[self.segment.partition_centroid.as_deref()],
+            &self.query,
+            RoutingParams {
+                k: window,
+                rerank_factor: self.probe_params.router_rerank_factor,
+                min_beam_fraction: self.probe_params.router_min_beam_fraction,
+                aps: self.probe_params.router_aps,
+                flat: self.probe_params.router_flat,
+            },
+            &mut [StageTotals::default()],
+            &mut |_| {},
+        );
+        clusters.replace_ranking(RouterIter::new(
+            ranking
+                .clusters
+                .into_iter()
+                .map(|(_, c)| Candidate {
+                    node: c.node.into(),
+                    sim: c.sim,
+                })
+                .collect(),
+            ranking.metrics[0],
+        ));
+    }
+
+    /// Runs the extension rounds of a distinct scan whose pass ended on the budget or an exhausted
+    /// ranking: each grants the extra work [`extension`] allows from the scan's duplicate ratio,
+    /// widens the ranking to match and runs the scan again over the clusters not yet opened. A
+    /// second round runs only while fewer than `top_n` groups are held; the budget never passes
+    /// [`DISTINCT_STRETCH_CAP`] times the first.
+    fn extend_distinct<K, C, G>(
+        &self,
+        index: &ClusterIndex,
+        scan: &mut SegmentScan<'_, T, K, C, G>,
+        clusters: &mut RouterClusters<'_>,
+        mut window: usize,
+    ) -> crate::Result<()>
+    where
+        K: SegmentSortKeyComputer,
+        C: Comparator<K::SegmentSortKey>,
+        G: RowKeys,
+    {
+        let base = clusters.budget();
+        let top_n = scan.top_n();
+        for round in 0..2 {
+            let spent = clusters.exhausted();
+            if scan.rate_stopped()
+                || (!spent && window >= index.num_clusters())
+                || (round > 0 && scan.slots() >= top_n)
+            {
+                break;
+            }
+            let room = base.get() * DISTINCT_STRETCH_CAP - clusters.budget().get();
+            let Some(extra) = extension(base, scan.slots(), top_n, scan.duplicates().ratio())
+                .map(|extra| WorkUnits::new(extra.get().min(room)))
+                .filter(|extra| extra.get() > 0.0)
+            else {
+                break;
+            };
+            let before = clusters.budget();
+            clusters.extend(extra);
+            scan.record_extension(1, extra);
+            window = widened(window, before, clusters.budget(), index.num_clusters());
+            self.rerank(index, clusters, window);
+            scan.run(clusters)?;
+        }
+        Ok(())
+    }
+
     /// Scans one prepared IVF segment and returns its hits, their groups and stage reports. Rows
     /// take their slot identity from `keys`; `seed` holds finished segments' exact top-k.
     #[allow(clippy::too_many_arguments)]
@@ -380,32 +456,11 @@ impl<T: VectorElement> SegmentSearcher<T> {
                     && window < index.num_clusters()
                 {
                     window = window.saturating_mul(2).min(index.num_clusters());
-                    let ranking = GlobalRanking::from(
-                        &[Some(index.opened_router())],
-                        &[self.segment.partition_centroid.as_deref()],
-                        &self.query,
-                        RoutingParams {
-                            k: window,
-                            rerank_factor: self.probe_params.router_rerank_factor,
-                            min_beam_fraction: self.probe_params.router_min_beam_fraction,
-                            aps: self.probe_params.router_aps,
-                            flat: self.probe_params.router_flat,
-                        },
-                        &mut [StageTotals::default()],
-                        &mut |_| {},
-                    );
-                    clusters.replace_ranking(RouterIter::new(
-                        ranking
-                            .clusters
-                            .into_iter()
-                            .map(|(_, c)| Candidate {
-                                node: c.node.into(),
-                                sim: c.sim,
-                            })
-                            .collect(),
-                        ranking.metrics[0],
-                    ));
+                    self.rerank(index, &mut clusters, window);
                     scan.run(&mut clusters)?;
+                }
+                if G::DISTINCT {
+                    self.extend_distinct(index, &mut scan, &mut clusters, window)?;
                 }
                 SourceReport::Router(clusters.finish())
             }

@@ -84,6 +84,9 @@ where
     kept_docs: Vec<(usize, Vec<DocId>)>,
     /// Whether a column read now is kept for a later pass over the same cluster.
     keep_docs: bool,
+    /// Whether shortlisted rows were offered to the bound at admission, so their exact offer is a
+    /// re-offer rather than their first.
+    pub(super) shortlist_admitted: bool,
     /// The selected rows' doc ids picked from `cluster_docs`, for a quantized field whose rows are
     /// read by document.
     selected_docs: Vec<DocId>,
@@ -128,6 +131,7 @@ where
             cluster_docs: Vec::new(),
             kept_docs: Vec::new(),
             keep_docs: false,
+            shortlist_admitted: true,
             selected_docs: Vec::new(),
             #[cfg(test)]
             exact_phase_rows: Vec::new(),
@@ -348,11 +352,17 @@ where
             by = Some(scope.keys.of_doc(row_doc)?);
         }
         if let Some(by) = by {
-            scope.bound.offer([Candidate {
+            let candidate = Candidate {
                 address,
                 bound: Bound::Exact(score),
                 by,
-            }]);
+            };
+            // Rows with an identity in hand come from the shortlist.
+            if scope.known.is_some() && self.shortlist_admitted {
+                scope.bound.offer([candidate]);
+            } else {
+                scope.bound.admit([candidate]);
+            }
         }
         if let Some(fold) = scope.fold.as_mut() {
             fold.score(score);

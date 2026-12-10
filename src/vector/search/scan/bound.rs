@@ -57,6 +57,9 @@ impl Bound {
 pub(crate) trait Unique: Copy + Debug {
     type Key: Copy + Eq + Hash + Ord + Debug;
 
+    /// Whether several rows can share a slot, so [`PruningBound::admit`] counts duplicates.
+    const SHARED: bool;
+
     /// The slot the row at `address` competes for.
     fn key(self, address: RowAddress) -> Self::Key;
 }
@@ -67,6 +70,8 @@ pub(crate) struct ByRow;
 
 impl Unique for ByRow {
     type Key = RowAddress;
+
+    const SHARED: bool = false;
 
     #[inline]
     fn key(self, address: RowAddress) -> RowAddress {
@@ -86,6 +91,8 @@ pub(crate) struct ByGroup(pub(crate) GroupKey);
 
 impl Unique for ByGroup {
     type Key = GroupKey;
+
+    const SHARED: bool = true;
 
     #[inline]
     fn key(self, _address: RowAddress) -> GroupKey {
@@ -223,6 +230,11 @@ impl<U: Unique> TopK<U> {
     /// The entries currently held, for seeding another bound.
     pub(crate) fn candidates(&self) -> impl Iterator<Item = Candidate<U>> + '_ {
         self.heap.iter().copied()
+    }
+
+    /// Whether a slot of `key` is held.
+    fn holds(&self, key: U::Key) -> bool {
+        self.pos.contains_key(&key)
     }
 
     /// Whether the slot of `key` stores the row at `address` with a lower endpoint at or above
@@ -457,6 +469,33 @@ impl<U: Unique> TopK<U> {
 
 // --- Pruning bound ---
 
+/// How often a row's first offer found its key already held.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Duplicates {
+    /// First offers whose key took a slot.
+    pub(crate) new: usize,
+    /// First offers whose key was already held.
+    pub(crate) dup: usize,
+}
+
+impl Duplicates {
+    /// The share of counted offers that brought a key: `new / (new + dup)`, 1.0 when nothing was
+    /// counted.
+    pub(crate) fn ratio(&self) -> f64 {
+        match self.new + self.dup {
+            0 => 1.0,
+            counted => self.new as f64 / counted as f64,
+        }
+    }
+}
+
+impl std::ops::AddAssign for Duplicates {
+    fn add_assign(&mut self, other: Self) {
+        self.new += other.new;
+        self.dup += other.dup;
+    }
+}
+
 /// One segment scan's pruning bound: a local [`TopK`] with one slot per key of `U`, and the shared
 /// slot.
 #[cfg_attr(test, derive(Clone))]
@@ -467,6 +506,9 @@ pub(crate) struct PruningBound<U: Unique = ByRow> {
     last_published: f32,
     /// Successful CASes into `shared_topk_threshold`.
     pub(super) publishes: usize,
+    /// First offers past the reject, by whether their key was held; counted only when `U` shares
+    /// slots.
+    duplicates: Duplicates,
 }
 
 impl<U: Unique> PruningBound<U> {
@@ -477,6 +519,7 @@ impl<U: Unique> PruningBound<U> {
             shared_topk_threshold,
             last_published: f32::NEG_INFINITY,
             publishes: 0,
+            duplicates: Duplicates::default(),
         }
     }
 
@@ -540,6 +583,37 @@ impl<U: Unique> PruningBound<U> {
         if any {
             self.publish();
         }
+    }
+
+    /// Offers each row's first bound, as [`Self::offer`] does. When `U` shares slots, an offer past
+    /// the reject counts `new` when its key takes a slot and `dup` when the key is already held.
+    pub(crate) fn admit(&mut self, scores: impl IntoIterator<Item = Candidate<U>>) {
+        if !U::SHARED {
+            return self.offer(scores);
+        }
+        let mut any = false;
+        for candidate in scores {
+            any = true;
+            if self.top.rejects(candidate.bound.lower()) {
+                continue;
+            }
+            let key = candidate.key();
+            let held = self.top.holds(key);
+            self.top.upsert(candidate);
+            if held {
+                self.duplicates.dup += 1;
+            } else if self.top.holds(key) {
+                self.duplicates.new += 1;
+            }
+        }
+        if any {
+            self.publish();
+        }
+    }
+
+    /// The first offers counted so far.
+    pub(crate) fn duplicates(&self) -> Duplicates {
+        self.duplicates
     }
 
     /// Local TopK k-th lower. Production prune/router paths use [`Self::shared_threshold`].
@@ -916,7 +990,7 @@ mod tests {
         use super::addr;
         use crate::collector::{AtomicSharedThreshold, SharedThreshold};
         use crate::vector::search::scan::bound::{
-            Bound, ByGroup, Candidate, GroupKey, PruningBound, TopK,
+            Bound, ByGroup, ByRow, Candidate, Duplicates, GroupKey, PruningBound, TopK,
         };
         use crate::Score;
 
@@ -993,6 +1067,42 @@ mod tests {
             // The stored row's exact score lands below its own lower and stays in.
             assert!(!bound.excludes_exact(addr(0), key, 0.49));
             assert!(bound.excludes_exact(addr(5), key, 0.49));
+        }
+
+        /// A first offer counts `new` when its key takes a slot and `dup` when the key is held;
+        /// re-offers and offers the reject turns away are not counted.
+        #[test]
+        fn test_admit_counts_first_offers_past_the_reject() {
+            let (mut bound, _) = bound(2);
+            bound.admit([exact(0, Some(1), 0.9), exact(1, Some(1), 0.8)]);
+            bound.admit([exact(2, None, 0.5), exact(3, None, 0.6)]);
+            assert_eq!(bound.duplicates(), Duplicates { new: 2, dup: 2 });
+            bound.admit([exact(4, Some(2), 0.1)]);
+            assert_eq!(
+                bound.duplicates().dup + bound.duplicates().new,
+                4,
+                "rejected"
+            );
+            bound.offer([exact(5, Some(1), 0.95)]);
+            assert_eq!(
+                bound.duplicates(),
+                Duplicates { new: 2, dup: 2 },
+                "a re-offer"
+            );
+            assert_eq!(bound.duplicates().ratio(), 0.5);
+            assert_eq!(Duplicates::default().ratio(), 1.0);
+        }
+
+        /// Slots by row never count.
+        #[test]
+        fn test_admit_by_row_counts_nothing() {
+            let mut bound =
+                PruningBound::<ByRow>::new(1, Arc::new(AtomicSharedThreshold::default()));
+            bound.admit([
+                Candidate::exact(addr(0), 0.5),
+                Candidate::exact(addr(1), 0.6),
+            ]);
+            assert_eq!(bound.duplicates(), Duplicates::default());
         }
 
         /// The k-th best score among groups of `rows`.

@@ -24,7 +24,7 @@ use crate::vector::router::RoutingParams;
 use crate::vector::search::cluster_source::ClusterSource;
 use crate::vector::search::prepared::{invalid_query, QuantizedQueryCtx, VectorQuery};
 use crate::vector::search::scan::bound::{
-    ByGroup, Candidate as ScanCandidate, ExactMerge, GroupKey, PruningBound, TopK,
+    ByGroup, Candidate as ScanCandidate, Duplicates, ExactMerge, GroupKey, PruningBound, TopK,
 };
 use crate::vector::search::scan::heap::TieBreakHits;
 use crate::vector::search::scan::keys::{check_distinct_field, GroupKeys, NoKeys, RowKeys};
@@ -33,7 +33,7 @@ use crate::vector::search::scan::{
 };
 use crate::vector::search::segment::plan::ScanInput;
 use crate::vector::search::source::controller::{
-    ProbeTermination, WorkBudget, WorkMeter, WorkUnits,
+    extension, widened, ProbeTermination, WorkBudget, WorkMeter, WorkUnits, DISTINCT_STRETCH_CAP,
 };
 use crate::vector::search::source::matches::MatchClusters;
 use crate::vector::search::source::router::RouterClusters;
@@ -866,6 +866,40 @@ where
     Ok(())
 }
 
+/// The extra work a distinct global search earns after a pass, as [`extension`] allows from the
+/// duplicate ratio over every scan, or `None`.
+///
+/// None after a pass the rate stop ended (`stopped` also covers a ranking that ran out over every
+/// cluster), after two rounds, or for a second round once `top_n` groups are held. The grant keeps
+/// the budget within [`DISTINCT_STRETCH_CAP`] times `base`.
+fn global_extension<T, K, C, G>(
+    scans: &[Option<SegmentScan<'_, T, K, C, G>>],
+    topk: &TopK<G::By>,
+    top_n: usize,
+    meter: &WorkMeter,
+    base: WorkUnits,
+    stopped: bool,
+    rounds: usize,
+) -> Option<WorkUnits>
+where
+    T: VectorElement,
+    K: SegmentSortKeyComputer,
+    C: Comparator<K::SegmentSortKey>,
+    G: RowKeys,
+{
+    if !G::DISTINCT || stopped || rounds >= 2 || (rounds > 0 && topk.len() >= top_n) {
+        return None;
+    }
+    let mut duplicates = Duplicates::default();
+    for scan in scans.iter().flatten() {
+        duplicates += scan.duplicates();
+    }
+    let room = base.get() * DISTINCT_STRETCH_CAP - meter.budget().total.get();
+    extension(base, topk.len(), top_n, duplicates.ratio())
+        .map(|extra| WorkUnits::new(extra.get().min(room)))
+        .filter(|extra| extra.get() > 0.0)
+}
+
 /// Searches multiple segments with a shared cluster order, work budget, and top-k score threshold.
 /// Returns each segment's hits, their groups and statistics so the collector can combine the
 /// results. Rows take their slot identity from `open_keys(i)` for segment `i`; `collector_topk`
@@ -1147,16 +1181,27 @@ where
             result?;
         }
     }
+    let base = meter.budget().total;
+    let mut extensions = (0, WorkUnits::ZERO);
     // Shortlist filtering can reject every candidate in the initial routing window. Complete
     // each window's filtering and exact scoring before deciding whether more clusters are needed.
     loop {
         for (i, candidate) in candidates.drain(..) {
-            // Larger routing windows include previously ranked clusters; score each only once.
-            if late_filter && !visited.insert((i, candidate.node)) {
+            // Larger routing windows include previously ranked clusters; score each only once. A
+            // distinct search widens after the budget is spent, so it marks a cluster once opened.
+            let seen = if G::DISTINCT {
+                visited.contains(&(i, candidate.node))
+            } else {
+                late_filter && !visited.insert((i, candidate.node))
+            };
+            if seen {
                 continue;
             }
             if meter.exhausted() || recall_reached {
                 break;
+            }
+            if G::DISTINCT {
+                visited.insert((i, candidate.node));
             }
             let Some(GlobalSource::Router(source)) = &mut sources[i] else {
                 unreachable!()
@@ -1226,12 +1271,22 @@ where
             .filter_map(|r| r.index())
             .map(|i| i.num_clusters())
             .sum();
-        if !late_filter || meter.exhausted() || topk.kth_lower().is_some() || window >= clusters {
-            break;
+        if late_filter && !meter.exhausted() && topk.kth_lower().is_none() && window < clusters {
+            // The filtered top-k is still underfilled. Widen the routing window while preserving
+            // accepted hits and the work already charged to the shared search budget.
+            window = window.saturating_mul(2).min(clusters);
+        } else {
+            let stopped = recall_reached || (window >= clusters && !meter.exhausted());
+            let Some(extra) =
+                global_extension(&scans, &topk, top_n, &meter, base, stopped, extensions.0)
+            else {
+                break;
+            };
+            let before = meter.budget().total;
+            meter.extend(extra);
+            extensions = (extensions.0 + 1, extensions.1 + extra);
+            window = widened(window, before, meter.budget().total, clusters);
         }
-        // The filtered top-k is still underfilled. Widen the routing window while preserving
-        // accepted hits and the work already charged to the shared search budget.
-        window = window.saturating_mul(2).min(clusters);
         let routers: Vec<_> = vectors
             .iter()
             .enumerate()
@@ -1260,6 +1315,17 @@ where
             on_segment,
         );
         candidates = ranking.clusters;
+    }
+    // The extension is the search's: the first routed scan reports it.
+    if extensions.0 > 0 {
+        let first = scans.iter_mut().zip(&sources).find_map(|(scan, source)| {
+            matches!(source, Some(GlobalSource::Router(_)))
+                .then_some(scan.as_mut())
+                .flatten()
+        });
+        if let Some(scan) = first {
+            scan.record_extension(extensions.0, extensions.1);
+        }
     }
     for (i, ((scan, source), report)) in scans.into_iter().zip(sources).zip(reports).enumerate() {
         let Some(source) = source else {
@@ -1364,8 +1430,10 @@ mod ivf_e2e_tests {
     use crate::vector::distance::l2_squared_bytes;
     use crate::vector::params::{LocatedPath, ProbeParams};
     use crate::vector::stats::AccessPath;
-    use crate::vector::test_support::{FixtureSpec, Layout};
-    use crate::vector::tests::{exhaustive_params, ground_truth, Grid2DClusterer, TestVectorIndex};
+    use crate::vector::test_support::{Fixture, FixtureSpec, Layout};
+    use crate::vector::tests::{
+        exhaustive_params, ground_truth, routed_exhaustive_params, Grid2DClusterer, TestVectorIndex,
+    };
     use crate::vector::{
         AdaptiveProbeParams, Candidate, ClusterRef, PostFilterStage, ProbeTermination, RouterKind,
         TopClustersBySimilarityCollector, VectorFilterStrategy, VectorSearchBudget, VectorStage,
@@ -1630,6 +1698,130 @@ mod ivf_e2e_tests {
                     "{metric:?} {layout}: keys never repeat near the query"
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// A fixture of 16 clusters, 100 docs each, whose docs come in groups of 10 chunks, every
+    /// chunk of a group in one cluster, and a query at cluster 2's centroid.
+    fn chunked(schedule: &[u8]) -> Result<(Fixture, Vec<f32>)> {
+        let fixture = FixtureSpec::clustered(Metric::L2, 64, 16, 1600)
+            .schedule(schedule)
+            .groups(|i| Some(((i % 16) * 1000 + i / 16 / 10) as u64))
+            .build()?;
+        let mut query = vec![0.0; 64];
+        query[2] = 1.0;
+        Ok((fixture, query))
+    }
+
+    /// The fruits of a distinct search for `k` groups by the `group` key, per segment and then
+    /// through the global loop.
+    fn distinct_fruits(
+        fixture: &Fixture,
+        query: &[f32],
+        k: usize,
+        params: ProbeParams,
+    ) -> Result<[VectorSimilarityFruit; 2]> {
+        let searcher = fixture.index.reader()?.searcher();
+        let key = fixture.index.schema().get_field("group")?;
+        let collector = || {
+            TopDocs::with_limit(k)
+                .order_by_similarity(fixture.field, query.to_vec())
+                .distinct_by(key)
+                .with_probe_params(params.clone())
+                .build_for_searcher(&searcher, &AllQuery)
+        };
+        let per_segment = searcher.search(&AllQuery, &collector()?)?;
+        let readers: Vec<_> = searcher
+            .segment_readers()
+            .iter()
+            .enumerate()
+            .map(|(ord, reader)| VectorSegment::from((ord as u32, reader)))
+            .collect();
+        let collector = collector()?;
+        let weight = fixture.weight(&AllQuery)?;
+        let global = collector.merge_fruits(collector.collect_segments(
+            weight.as_ref(),
+            &readers,
+            |_| {},
+        )?)?;
+        Ok([per_segment, global])
+    }
+
+    /// The extension rounds and extra work of a search.
+    fn extension_of(fruit: &VectorSimilarityFruit) -> (usize, f64) {
+        fruit.stats.iter().fold((0, 0.0), |(rounds, extra), s| {
+            (rounds + s.distinct_rounds, extra + s.distinct_extra_work)
+        })
+    }
+
+    /// A budget that ends a pass in one cluster, short of `k` groups, is extended until the
+    /// search holds `k` groups, within ten budgets.
+    #[test]
+    fn distinct_extension_reaches_k() -> Result<()> {
+        for schedule in [&[][..], &[1, 1]] {
+            let (fixture, query) = chunked(schedule)?;
+            let params = ProbeParams {
+                max_probe: 1,
+                ..routed_exhaustive_params(16)
+            };
+            for fruit in distinct_fruits(&fixture, &query, 15, params)? {
+                assert_eq!(fruit.results.len(), 15, "{schedule:?}");
+                let (rounds, extra) = extension_of(&fruit);
+                assert!((1..=2).contains(&rounds), "{schedule:?} rounds={rounds}");
+                // The first budget is `max_probe`, one work unit.
+                assert!((1.0..=9.0).contains(&extra), "{schedule:?}: extra={extra}");
+                let dup: usize = fruit.stats.iter().map(|s| s.distinct_dup).sum();
+                assert!(dup > 0, "{schedule:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Keys that never repeat leave the ratio at one, so a full pass earns nothing.
+    #[test]
+    fn distinct_extension_unique_keys_grant_nothing() -> Result<()> {
+        let fixture = FixtureSpec::clustered(Metric::L2, 64, 16, 1600)
+            .groups(|i| Some(i as u64))
+            .build()?;
+        let mut query = vec![0.0; 64];
+        query[2] = 1.0;
+        let params = ProbeParams {
+            max_probe: 1,
+            ..routed_exhaustive_params(16)
+        };
+        for fruit in distinct_fruits(&fixture, &query, 5, params)? {
+            assert_eq!(fruit.results.len(), 5);
+            assert_eq!(extension_of(&fruit).0, 0);
+            let dup: usize = fruit.stats.iter().map(|s| s.distinct_dup).sum();
+            assert_eq!(dup, 0);
+        }
+        Ok(())
+    }
+
+    /// A pass the rate stop ends is not extended; the same pass ended by the budget is.
+    #[test]
+    fn distinct_rate_stop_does_not_extend() -> Result<()> {
+        let (fixture, query) = chunked(&[1, 1])?;
+        let budget = ProbeParams {
+            max_probe: 3,
+            ..routed_exhaustive_params(16)
+        };
+        for fruit in distinct_fruits(&fixture, &query, 5, budget.clone())? {
+            assert!(extension_of(&fruit).0 > 0, "the budget's stop extends");
+        }
+        let rate = ProbeParams {
+            adaptive_probing: Some(AdaptiveProbeParams {
+                admission_fraction: 1.0,
+            }),
+            ..budget
+        };
+        for fruit in distinct_fruits(&fixture, &query, 5, rate)? {
+            assert!(fruit
+                .stats
+                .iter()
+                .any(|s| s.termination == ProbeTermination::QuantizedRecall));
+            assert_eq!(extension_of(&fruit).0, 0);
         }
         Ok(())
     }

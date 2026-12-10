@@ -20,7 +20,7 @@ use std::ops::Range;
 
 use common::BitSet;
 
-use self::bound::{Candidate, GroupKey, PruningBound, TopK, Unique};
+use self::bound::{Candidate, Duplicates, GroupKey, PruningBound, TopK, Unique};
 use self::columns::{Columns, QuantizedCandidates};
 use self::estimate::{combine_initial, combine_refine, CombineCtx};
 use self::exact::ExactScorer;
@@ -44,7 +44,7 @@ use crate::vector::router::candidate::Candidate as RankedCandidate;
 use crate::vector::search::cluster_source::{ClusterRows, ClusterSource};
 use crate::vector::search::interval::{Estimate, Threshold, UpperEndpoint};
 use crate::vector::search::prepared::{QuantizedQueryCtx, ScoringQuery};
-use crate::vector::search::source::controller::WorkMeter;
+use crate::vector::search::source::controller::{WorkMeter, WorkUnits};
 use crate::vector::storage::centroids::ClusterIndex;
 use crate::vector::storage::quantized::{
     QuantizedClusterReader, QuantizedFieldReader, ReadScratch,
@@ -422,7 +422,7 @@ impl<'a, U: Unique> QuantizedState<'a, U> {
                 );
                 self.layer0_admission_pruned += rows.len() - at.len();
                 if !self.late_filter {
-                    bound.offer(self.candidates.entries(at, self.segment_ord));
+                    bound.admit(self.candidates.entries(at, self.segment_ord));
                 }
             }
             None => {
@@ -445,7 +445,7 @@ impl<'a, U: Unique> QuantizedState<'a, U> {
                     );
                 }
                 if !self.late_filter {
-                    bound.offer(self.candidates.entries(at, self.segment_ord));
+                    bound.admit(self.candidates.entries(at, self.segment_ord));
                 }
             }
         }
@@ -533,7 +533,7 @@ impl<'a, U: Unique> QuantizedState<'a, U> {
         );
         self.layer0_admission_pruned += unseen.len() - at.len();
         if !self.late_filter {
-            bound.offer(self.candidates.entries(at, self.segment_ord));
+            bound.admit(self.candidates.entries(at, self.segment_ord));
         }
         #[cfg(test)]
         {
@@ -916,6 +916,7 @@ where
             if state.late_filter {
                 state.exact = None;
             }
+            self.exact.shortlist_admitted = !state.late_filter;
         }
         self.late_filter = filter;
         self
@@ -927,6 +928,34 @@ where
 
     pub(crate) fn swap_topk(&mut self, top: &mut TopK<G::By>) {
         self.bound.swap_topk(top);
+    }
+
+    // --- Distinct extension ---
+
+    /// The first offers this scan's bound counted.
+    pub(crate) fn duplicates(&self) -> Duplicates {
+        self.bound.duplicates()
+    }
+
+    /// The hits the scan returns.
+    pub(crate) fn top_n(&self) -> usize {
+        self.top_n
+    }
+
+    /// Slots the bound holds: groups under a distinct scan.
+    pub(crate) fn slots(&self) -> usize {
+        self.bound.len()
+    }
+
+    /// Whether the rate stop ended a pass of this scan.
+    pub(crate) fn rate_stopped(&self) -> bool {
+        self.report.recall_reached
+    }
+
+    /// Records `rounds` extension rounds granted `extra` work units in all.
+    pub(crate) fn record_extension(&mut self, rounds: usize, extra: WorkUnits) {
+        self.report.distinct.rounds += rounds;
+        self.report.distinct.extra_work += extra.get();
     }
 
     /// Scores one segment: shortlists each cluster `source` supplies, narrows the shortlist one
@@ -1421,7 +1450,8 @@ where
     }
 
     /// Scores the last boundary's survivors exactly, one block at a time in cluster order, after
-    /// dropping each block's candidates the pruning threshold has risen past.
+    /// dropping each block's candidates the pruning threshold has risen past. Each block leaves the
+    /// shortlist once scored, so a later pass over more clusters starts from an empty one.
     pub(crate) fn score_shortlist(&mut self) -> crate::Result<()> {
         let Some(state) = &mut self.quantized else {
             return Ok(());
@@ -1438,6 +1468,7 @@ where
                     &mut self.keys,
                 )?;
             }
+            state.candidates.retire(b);
         }
         Ok(())
     }
@@ -1451,9 +1482,15 @@ where
         let mut report = self.report;
         report.cross_bound_publishes = self.bound.publishes;
         report.replication_dropped = self.replication_dropped;
+        let keys = self.keys.report();
+        let duplicates = self.bound.duplicates();
         report.distinct = DistinctReport {
             groups: self.exact.groups(),
-            ..self.keys.report()
+            key_reads: keys.key_reads,
+            term_decodes: keys.term_decodes,
+            new: duplicates.new,
+            dup: duplicates.dup,
+            ..report.distinct
         };
         if let Some(state) = &self.quantized {
             report.centroid_reads = state.centroid_reads;

@@ -12,8 +12,9 @@ use crate::schema::{Field, FieldType, Schema};
 use crate::vector::search::scan::bound::{ByGroup, ByRow, GroupKey, Unique};
 use crate::{DocId, SegmentReader, TantivyError};
 
-/// What a distinct search held and what its key reads cost; zero without a distinct key.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What a distinct search held, what its key reads cost and how far its probe was extended; zero
+/// without a distinct key.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct DistinctReport {
     /// Groups among the segment's hits.
     pub(crate) groups: usize,
@@ -21,6 +22,14 @@ pub(crate) struct DistinctReport {
     pub(crate) key_reads: usize,
     /// Dictionary terms decoded and hashed into a key.
     pub(crate) term_decodes: usize,
+    /// First offers past the reject whose key took a slot.
+    pub(crate) new: usize,
+    /// First offers past the reject whose key was already held.
+    pub(crate) dup: usize,
+    /// Extension rounds run after the probe's own pass.
+    pub(crate) rounds: usize,
+    /// Work units the extension rounds were granted.
+    pub(crate) extra_work: f64,
 }
 
 /// How a scan finds the slot identity of its rows.

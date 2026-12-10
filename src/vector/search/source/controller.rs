@@ -11,6 +11,10 @@ const ADAPTIVE_PATIENCE_START_WORK: f64 = 500.0;
 const ADAPTIVE_PATIENCE_END_WORK: f64 = 2000.0;
 const ADAPTIVE_PATIENCE_MAX_FRACTION: f64 = 0.05;
 
+/// Policy: the most a distinct search stretches its work budget, as a multiple of the budget. An
+/// extension grants at most `DISTINCT_STRETCH_CAP - 1` budgets on top of the first.
+pub(crate) const DISTINCT_STRETCH_CAP: f64 = 10.0;
+
 /// Actual routed work charged by all participants in one query. Located scans are separate.
 pub trait SharedVectorWork: Send + Sync {
     /// Adds finite, nonnegative work. Implementations must not lose concurrent charges.
@@ -186,6 +190,11 @@ impl WorkMeter {
         self.charged.get() - self.last_active_work.get() >= fraction * budget
     }
 
+    /// Raises the budget by `extra` work units.
+    pub(crate) fn extend(&mut self, extra: WorkUnits) {
+        self.budget.total += extra;
+    }
+
     /// The work charged so far.
     pub(crate) fn charged(&self) -> WorkUnits {
         self.charged
@@ -194,6 +203,45 @@ impl WorkMeter {
     pub(crate) fn budget(&self) -> WorkBudget {
         self.budget
     }
+}
+
+// --- Distinct extension ---
+
+/// The extra work a distinct pass earns once it ends on the budget or an exhausted ranking, or
+/// `None`.
+///
+/// A share `ratio` of the first offers brought a key, so `budget` reached about `ratio` of the
+/// groups the same work finds without duplicates: the stretch is `1 / ratio`, capped at
+/// [`DISTINCT_STRETCH_CAP`]. A pass short of `k` groups earns at least one more `budget`; a full
+/// one earns the stretch only when it is at least one work unit.
+pub(crate) fn extension(
+    budget: WorkUnits,
+    groups: usize,
+    k: usize,
+    ratio: f64,
+) -> Option<WorkUnits> {
+    let stretch = (1.0 / ratio).min(DISTINCT_STRETCH_CAP);
+    let extra = budget * (stretch - 1.0);
+    if groups < k {
+        Some(WorkUnits::new(extra.get().max(budget.get())))
+    } else {
+        (extra.get() >= 1.0).then_some(extra)
+    }
+}
+
+/// The routing window for a budget raised from `before` to `after`: scaled with the budget and at
+/// least doubled, at most `clusters`.
+pub(crate) fn widened(
+    window: usize,
+    before: WorkUnits,
+    after: WorkUnits,
+    clusters: usize,
+) -> usize {
+    let scaled = (window as f64 * after.get() / before.get().max(f64::MIN_POSITIVE)).ceil();
+    window
+        .saturating_mul(2)
+        .max(scaled.min(clusters as f64) as usize)
+        .min(clusters)
 }
 
 // --- Controller ---
@@ -227,6 +275,11 @@ impl ProbeController {
         true
     }
 
+    /// Starts another round of the probe loop; its stop is the one reported.
+    pub(in crate::vector) fn resume(&mut self) {
+        self.termination = ProbeTermination::Exhausted;
+    }
+
     /// How the probe loop ended and what `meter` charged.
     pub(crate) fn finish(&self, meter: &WorkMeter) -> ProbeOutcome {
         // A stacked ranking sized to the budget can run out as the budget is spent, short of the
@@ -258,6 +311,37 @@ pub(crate) struct ProbeOutcome {
 #[cfg(test)]
 mod shared_work_tests {
     use super::*;
+
+    /// The stretch is `1 / ratio` capped at ten budgets; a pass short of `k` earns at least one
+    /// budget, a full one only a stretch of at least one work unit.
+    #[test]
+    fn extension_follows_the_duplicate_ratio() {
+        let budget = WorkUnits::new(4.0);
+        let grant = |groups, ratio| extension(budget, groups, 10, ratio).map(WorkUnits::get);
+        assert_eq!(grant(10, 1.0), None, "no duplicates, full: nothing");
+        assert_eq!(grant(3, 1.0), Some(4.0), "short of k: one budget");
+        assert_eq!(grant(10, 0.5), Some(4.0));
+        assert_eq!(grant(10, 0.25), Some(12.0));
+        assert_eq!(grant(10, 0.01), Some(36.0), "capped at ten budgets in all");
+        assert_eq!(grant(3, 0.01), Some(36.0));
+        assert_eq!(grant(10, 0.9), None, "below one work unit");
+        assert_eq!(grant(10, 0.75), Some(4.0 / 0.75 - 4.0));
+        let small = WorkUnits::new(2.0);
+        assert_eq!(
+            extension(small, 10, 10, 0.75).map(WorkUnits::get),
+            None,
+            "below one unit"
+        );
+    }
+
+    /// A widened window scales with the budget, at least doubles, and stops at every cluster.
+    #[test]
+    fn widened_window_scales_with_the_budget() {
+        let (one, five) = (WorkUnits::new(1.0), WorkUnits::new(5.0));
+        assert_eq!(widened(4, one, five, 100), 20);
+        assert_eq!(widened(4, one, WorkUnits::new(1.5), 100), 8);
+        assert_eq!(widened(40, one, five, 100), 100);
+    }
 
     #[test]
     fn adaptive_patience_uses_work_and_resets_on_activity() {

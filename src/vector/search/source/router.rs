@@ -10,7 +10,7 @@ use crate::vector::router::candidate::Candidate;
 use crate::vector::router::{RouterIter, RouterMetrics};
 use crate::vector::search::cluster_source::{ClusterRows, ClusterSource};
 use crate::vector::search::source::controller::{
-    ProbeController, ProbeOutcome, SharedVectorWork, WorkBudget, WorkMeter,
+    ProbeController, ProbeOutcome, SharedVectorWork, WorkBudget, WorkMeter, WorkUnits,
 };
 use crate::vector::storage::centroids::ClusterIndex;
 use crate::vector::storage::reader::VectorIndexReader;
@@ -105,6 +105,18 @@ impl<'a> RouterClusters<'a> {
 
     pub(crate) fn exhausted(&self) -> bool {
         self.meter.exhausted()
+    }
+
+    /// The work budget the probe runs against.
+    pub(crate) fn budget(&self) -> WorkUnits {
+        self.meter.budget().total
+    }
+
+    /// Raises the budget by `extra` for another round over a widened ranking; clusters already
+    /// opened stay skipped.
+    pub(crate) fn extend(&mut self, extra: WorkUnits) {
+        self.meter.extend(extra);
+        self.controller.resume();
     }
 
     /// Prepares this segment for a global search across multiple segments.

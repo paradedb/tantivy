@@ -370,10 +370,26 @@ pub struct ProbeStats {
     /// Text or bytes keys decoded from the term dictionary and hashed.
     #[serde(skip_serializing_if = "is_zero")]
     pub distinct_term_decodes: usize,
+    /// First offers to the bound whose key took a slot.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub distinct_new: usize,
+    /// First offers to the bound whose key was already held.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub distinct_dup: usize,
+    /// Extension rounds the probe ran after its own pass.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub distinct_rounds: usize,
+    /// Work units the extension rounds were granted.
+    #[serde(skip_serializing_if = "is_zero_work")]
+    pub distinct_extra_work: f64,
 }
 
-fn is_zero(value: &usize) -> bool {
-    *value == 0
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+fn is_zero_work(value: &f64) -> bool {
+    *value == 0.0
 }
 
 // --- Segment report ---
@@ -504,6 +520,10 @@ impl ProbeStats {
         self.distinct_groups = report.groups;
         self.distinct_key_reads = report.key_reads;
         self.distinct_term_decodes = report.term_decodes;
+        self.distinct_new = report.new;
+        self.distinct_dup = report.dup;
+        self.distinct_rounds = report.rounds;
+        self.distinct_extra_work = report.extra_work;
     }
 
     fn record_routed(&mut self, report: RouterReport) {
@@ -838,6 +858,10 @@ impl ProbeStats {
             distinct_groups,
             distinct_key_reads,
             distinct_term_decodes,
+            distinct_new,
+            distinct_dup,
+            distinct_rounds,
+            distinct_extra_work,
         } = later;
         if self.kind != SegmentScanKind::Ivf {
             self.kind = kind;
@@ -891,6 +915,10 @@ impl ProbeStats {
         self.distinct_groups = self.distinct_groups.max(distinct_groups);
         self.distinct_key_reads.absorb(distinct_key_reads);
         self.distinct_term_decodes.absorb(distinct_term_decodes);
+        self.distinct_new.absorb(distinct_new);
+        self.distinct_dup.absorb(distinct_dup);
+        self.distinct_rounds.absorb(distinct_rounds);
+        self.distinct_extra_work.absorb(distinct_extra_work);
     }
 }
 
@@ -931,6 +959,20 @@ pub struct ProbeSummary {
     time_full_precision_fetch_ns: u64,
     time_full_precision_score_ns: u64,
     time_flat_scan_ns: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    distinct_groups: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    distinct_key_reads: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    distinct_term_decodes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    distinct_new: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    distinct_dup: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    distinct_rounds: u64,
+    #[serde(default, skip_serializing_if = "is_zero_work")]
+    distinct_extra_work: f64,
 }
 
 /// A summed counter's value.
@@ -965,6 +1007,7 @@ const ROWS_VISITED: &str = "Rows Visited";
 const ACCESS: &str = "Access";
 const WORK: &str = "Work";
 const TIME: &str = "Time";
+const DISTINCT: &str = "Distinct";
 const QUANTIZED_LAYER: &str = "quantized_layer_";
 
 fn count(value: usize) -> u64 {
@@ -976,7 +1019,7 @@ impl ProbeSummary {
     pub const ROWS_SCORED: &'static str = ROWS_SCORED;
 
     /// Every group [`ProbeSummary::fields`] uses, in display order.
-    pub const GROUPS: [&'static str; 8] = [
+    pub const GROUPS: [&'static str; 9] = [
         SEGMENTS,
         CLUSTERS,
         STOP,
@@ -985,6 +1028,7 @@ impl ProbeSummary {
         ACCESS,
         WORK,
         TIME,
+        DISTINCT,
     ];
 
     /// Adds one segment's final stats. A segment is added once.
@@ -1040,6 +1084,24 @@ impl ProbeSummary {
         self.time_routing_ns += stats.routing_ns;
         self.time_full_precision_fetch_ns += stats.exact_fetch_ns;
         self.time_full_precision_score_ns += stats.exact_score_ns;
+        self.distinct_groups += count(stats.distinct_groups);
+        self.distinct_key_reads += count(stats.distinct_key_reads);
+        self.distinct_term_decodes += count(stats.distinct_term_decodes);
+        self.distinct_new += count(stats.distinct_new);
+        self.distinct_dup += count(stats.distinct_dup);
+        self.distinct_rounds += count(stats.distinct_rounds);
+        self.distinct_extra_work += stats.distinct_extra_work;
+    }
+
+    /// Whether any segment searched with a distinct key.
+    fn distinct(&self) -> bool {
+        self.distinct_groups
+            + self.distinct_key_reads
+            + self.distinct_new
+            + self.distinct_dup
+            + self.distinct_rounds
+            > 0
+            || self.distinct_extra_work > 0.0
     }
 
     /// Adds a summary of other segments.
@@ -1062,7 +1124,8 @@ impl ProbeSummary {
         self.segments_ivf + self.segments_flat + self.segments_empty == 0
     }
 
-    /// Every counter with its group and name, in display order.
+    /// Every counter with its group and name, in display order. The distinct counters are listed
+    /// only for a distinct search.
     pub fn fields(&self) -> Vec<ProbeField> {
         let field = |group, name: &str, value, detail| ProbeField {
             group,
@@ -1195,6 +1258,42 @@ impl ProbeSummary {
                 true,
             ),
         ]);
+        if self.distinct() {
+            fields.extend([
+                field(
+                    DISTINCT,
+                    "groups",
+                    ProbeValue::Count(self.distinct_groups),
+                    false,
+                ),
+                field(DISTINCT, "new", ProbeValue::Count(self.distinct_new), false),
+                field(DISTINCT, "dup", ProbeValue::Count(self.distinct_dup), false),
+                field(
+                    DISTINCT,
+                    "rounds",
+                    ProbeValue::Count(self.distinct_rounds),
+                    false,
+                ),
+                field(
+                    DISTINCT,
+                    "extra_work",
+                    ProbeValue::Work(self.distinct_extra_work),
+                    true,
+                ),
+                field(
+                    DISTINCT,
+                    "key_reads",
+                    ProbeValue::Count(self.distinct_key_reads),
+                    true,
+                ),
+                field(
+                    DISTINCT,
+                    "term_decodes",
+                    ProbeValue::Count(self.distinct_term_decodes),
+                    true,
+                ),
+            ]);
+        }
         fields
     }
 
@@ -1257,6 +1356,16 @@ impl ProbeSummary {
             (TIME, "full_precision_fetch") => &mut self.time_full_precision_fetch_ns,
             (TIME, "full_precision_score") => &mut self.time_full_precision_score_ns,
             (TIME, "flat_scan") => &mut self.time_flat_scan_ns,
+            (DISTINCT, "groups") => &mut self.distinct_groups,
+            (DISTINCT, "new") => &mut self.distinct_new,
+            (DISTINCT, "dup") => &mut self.distinct_dup,
+            (DISTINCT, "rounds") => &mut self.distinct_rounds,
+            (DISTINCT, "key_reads") => &mut self.distinct_key_reads,
+            (DISTINCT, "term_decodes") => &mut self.distinct_term_decodes,
+            (DISTINCT, "extra_work") => {
+                self.distinct_extra_work += work;
+                return;
+            }
             _ => return,
         };
         *target += count + nanos;
@@ -1775,7 +1884,53 @@ mod tests {
         let groups: Vec<_> = names.iter().map(|(group, ..)| *group).collect();
         assert!(ProbeSummary::GROUPS
             .iter()
+            .filter(|&&group| group != DISTINCT)
             .all(|group| groups.contains(group)));
+    }
+
+    /// A distinct search lists its counters in their own group, and they round-trip.
+    #[test]
+    fn distinct_fields_are_listed_for_a_distinct_search() {
+        let mut stats = flat(9);
+        stats.distinct_groups = 3;
+        stats.distinct_key_reads = 9;
+        stats.distinct_new = 3;
+        stats.distinct_dup = 6;
+        stats.distinct_rounds = 1;
+        stats.distinct_extra_work = 2.5;
+        let mut summary = ProbeSummary::default();
+        summary.add(&stats);
+        let distinct: Vec<_> = summary
+            .fields()
+            .into_iter()
+            .filter(|field| field.group == DISTINCT)
+            .map(|field| (field.name, field.value))
+            .collect();
+        assert_eq!(
+            distinct,
+            [
+                ("groups", ProbeValue::Count(3)),
+                ("new", ProbeValue::Count(3)),
+                ("dup", ProbeValue::Count(6)),
+                ("rounds", ProbeValue::Count(1)),
+                ("extra_work", ProbeValue::Work(2.5)),
+                ("key_reads", ProbeValue::Count(9)),
+                ("term_decodes", ProbeValue::Count(0)),
+            ]
+            .map(|(name, value)| (name.to_string(), value))
+        );
+        assert_eq!(ProbeSummary::from_fields(summary.fields()), summary);
+        assert!(!ProbeSummary::default()
+            .fields()
+            .iter()
+            .any(|field| field.group == DISTINCT));
+        let json = serde_json::to_string(&summary).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ProbeSummary>(&json).unwrap(),
+            summary
+        );
+        let ungrouped = serde_json::to_string(&ProbeSummary::default()).unwrap();
+        assert!(!ungrouped.contains("distinct"), "{ungrouped}");
     }
 
     /// A summary rebuilt from its fields equals the summary.
