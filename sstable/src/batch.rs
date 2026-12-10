@@ -126,50 +126,47 @@ fn gallop_lower_bound<K: AsRef<[u8]>>(keys: &[K], start: usize, target: &[u8]) -
     lo + 1 + slice.partition_point(|k| k.as_ref() < target)
 }
 
+/// Result of locating a key in the SSTable block index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocatedBlock {
+    /// Key sorts at or before this block's upper bound.
+    Block(u64),
+    /// Key sorts strictly after the dictionary's last indexed key.
+    PastEnd,
+}
+
+impl LocatedBlock {
+    fn from_located(block_id: Option<u64>) -> Self {
+        match block_id {
+            Some(id) => Self::Block(id),
+            None => Self::PastEnd,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingBlock {
     Unresolved,
-    Resolved(Option<u64>),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EndBlock {
-    Unbounded,
-    Inclusive(u64),
-}
-
-impl EndBlock {
-    fn from_located(block_id: Option<u64>) -> Self {
-        match block_id {
-            Some(id) => Self::Inclusive(id),
-            None => Self::Unbounded,
-        }
-    }
-
-    fn as_located(self) -> Option<u64> {
-        match self {
-            Self::Inclusive(id) => Some(id),
-            Self::Unbounded => None,
-        }
-    }
+    Resolved(LocatedBlock),
 }
 
 enum ScanMode {
     /// Lazily initialized on the first `next_with_ord` call.
     Uninit,
-    /// Sequential block streaming from `next_block_id` through `end_block`, using a two-pointer
-    /// galloping merge per block with zero per-key FST lookups. Used when all keys land in a
-    /// single block or when `sorted_keys` is dense relative to `dict.num_terms()`.
+    /// Sequential block streaming from `next_block_id` through `end_block` (or until the final
+    /// block when `end_block` is `LocatedBlock::PastEnd`), using a two-pointer galloping merge per
+    /// block with zero per-key FST lookups. Used when all keys land in a single block or when
+    /// `sorted_keys` is dense relative to `dict.num_terms()`.
     Sequential {
         next_block_id: u64,
-        end_block: EndBlock,
+        end_block: LocatedBlock,
     },
     /// Sparse FST-routed block scan with single-key early exit and whole-block draining.
     Indexed {
         pending_block: PendingBlock,
         /// Cached `locate_with_key` for `sorted_keys.last()` so the last key is never looked up
         /// twice.
-        last_key_block: EndBlock,
+        last_key_block: LocatedBlock,
         last_exhausted_block: Option<u64>,
     },
     /// Exhausted or errored (fused).
@@ -225,13 +222,14 @@ impl<'a, K: AsRef<[u8]>, TSSTable: SSTable> BatchedTermInfoIter<'a, K, TSSTable>
         }
     }
 
-    fn locate_key_at(&self, idx: usize, last_key_block: EndBlock) -> io::Result<Option<u64>> {
+    fn locate_key_at(&self, idx: usize, last_key_block: LocatedBlock) -> io::Result<LocatedBlock> {
         if idx + 1 == self.sorted_keys.len() {
-            return Ok(last_key_block.as_located());
+            return Ok(last_key_block);
         }
         self.dict
             .sstable_index
             .locate_with_key(self.sorted_keys.as_slice()[idx].as_ref())
+            .map(LocatedBlock::from_located)
     }
 
     /// Advances `self.input_cursor` past every remaining key that still maps to the
@@ -243,19 +241,20 @@ impl<'a, K: AsRef<[u8]>, TSSTable: SSTable> BatchedTermInfoIter<'a, K, TSSTable>
     fn skip_exhausted_block_gap(
         &mut self,
         exhausted_id: u64,
-        last_key_block: EndBlock,
+        last_key_block: LocatedBlock,
     ) -> io::Result<Option<u64>> {
-        if last_key_block == EndBlock::Inclusive(exhausted_id) {
+        let exhausted = LocatedBlock::Block(exhausted_id);
+        if last_key_block == exhausted {
             return Ok(None);
         }
         let len = self.sorted_keys.len();
-        // Invariant: `lo` maps to `Some(exhausted_id)`.
+        // Invariant: `lo` maps to `LocatedBlock::Block(exhausted_id)`.
         let mut lo = self.input_cursor;
         let mut step = 1usize;
         let (mut hi, mut hi_block) = loop {
             let probe = lo.saturating_add(step).min(len - 1);
             let block = self.locate_key_at(probe, last_key_block)?;
-            if block == Some(exhausted_id) {
+            if block == exhausted {
                 lo = probe;
                 if probe == len - 1 {
                     return Ok(None);
@@ -265,12 +264,12 @@ impl<'a, K: AsRef<[u8]>, TSSTable: SSTable> BatchedTermInfoIter<'a, K, TSSTable>
                 break (probe, block);
             }
         };
-        // Binary search invariant: `lo` maps to `Some(exhausted_id)`,
-        // `hi` maps to `hi_block != Some(exhausted_id)`.
+        // Binary search invariant: `lo` maps to `LocatedBlock::Block(exhausted_id)`,
+        // `hi` maps to `hi_block != LocatedBlock::Block(exhausted_id)`.
         while lo + 1 < hi {
             let mid = lo + (hi - lo) / 2;
             let block = self.locate_key_at(mid, last_key_block)?;
-            if block == Some(exhausted_id) {
+            if block == exhausted {
                 lo = mid;
             } else {
                 hi = mid;
@@ -278,7 +277,10 @@ impl<'a, K: AsRef<[u8]>, TSSTable: SSTable> BatchedTermInfoIter<'a, K, TSSTable>
             }
         }
         self.input_cursor = hi;
-        Ok(hi_block)
+        match hi_block {
+            LocatedBlock::Block(id) => Ok(Some(id)),
+            LocatedBlock::PastEnd => Ok(None),
+        }
     }
 
     fn open_active_block(&mut self, block_id: u64, block_addr: BlockAddr) -> io::Result<()> {
@@ -407,30 +409,31 @@ impl<'a, K: AsRef<[u8]>, TSSTable: SSTable> BatchedTermInfoIter<'a, K, TSSTable>
                                 return Some(Err(e));
                             }
                         };
-                    let last_located = match self
+                    let last_key_block = match self
                         .dict
                         .sstable_index
                         .locate_with_key(keys[keys.len() - 1].as_ref())
                     {
-                        Ok(block) => block,
+                        Ok(block) => LocatedBlock::from_located(block),
                         Err(e) => {
                             self.mode = ScanMode::Done;
                             return Some(Err(e));
                         }
                     };
-                    let end_block = EndBlock::from_located(last_located);
-                    let single_block = last_located == Some(first_block_id);
+                    let single_block = last_key_block == LocatedBlock::Block(first_block_id);
                     let dense =
                         (keys.len() as u64).saturating_mul(2) >= self.dict.num_terms() as u64;
                     if single_block || dense {
                         self.mode = ScanMode::Sequential {
                             next_block_id: first_block_id,
-                            end_block,
+                            end_block: last_key_block,
                         };
                     } else {
                         self.mode = ScanMode::Indexed {
-                            pending_block: PendingBlock::Resolved(Some(first_block_id)),
-                            last_key_block: end_block,
+                            pending_block: PendingBlock::Resolved(LocatedBlock::Block(
+                                first_block_id,
+                            )),
+                            last_key_block,
                             last_exhausted_block: None,
                         };
                     }
@@ -440,7 +443,7 @@ impl<'a, K: AsRef<[u8]>, TSSTable: SSTable> BatchedTermInfoIter<'a, K, TSSTable>
                     end_block,
                 } => {
                     let block_id = *next_block_id;
-                    if let EndBlock::Inclusive(end) = *end_block {
+                    if let LocatedBlock::Block(end) = *end_block {
                         if block_id > end {
                             self.mode = ScanMode::Done;
                             return None;
@@ -473,15 +476,15 @@ impl<'a, K: AsRef<[u8]>, TSSTable: SSTable> BatchedTermInfoIter<'a, K, TSSTable>
                     let last_exhausted = *last_exhausted_block;
 
                     let mut target_block_id = match pending {
-                        PendingBlock::Resolved(Some(id)) => id,
-                        PendingBlock::Resolved(None) => {
+                        PendingBlock::Resolved(LocatedBlock::Block(id)) => id,
+                        PendingBlock::Resolved(LocatedBlock::PastEnd) => {
                             self.mode = ScanMode::Done;
                             return None;
                         }
                         PendingBlock::Unresolved => {
                             match self.locate_key_at(self.input_cursor, last_key_block) {
-                                Ok(Some(id)) => id,
-                                Ok(None) => {
+                                Ok(LocatedBlock::Block(id)) => id,
+                                Ok(LocatedBlock::PastEnd) => {
                                     self.mode = ScanMode::Done;
                                     return None;
                                 }
@@ -527,7 +530,7 @@ impl<'a, K: AsRef<[u8]>, TSSTable: SSTable> BatchedTermInfoIter<'a, K, TSSTable>
                     let next_idx = self.input_cursor + 1;
                     let single_key = if next_idx >= self.sorted_keys.len() {
                         true
-                    } else if last_key_block == EndBlock::Inclusive(target_block_id) {
+                    } else if last_key_block == LocatedBlock::Block(target_block_id) {
                         // Every remaining key is bounded in `[target_block_id, target_block_id]`.
                         false
                     } else {
@@ -538,7 +541,7 @@ impl<'a, K: AsRef<[u8]>, TSSTable: SSTable> BatchedTermInfoIter<'a, K, TSSTable>
                                 return Some(Err(e));
                             }
                         };
-                        if next_block != Some(target_block_id) {
+                        if next_block != LocatedBlock::Block(target_block_id) {
                             if let ScanMode::Indexed { pending_block, .. } = &mut self.mode {
                                 *pending_block = PendingBlock::Resolved(next_block);
                             }
