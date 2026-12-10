@@ -226,8 +226,8 @@ struct QuantizedState<'a> {
     late_filter: bool,
     /// Rows admission pruning dropped.
     layer0_admission_pruned: usize,
-    /// The reader exact reads are priced through; `None` with the exact plan off.
-    exact: Option<&'a VectorIndexReader>,
+    reader: &'a VectorIndexReader,
+    exact_plan: bool,
     index: &'a ClusterIndex,
     segment_ord: SegmentOrdinal,
     /// Centroid rows read for clusters without a centroid score.
@@ -273,7 +273,8 @@ impl<'a> QuantizedState<'a> {
             layer0_scored: 0,
             late_filter: false,
             layer0_admission_pruned: 0,
-            exact: config.exact_plan.then_some(reader),
+            reader,
+            exact_plan: config.exact_plan,
             index,
             segment_ord,
             centroid_reads: 0,
@@ -313,7 +314,7 @@ impl<'a> QuantizedState<'a> {
             .cluster_in_block(selected.cluster)?;
         let costs = price(
             &cluster,
-            self.exact,
+            self.exact_plan.then_some(self.reader),
             selected,
             scratch,
             self.sparse_pricing(),
@@ -405,7 +406,10 @@ impl<'a> QuantizedState<'a> {
                 );
                 self.layer0_admission_pruned += rows.len() - at.len();
                 if !self.late_filter {
-                    bound.offer(self.candidates.entries(at, self.segment_ord));
+                    bound.offer_intervals(
+                        self.candidates.entries(at, self.segment_ord),
+                        self.reader,
+                    )?;
                 }
             }
             None => {
@@ -425,7 +429,10 @@ impl<'a> QuantizedState<'a> {
                     );
                 }
                 if !self.late_filter {
-                    bound.offer(self.candidates.entries(at, self.segment_ord));
+                    bound.offer_intervals(
+                        self.candidates.entries(at, self.segment_ord),
+                        self.reader,
+                    )?;
                 }
             }
         }
@@ -505,7 +512,7 @@ impl<'a> QuantizedState<'a> {
         );
         self.layer0_admission_pruned += unseen.len() - at.len();
         if !self.late_filter {
-            bound.offer(self.candidates.entries(at, self.segment_ord));
+            bound.offer_intervals(self.candidates.entries(at, self.segment_ord), self.reader)?;
         }
         #[cfg(test)]
         {
@@ -596,7 +603,12 @@ impl<'a> QuantizedState<'a> {
     }
 
     /// Records the candidates `layer` scored and prunes them at its boundary.
-    fn prune(&mut self, layer: usize, bound: &mut PruningBound, report: &mut ScanReport) {
+    fn prune(
+        &mut self,
+        layer: usize,
+        bound: &mut PruningBound,
+        report: &mut ScanReport,
+    ) -> crate::Result<()> {
         // Layer 0's kernel scores every admitted row; admission pruning drops rows before they
         // become candidates, so the scored count keeps its own counter.
         if layer == 0 {
@@ -620,7 +632,10 @@ impl<'a> QuantizedState<'a> {
         }
         let _boundary = enter_vector_stage(VectorStage::Boundary(layer as u8));
         if !self.late_filter {
-            bound.offer(self.candidates.live_candidates(self.segment_ord));
+            bound.offer_intervals(
+                self.candidates.live_candidates(self.segment_ord),
+                self.reader,
+            )?;
         }
         let kth = bound.shared_threshold();
         let segment_ord = self.segment_ord;
@@ -643,6 +658,7 @@ impl<'a> QuantizedState<'a> {
             .trace
             .boundary_rows
             .push(self.candidates.row_addresses());
+        Ok(())
     }
 }
 
@@ -835,6 +851,7 @@ where
                 segment_ord,
                 tie_break,
                 tie_comparator,
+                bound.group_keys().cloned(),
             ),
             bound,
             quantized,
@@ -866,7 +883,7 @@ where
         if let Some(state) = &mut self.quantized {
             state.late_filter = filter.is_some();
             if state.late_filter {
-                state.exact = None;
+                state.exact_plan = false;
             }
         }
         self.late_filter = filter;
@@ -926,7 +943,7 @@ where
     /// Prunes the shortlist at layer 0's boundary, then refines and prunes it with each later
     /// quantized layer. What survives is scored by [`Self::score_shortlist`].
     pub(crate) fn narrow_shortlist(&mut self) -> crate::Result<()> {
-        self.close_shortlist();
+        self.close_shortlist()?;
         if self.late_filter.is_some() {
             return self.filter_shortlist();
         }
@@ -1158,7 +1175,8 @@ where
                 let chunk_len = if threshold.is_some() {
                     MAX_SHORTLIST_FILTER_BATCH_SIZE
                 } else {
-                    let remaining = self.top_n.saturating_sub(self.bound.len());
+                    let filled = self.exact.group_count().unwrap_or_else(|| self.bound.len());
+                    let remaining = self.top_n.saturating_sub(filled);
                     remaining.clamp(MAX_SHORTLIST_FILTER_BATCH_SIZE, BLOCK_WINDOW as usize)
                 };
                 let end = (refined_offset + chunk_len).min(refined.len());
@@ -1200,12 +1218,12 @@ where
     }
 
     /// Orders the candidate blocks by cluster and prunes the shortlist at layer 0's boundary.
-    fn close_shortlist(&mut self) {
+    fn close_shortlist(&mut self) -> crate::Result<()> {
         let Some(state) = &mut self.quantized else {
-            return;
+            return Ok(());
         };
         state.candidates.order_by_cluster(&mut self.by_cluster);
-        state.prune(0, &mut self.bound, &mut self.report);
+        state.prune(0, &mut self.bound, &mut self.report)
     }
 
     /// The quantized layers after layer 0; none at full precision.
@@ -1345,8 +1363,7 @@ where
             }
         }
         drop(stage);
-        state.prune(layer, &mut self.bound, &mut self.report);
-        Ok(())
+        state.prune(layer, &mut self.bound, &mut self.report)
     }
 
     /// Scores the last boundary's survivors exactly, one block at a time in cluster order, after

@@ -13,6 +13,8 @@ pub(crate) mod source;
 
 use std::sync::{Arc, Mutex};
 
+use columnar::Column;
+
 use crate::collector::sort_key::{Comparator, NaturalComparator};
 use crate::collector::{
     AtomicSharedThreshold, SegmentSortKeyComputer, SharedThreshold, TopNComputer,
@@ -20,6 +22,7 @@ use crate::collector::{
 use crate::query::Weight;
 use crate::schema::Field;
 use crate::vector::filter::DocFilter;
+use crate::vector::maxsim::{group_column, GroupWinners};
 use crate::vector::params::ProbeParams;
 use crate::vector::router::global::GlobalRanking;
 use crate::vector::router::{RouterIter, RoutingParams};
@@ -63,6 +66,7 @@ pub(crate) struct SegmentSearcher<T: VectorElement> {
     /// Exact scores segments of this collector have finished. The scan seeds its TopK from them
     /// (partial k). `None` seeds nothing.
     pub(crate) collector_topk: Option<Arc<Mutex<TopK>>>,
+    pub(super) maxsim_field: Option<Field>,
     /// The threshold this scan publishes. Defaults to a process-local
     /// [`AtomicSharedThreshold`] until the collector installs its shared slot.
     pub(crate) shared_topk_threshold: Arc<dyn SharedThreshold<Score>>,
@@ -97,6 +101,7 @@ impl<T: VectorElement> SegmentSearcher<T> {
             ranked: Vec::new(),
             routing_metrics: RouterMetrics::Exact { visited_count: 0 },
             collector_topk: None,
+            maxsim_field: None,
             shared_work: None,
             shared_topk_threshold: Arc::new(AtomicSharedThreshold::default()),
             #[cfg(test)]
@@ -196,6 +201,12 @@ impl<T: VectorElement> SegmentSearcher<T> {
         self.segment.ordinal
     }
 
+    pub(super) fn group_column(&self) -> Result<Option<Column<u64>>> {
+        self.maxsim_field
+            .map(|field| group_column(&self.segment.reader, field))
+            .transpose()
+    }
+
     // --- Search ---
 
     /// Returns the segment's top vector matches and the probe statistics of a measured search.
@@ -287,7 +298,8 @@ impl<T: VectorElement> SegmentSearcher<T> {
             #[cfg(test)]
             admission_pruning_disabled: self.admission_pruning_disabled,
         };
-        let mut bound = PruningBound::new(top_n, Arc::clone(&self.shared_topk_threshold));
+        let mut bound = PruningBound::new(top_n, Arc::clone(&self.shared_topk_threshold))
+            .with_groups(self.group_column()?);
         if let Some(collector_topk) = &self.collector_topk {
             bound.seed(&collector_topk.lock().unwrap());
         }
@@ -394,8 +406,13 @@ impl<T: VectorElement> SegmentSearcher<T> {
         CTail: Comparator<K::SegmentSortKey>,
     {
         let init = enter_vector_stage(VectorStage::ScanInit);
-        let mut topn =
-            TopNComputer::new_with_comparator(top_n, (NaturalComparator, tie_comparator));
+        let mut maxsim = self
+            .group_column()?
+            .map(|keys| GroupWinners::new(keys, top_n));
+        let mut topn = TopNComputer::new_with_comparator(
+            if maxsim.is_some() { 0 } else { top_n },
+            (NaturalComparator, tie_comparator),
+        );
         let mut rows_read = 0usize;
         drop(init);
         let scan = enter_vector_stage(VectorStage::ExactScan);
@@ -410,13 +427,27 @@ impl<T: VectorElement> SegmentSearcher<T> {
             };
             rows_read += 1;
             let score = self.query.score_row(&vbytes).score();
-            if let Some(key) = tie_break_key(&topn, tie_break, score, doc) {
+            if let Some(groups) = &mut maxsim {
+                groups.offer(doc, score);
+            } else if let Some(key) = tie_break_key(&topn, tie_break, score, doc) {
                 topn.push(key, doc);
             }
         }
         drop(scan);
         let segment_ord = self.segment.ordinal;
         let _assembly = enter_vector_stage(VectorStage::ResultAssembly);
+        if let Some(groups) = maxsim {
+            PruningBound::new(0, Arc::clone(&self.shared_topk_threshold))
+                .publish_threshold(groups.cutoff());
+            let hits = groups
+                .hits()
+                .map(|(score, doc)| {
+                    let key = tie_break.segment_sort_key(doc, score);
+                    ((score, key), DocAddress::new(segment_ord, doc))
+                })
+                .collect();
+            return Ok((hits, rows_read));
+        }
         let hits = topn
             .into_sorted_vec()
             .into_iter()

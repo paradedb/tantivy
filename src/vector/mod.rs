@@ -95,6 +95,7 @@ mod collector;
 mod distance;
 mod element;
 mod filter;
+mod maxsim;
 mod params;
 pub(crate) mod quantization;
 mod rotation_plan;
@@ -120,13 +121,14 @@ pub(crate) mod test_support;
 pub(crate) mod tests;
 
 pub use collector::{
-    SegmentVectorFruit, TopDocsByVectorSimilarity, TopDocsByVectorSimilarityBuilder,
-    VectorSimilarityFruit,
+    MaxSim, MaxSimBuilder, MaxSimFruit, SegmentVectorFruit, TopDocsByVectorSimilarity,
+    TopDocsByVectorSimilarityBuilder, VectorSimilarityFruit,
 };
 pub use element::{Accumulator, VectorElement, ENTRY_ALIGN};
 pub use filter::{
     PostFilterStage, VectorFilterStrategy, MIN_POST_FILTER_MATCHES, MIN_SHORTLIST_FILTER_MATCHES,
 };
+pub use maxsim::MaxSimHit;
 pub use params::{
     AdaptiveProbeParams, LocatedPath, ProbeParams, Selectivity, DEFAULT_FIXED_PROBE_COST_ROWS,
 };

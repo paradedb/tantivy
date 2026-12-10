@@ -13,15 +13,19 @@
 //! drops a row only when its upper endpoint is strictly below the floor.
 
 use std::cmp::Ordering;
+use std::hash::Hash;
 use std::mem::swap;
 use std::sync::Arc;
 
+use columnar::Column;
 use rustc_hash::FxHashMap;
 
 use crate::collector::SharedThreshold;
+use crate::vector::maxsim::GroupCandidate;
+use crate::vector::storage::reader::VectorIndexReader;
 use crate::vector::write::RowAddress;
 use crate::vector::BlockAddress;
-use crate::{Score, SegmentOrdinal};
+use crate::{DocId, Result, Score, SegmentOrdinal};
 
 // --- Scores ---
 
@@ -103,19 +107,19 @@ pub(crate) struct ExactMerge {
 
 // --- Top-k ---
 
-/// The `k` best candidates by lower endpoint, keyed by [`RowAddress`].
+/// The `k` best candidates by lower endpoint, with at most one entry per key.
 ///
 /// Exact scores and quantized intervals share one indexed binary min-heap (`heap` + `pos`).
-/// `offer` / upsert replaces the same address in place so an exact cannot double-count with a
+/// Upsert replaces the same key in place so an exact cannot double-count with a
 /// leftover interval, while keeping the worst entry at `heap[0]` in `O(1)` and maintaining the
 /// heap in `O(log k)`. Once every entry is exact, [`TopK::kth_lower`] is the exact-only k-th.
 #[derive(Clone, Debug)]
-pub(crate) struct TopK {
+pub(crate) struct TopK<E: HeapEntry = Candidate> {
     k: usize,
     /// Binary min-heap ordered by [`worst_cmp`]; the worst candidate sits at index `0`.
-    heap: Vec<Candidate>,
-    /// Index of each stored [`RowAddress`] in `heap`.
-    pos: FxHashMap<RowAddress, usize>,
+    heap: Vec<E>,
+    /// Index of each stored key in `heap`.
+    pos: FxHashMap<E::Key, usize>,
     /// Number of entries in `heap` whose `bound.lower().is_nan()`. Only when `0` can an offer
     /// strictly below `heap[0]` be turned away before consulting `pos`.
     nan_count: usize,
@@ -131,16 +135,41 @@ fn debug_assert_exact_not_lowered(address: RowAddress, existing: &Bound, new_low
     );
 }
 
-/// Total order placing the worst candidate first: smallest lower endpoint, then smallest address.
-#[inline]
-fn worst_cmp(a: &Candidate, b: &Candidate) -> Ordering {
-    a.bound
-        .lower()
-        .total_cmp(&b.bound.lower())
-        .then_with(|| a.address.cmp(&b.address))
+pub(crate) trait HeapEntry: Copy {
+    type Key: Copy + Eq + Hash + Ord;
+
+    fn key(self) -> Self::Key;
+    fn candidate(self) -> Candidate;
+
+    fn worst_key_cmp(self, other: Self) -> Ordering;
 }
 
-impl TopK {
+impl HeapEntry for Candidate {
+    type Key = RowAddress;
+
+    fn key(self) -> RowAddress {
+        self.address
+    }
+
+    fn candidate(self) -> Candidate {
+        self
+    }
+
+    fn worst_key_cmp(self, other: Self) -> Ordering {
+        self.address.cmp(&other.address)
+    }
+}
+
+#[inline]
+fn worst_cmp<E: HeapEntry>(a: E, b: E) -> Ordering {
+    a.candidate()
+        .bound
+        .lower()
+        .total_cmp(&b.candidate().bound.lower())
+        .then_with(|| a.worst_key_cmp(b))
+}
+
+impl<E: HeapEntry> TopK<E> {
     pub(crate) fn new(k: usize) -> Self {
         Self {
             k,
@@ -160,15 +189,15 @@ impl TopK {
     }
 
     /// The entries currently held, for seeding another bound.
-    pub(crate) fn candidates(&self) -> impl Iterator<Item = Candidate> + '_ {
+    pub(crate) fn candidates(&self) -> impl Iterator<Item = E> + '_ {
         self.heap.iter().copied()
     }
 
-    /// Whether the map holds `address` with a lower endpoint at or above `floor`.
-    fn holds_at_or_above(&self, address: &RowAddress, floor: f32) -> bool {
+    /// Whether the map holds `key` with a lower endpoint at or above `floor`.
+    fn holds_at_or_above(&self, key: &E::Key, floor: f32) -> bool {
         self.pos
-            .get(address)
-            .is_some_and(|&idx| self.heap[idx].bound.lower() >= floor)
+            .get(key)
+            .is_some_and(|&idx| self.heap[idx].candidate().bound.lower() >= floor)
     }
 
     /// The worst lower endpoint once `k` candidates are in.
@@ -176,7 +205,7 @@ impl TopK {
         if self.k == 0 || self.heap.len() != self.k {
             return None;
         }
-        let lower = self.heap[0].bound.lower();
+        let lower = self.heap[0].candidate().bound.lower();
         lower.is_finite().then_some(lower)
     }
 
@@ -188,7 +217,7 @@ impl TopK {
         }
         self.heap
             .iter()
-            .map(|candidate| candidate.bound.estimate())
+            .map(|candidate| candidate.candidate().bound.estimate())
             .min_by(|a, b| a.total_cmp(b))
     }
 
@@ -198,40 +227,55 @@ impl TopK {
         let exact = self.kth_lower()?;
         self.heap
             .iter()
-            .all(|candidate| matches!(candidate.bound, Bound::Exact(_)))
+            .all(|candidate| matches!(candidate.candidate().bound, Bound::Exact(_)))
             .then_some(exact)
     }
 
-    /// Upserts `candidate` by [`RowAddress`]. A new address enters when the map has room or it
-    /// beats the current worst lower; an existing address keeps the better (higher) lower
-    /// endpoint. Exact scores and refinements should only raise a row's lower; a lower exact is a
-    /// bug. Interval re-offers after a layer refine may dip slightly, so those keep the better
-    /// lower without asserting.
-    pub(crate) fn upsert(&mut self, candidate: Candidate) {
+    /// Upserts an entry by key, keeping the better candidate for an existing key.
+    pub(crate) fn upsert(&mut self, entry: E) {
+        self.upsert_with_replacement(entry, |_| {});
+    }
+
+    fn upsert_with_replacement(&mut self, entry: E, accepted: impl FnOnce(Option<E>)) {
         if self.k == 0 {
             return;
         }
-        let Candidate { address, bound } = candidate;
+        let key = entry.key();
+        let Candidate { address, bound } = entry.candidate();
         // An offer strictly below a full heap's worst entry changes nothing: a new address cannot
         // beat the worst, and an address already in the heap sits at or above it, so it keeps its
         // better lower. Turned away before `pos` is searched.
         if self.heap.len() == self.k
             && self.nan_count == 0
-            && bound.lower() < self.heap[0].bound.lower()
+            && bound.lower() < self.heap[0].candidate().bound.lower()
         {
             // Debug builds still check the entry the offer would have lowered.
             #[cfg(debug_assertions)]
-            if let Some(&idx) = self.pos.get(&address) {
-                debug_assert_exact_not_lowered(address, &self.heap[idx].bound, bound.lower());
+            if let Some(&idx) = self.pos.get(&key) {
+                let existing = self.heap[idx].candidate();
+                if existing.address == address {
+                    debug_assert_exact_not_lowered(address, &existing.bound, bound.lower());
+                }
             }
             return;
         }
-        if let Some(&idx) = self.pos.get(&address) {
-            let existing = self.heap[idx].bound;
+        if let Some(&idx) = self.pos.get(&key) {
+            let previous = self.heap[idx];
+            let existing = previous.candidate();
             let new_lower = bound.lower();
-            let old_lower = existing.lower();
+            let old_lower = existing.bound.lower();
             if new_lower < old_lower {
-                debug_assert_exact_not_lowered(address, &existing, new_lower);
+                if existing.address == address {
+                    debug_assert_exact_not_lowered(address, &existing.bound, new_lower);
+                }
+                return;
+            }
+            if address != existing.address
+                && new_lower
+                    .total_cmp(&old_lower)
+                    .then_with(|| existing.address.cmp(&address))
+                    .is_lt()
+            {
                 return;
             }
             if old_lower.is_nan() != new_lower.is_nan() {
@@ -241,12 +285,13 @@ impl TopK {
                     self.nan_count -= 1;
                 }
             }
-            self.heap[idx].bound = bound;
+            self.heap[idx] = entry;
             match new_lower.total_cmp(&old_lower) {
                 Ordering::Greater => self.sift_down(idx),
                 Ordering::Less => self.sift_up(idx),
                 Ordering::Equal => {}
             }
+            accepted(Some(previous));
             return;
         }
         if self.heap.len() < self.k {
@@ -254,31 +299,30 @@ impl TopK {
             if bound.lower().is_nan() {
                 self.nan_count += 1;
             }
-            self.heap.push(candidate);
-            self.pos.insert(address, idx);
+            self.heap.push(entry);
+            self.pos.insert(key, idx);
             self.sift_up(idx);
+            accepted(None);
             return;
         }
         let worst = self.heap[0];
         let beats = bound
             .lower()
-            .total_cmp(&worst.bound.lower())
-            .then_with(|| worst.address.cmp(&address))
+            .total_cmp(&worst.candidate().bound.lower())
+            .then_with(|| worst.key().cmp(&key))
             .is_gt();
         if beats {
-            if worst.bound.lower().is_nan() {
+            if worst.candidate().bound.lower().is_nan() {
                 self.nan_count -= 1;
             }
             if bound.lower().is_nan() {
                 self.nan_count += 1;
             }
-            self.pos.remove(&worst.address);
-            self.heap[0] = candidate;
-            self.pos.insert(address, 0);
-            // Note: on an equal-lower tie-break, `address < worst.address` leaves the new root
-            // strictly smaller under `worst_cmp` than the old root (which was already `<=` its
-            // children), so `sift_down(0)` is a valid no-op in that case.
+            self.pos.remove(&worst.key());
+            self.heap[0] = entry;
+            self.pos.insert(key, 0);
             self.sift_down(0);
+            accepted(Some(worst));
         }
     }
 
@@ -287,14 +331,14 @@ impl TopK {
         let item = self.heap[idx];
         while idx > 0 {
             let parent = (idx - 1) / 2;
-            if worst_cmp(&item, &self.heap[parent]) != Ordering::Less {
+            if worst_cmp(item, self.heap[parent]) != Ordering::Less {
                 break;
             }
             let moved = self.heap[parent];
             self.heap[idx] = moved;
             *self
                 .pos
-                .get_mut(&moved.address)
+                .get_mut(&moved.key())
                 .expect("heap entry must exist in pos map") = idx;
             idx = parent;
         }
@@ -302,7 +346,7 @@ impl TopK {
             self.heap[idx] = item;
             *self
                 .pos
-                .get_mut(&item.address)
+                .get_mut(&item.key())
                 .expect("heap entry must exist in pos map") = idx;
         }
     }
@@ -317,21 +361,20 @@ impl TopK {
                 break;
             }
             let right = left + 1;
-            let smallest = if right < len
-                && worst_cmp(&self.heap[right], &self.heap[left]) == Ordering::Less
-            {
-                right
-            } else {
-                left
-            };
-            if worst_cmp(&self.heap[smallest], &item) != Ordering::Less {
+            let smallest =
+                if right < len && worst_cmp(self.heap[right], self.heap[left]) == Ordering::Less {
+                    right
+                } else {
+                    left
+                };
+            if worst_cmp(self.heap[smallest], item) != Ordering::Less {
                 break;
             }
             let moved = self.heap[smallest];
             self.heap[idx] = moved;
             *self
                 .pos
-                .get_mut(&moved.address)
+                .get_mut(&moved.key())
                 .expect("heap entry must exist in pos map") = idx;
             idx = smallest;
         }
@@ -339,11 +382,21 @@ impl TopK {
             self.heap[idx] = item;
             *self
                 .pos
-                .get_mut(&item.address)
+                .get_mut(&item.key())
                 .expect("heap entry must exist in pos map") = idx;
         }
     }
 
+    /// Drops every candidate.
+    #[cfg(test)]
+    pub(crate) fn clear(&mut self) {
+        self.heap.clear();
+        self.pos.clear();
+        self.nan_count = 0;
+    }
+}
+
+impl TopK {
     /// Takes exact scores from a finished segment. Non-finite scores are skipped.
     pub(crate) fn merge_exact(
         &mut self,
@@ -369,22 +422,55 @@ impl TopK {
         }
         merge
     }
-
-    /// Drops every candidate.
-    #[cfg(test)]
-    pub(crate) fn clear(&mut self) {
-        self.heap.clear();
-        self.pos.clear();
-        self.nan_count = 0;
-    }
 }
 
 // --- Pruning bound ---
 
-/// One segment scan's pruning bound: a local [`TopK`] keyed by [`RowAddress`] and the shared slot.
+#[cfg_attr(test, derive(Clone))]
+struct GroupBounds {
+    keys: Column<u64>,
+    top: TopK<GroupCandidate>,
+    witnesses: FxHashMap<RowAddress, Score>,
+    block: Option<u32>,
+    docs: Vec<DocId>,
+}
+
+impl GroupBounds {
+    fn offer(
+        &mut self,
+        candidates: impl IntoIterator<Item = Candidate>,
+        reader: &VectorIndexReader,
+    ) -> Result<()> {
+        for candidate in candidates {
+            let lower = candidate.bound.lower();
+            if !lower.is_finite() || self.top.kth_lower().is_some_and(|kth| lower < kth) {
+                continue;
+            }
+            let at = candidate.address.block_address;
+            if self.block != Some(at.block) {
+                reader.read_doc_ids(at.block as usize, &mut self.docs)?;
+                self.block = Some(at.block);
+            }
+            let Some(key) = self.keys.first(self.docs[at.row as usize]) else {
+                continue;
+            };
+            self.top
+                .upsert_with_replacement(GroupCandidate { key, candidate }, |previous| {
+                    if let Some(previous) = previous {
+                        self.witnesses.remove(&previous.candidate.address);
+                    }
+                    self.witnesses.insert(candidate.address, lower);
+                });
+        }
+        Ok(())
+    }
+}
+
+/// One segment scan's local pruning bound and the shared threshold slot.
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct PruningBound {
     top: TopK,
+    groups: Option<GroupBounds>,
     shared_topk_threshold: Arc<dyn SharedThreshold<Score>>,
     /// Highest threshold offered to `shared_topk_threshold`.
     last_published: f32,
@@ -397,10 +483,29 @@ impl PruningBound {
     pub(crate) fn new(k: usize, shared_topk_threshold: Arc<dyn SharedThreshold<Score>>) -> Self {
         Self {
             top: TopK::new(k),
+            groups: None,
             shared_topk_threshold,
             last_published: f32::NEG_INFINITY,
             publishes: 0,
         }
+    }
+
+    pub(in crate::vector) fn with_groups(mut self, keys: Option<Column<u64>>) -> Self {
+        if let Some(keys) = keys {
+            self.groups = Some(GroupBounds {
+                keys,
+                top: TopK::new(self.top.k),
+                witnesses: FxHashMap::default(),
+                block: None,
+                docs: Vec::new(),
+            });
+            self.top = TopK::new(0);
+        }
+        self
+    }
+
+    pub(super) fn group_keys(&self) -> Option<&Column<u64>> {
+        self.groups.as_ref().map(|groups| &groups.keys)
     }
 
     /// Seeds from the collector's exact top-k (partial fill when prior segments returned fewer than
@@ -415,12 +520,22 @@ impl PruningBound {
         self.publish();
     }
 
-    /// Finite score currently in the shared slot, if any.
+    /// The strongest finite cutoff from the shared slot or local group bounds.
     pub(crate) fn shared_threshold(&self) -> Option<f32> {
-        self.shared_topk_threshold
+        let shared = self
+            .shared_topk_threshold
             .load()
             .map(|(score, _)| score)
-            .filter(|score| score.is_finite())
+            .filter(|score| score.is_finite());
+        // Only exact winners are published across segments; interval witnesses stay local.
+        match self
+            .groups
+            .as_ref()
+            .and_then(|groups| groups.top.kth_lower())
+        {
+            Some(local) => Some(shared.map_or(local, |shared| shared.max(local))),
+            None => shared,
+        }
     }
 
     /// Whether the local top k holds the row at `block_address` of `segment_ord` at or above
@@ -439,7 +554,14 @@ impl PruningBound {
             segment_ord,
             block_address,
         };
-        self.top.holds_at_or_above(&address, kth)
+        if let Some(groups) = &self.groups {
+            groups
+                .witnesses
+                .get(&address)
+                .is_some_and(|&lower| lower >= kth)
+        } else {
+            self.top.holds_at_or_above(&address, kth)
+        }
     }
 
     /// Whether the exact `score` of `address` is below the shared threshold, so the row cannot
@@ -459,6 +581,9 @@ impl PruningBound {
     /// Upserts competitive bounds by [`RowAddress`]. When the local top holds `k` values and the
     /// k-th is above the slot, CASes the slot.
     pub(crate) fn offer(&mut self, scores: impl IntoIterator<Item = Candidate>) {
+        if self.top.k == 0 {
+            return;
+        }
         let mut any = false;
         for candidate in scores {
             any = true;
@@ -466,6 +591,19 @@ impl PruningBound {
         }
         if any {
             self.publish();
+        }
+    }
+
+    pub(super) fn offer_intervals(
+        &mut self,
+        candidates: impl IntoIterator<Item = Candidate>,
+        reader: &VectorIndexReader,
+    ) -> Result<()> {
+        if let Some(groups) = &mut self.groups {
+            groups.offer(candidates, reader)
+        } else {
+            self.offer(candidates);
+            Ok(())
         }
     }
 
@@ -494,7 +632,11 @@ impl PruningBound {
 
     /// Offers the local k-th to the shared slot when it is finite and above the last offer.
     fn publish(&mut self) {
-        let Some(kth) = self.top.kth_lower() else {
+        self.publish_threshold(self.top.kth_lower());
+    }
+
+    pub(in crate::vector) fn publish_threshold(&mut self, threshold: Option<Score>) {
+        let Some(kth) = threshold else {
             return;
         };
         if kth <= self.last_published {
@@ -604,7 +746,7 @@ mod tests {
                 if idx > 0 {
                     let parent = (idx - 1) / 2;
                     assert_ne!(
-                        super::super::worst_cmp(&top.heap[parent], candidate),
+                        super::super::worst_cmp(top.heap[parent], *candidate),
                         std::cmp::Ordering::Greater,
                         "min-heap invariant violated between parent {parent} and child {idx}"
                     );

@@ -16,8 +16,11 @@ use crate::collector::{
 };
 use crate::index::SegmentReader;
 use crate::query::Weight;
-use crate::schema::{Field, Metric, Schema};
+use crate::schema::{Field, FieldType, Metric, Schema};
 use crate::vector::filter::DocFilter;
+use crate::vector::maxsim::{
+    decode_group_key, group_column, group_field, GroupCandidate, MaxSimHit,
+};
 use crate::vector::params::ProbeParams;
 use crate::vector::router::global::GlobalRanking;
 use crate::vector::router::RoutingParams;
@@ -100,6 +103,7 @@ pub struct TopDocsByVectorSimilarityBuilder<T: VectorElement, S = NoTieBreak> {
     max_scan_levels: usize,
     /// Optional slot shared with other collectors searching the same query.
     shared_threshold: Option<SharedThresholdArc<Score>>,
+    maxsim_field: Option<Field>,
     tie_break: S,
 }
 
@@ -114,8 +118,17 @@ impl<T: VectorElement> TopDocsByVectorSimilarityBuilder<T, NoTieBreak> {
             probe_params: ProbeParams::default(),
             max_scan_levels: usize::MAX,
             shared_threshold: None,
+            maxsim_field: None,
             tie_break: NoTieBreak,
         }
+    }
+
+    /// Ranks distinct groups by the best similarity of their matching chunks.
+    /// The grouping field must be a single-valued `i64` or `u64` fast field.
+    /// The limit and offset count groups. Chunks without a group key are skipped.
+    pub fn maxsim(mut self, field: Field) -> MaxSimBuilder<T> {
+        self.maxsim_field = Some(field);
+        MaxSimBuilder(self)
     }
 }
 
@@ -166,6 +179,7 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarityBuilder<T, S> {
             probe_params: self.probe_params,
             max_scan_levels: self.max_scan_levels,
             shared_threshold: self.shared_threshold,
+            maxsim_field: self.maxsim_field,
             tie_break,
         }
     }
@@ -275,8 +289,13 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarityBuilder<T, S> {
             inputs,
             quantized_queries: Mutex::new(HashMap::new()),
             prepared: Mutex::new(None),
-            collector_topk: Arc::new(Mutex::new(TopK::new(segment_top_n))),
+            collector_topk: Arc::new(Mutex::new(TopK::new(if self.maxsim_field.is_some() {
+                0
+            } else {
+                segment_top_n
+            }))),
             shared_topk_threshold,
+            maxsim_field: self.maxsim_field,
             tie_break: self.tie_break,
         }
     }
@@ -308,6 +327,7 @@ pub struct TopDocsByVectorSimilarity<T: VectorElement, S = NoTieBreak> {
     /// The shared top-k threshold every segment scan of this collector syncs and publishes.
     /// Either the caller's slot or a process-local [`AtomicSharedThreshold`] from `build`.
     shared_topk_threshold: SharedThresholdArc<Score>,
+    maxsim_field: Option<Field>,
     tie_break: S,
 }
 
@@ -398,6 +418,169 @@ pub struct VectorSimilarityFruit {
     ///
     /// [`ProbeSummary`]: crate::vector::ProbeSummary
     pub stats: Vec<ProbeStats>,
+}
+
+/// Builds a MaxSim collector for an integer grouping fast field.
+#[derive(Clone)]
+pub struct MaxSimBuilder<T: VectorElement>(TopDocsByVectorSimilarityBuilder<T>);
+
+impl<T: VectorElement> MaxSimBuilder<T> {
+    /// Sets the vector probe parameters.
+    pub fn with_probe_params(self, params: ProbeParams) -> Self {
+        Self(self.0.with_probe_params(params))
+    }
+
+    /// Prepares filters for an explicit segment assignment.
+    pub fn prepare(
+        &self,
+        weight: &dyn Weight,
+        segments: &[VectorSegment],
+        budget: VectorSearchBudget,
+        on_segment: impl FnMut(SegmentOrdinal),
+    ) -> Result<PreparedVectorSearch> {
+        self.0.prepare(weight, segments, budget, on_segment)
+    }
+
+    /// Builds the collector from prepared filters and routing candidates.
+    pub fn build(self, inputs: VectorScanInputs) -> MaxSim<T> {
+        MaxSim(self.0.build(inputs))
+    }
+
+    /// Prepares filters and routes all segments of the searcher.
+    pub fn build_for_searcher(
+        self,
+        searcher: &crate::Searcher,
+        filter: &dyn crate::query::Query,
+    ) -> Result<MaxSim<T>> {
+        group_field(searcher.schema(), self.0.maxsim_field.unwrap())?;
+        Ok(MaxSim(self.0.build_for_searcher(searcher, filter)?))
+    }
+}
+
+/// Collects distinct groups by the maximum similarity of their eligible chunks.
+pub struct MaxSim<T: VectorElement>(TopDocsByVectorSimilarity<T>);
+
+/// The global MaxSim results and the statistics for each searched segment.
+#[derive(Debug, Default)]
+pub struct MaxSimFruit {
+    /// Results in descending similarity order, with ties ordered by group key.
+    pub results: Vec<MaxSimHit>,
+    /// Probe statistics in segment order.
+    pub stats: Vec<ProbeStats>,
+}
+
+type GroupKey = (u64, bool);
+
+impl<T: VectorElement> MaxSim<T> {
+    /// Scans an explicit segment assignment with a shared vector work budget.
+    pub fn collect_segments(
+        &self,
+        weight: &dyn Weight,
+        segments: &[VectorSegment],
+        on_segment: impl FnMut(SegmentOrdinal),
+    ) -> Result<Vec<SegmentVectorFruit<GroupKey>>> {
+        self.0
+            .collect_segments(weight, segments, on_segment)?
+            .into_iter()
+            .zip(segments)
+            .map(|(fruit, segment)| self.with_group_keys(fruit, &segment.reader))
+            .collect()
+    }
+
+    fn with_group_keys(
+        &self,
+        fruit: SegmentVectorFruit<()>,
+        reader: &SegmentReader,
+    ) -> Result<SegmentVectorFruit<GroupKey>> {
+        let results = if fruit.results.is_empty() {
+            Vec::new()
+        } else {
+            let field = self.0.maxsim_field.unwrap();
+            let column = group_column(reader, field)?;
+            let signed = matches!(
+                reader.schema().get_field_entry(field).field_type(),
+                FieldType::I64(_)
+            );
+            fruit
+                .results
+                .into_iter()
+                .map(|((score, ()), doc)| {
+                    let key = column.first(doc.doc_id).expect("MaxSim winner has a key");
+                    ((score, (key, signed)), doc)
+                })
+                .collect()
+        };
+        Ok(SegmentVectorFruit {
+            results,
+            stats: fruit.stats,
+        })
+    }
+}
+
+impl<T: VectorElement> Collector for MaxSim<T> {
+    type Fruit = MaxSimFruit;
+    type Child = NoOpSegmentCollector<GroupKey>;
+
+    fn check_schema(&self, schema: &Schema) -> Result<()> {
+        self.0.check_schema(schema)?;
+        group_field(schema, self.0.maxsim_field.unwrap())?;
+        Ok(())
+    }
+
+    fn for_segment(&self, _: SegmentOrdinal, _: &SegmentReader) -> Result<Self::Child> {
+        Ok(NoOpSegmentCollector::default())
+    }
+
+    fn requires_scoring(&self) -> bool {
+        false
+    }
+
+    fn collect_segment(
+        &self,
+        weight: &dyn Weight,
+        segment_ord: SegmentOrdinal,
+        reader: &SegmentReader,
+    ) -> Result<SegmentVectorFruit<GroupKey>> {
+        self.with_group_keys(self.0.collect_segment(weight, segment_ord, reader)?, reader)
+    }
+
+    fn merge_fruits(&self, fruits: Vec<SegmentVectorFruit<GroupKey>>) -> Result<Self::Fruit> {
+        let (mut merged, totals) = measure(|| {
+            let _assembly = enter_vector_stage(VectorStage::ResultAssembly);
+            let mut winners = TopK::new(self.0.segment_top_n());
+            let mut stats = Vec::with_capacity(fruits.len());
+            let mut signed = false;
+            for fruit in fruits {
+                stats.push(fruit.stats);
+                for ((score, (key, key_signed)), doc) in fruit.results {
+                    signed = key_signed;
+                    winners.upsert(GroupCandidate::exact(key, doc, score));
+                }
+            }
+            let mut winners: Vec<_> = winners.candidates().collect();
+            winners.sort_unstable_by(|a, b| {
+                b.candidate
+                    .bound
+                    .lower()
+                    .total_cmp(&a.candidate.bound.lower())
+                    .then_with(|| a.key.cmp(&b.key))
+            });
+            let results = winners
+                .into_iter()
+                .skip(self.0.offset)
+                .map(|hit| MaxSimHit {
+                    group_key: decode_group_key(hit.key, signed),
+                    similarity: hit.candidate.bound.lower(),
+                    best_chunk: hit.address(),
+                })
+                .collect();
+            MaxSimFruit { results, stats }
+        });
+        if let Some(first) = merged.stats.first_mut() {
+            first.add_assembly(&totals);
+        }
+        Ok(merged)
+    }
 }
 
 /// One segment's results with their tie-break keys, before [`Collector::merge_fruits`].
@@ -676,6 +859,7 @@ where
             self.probe_params.clone(),
         )?;
         backend.shared_work = self.inputs.shared_work.clone();
+        backend.maxsim_field = self.maxsim_field;
         Ok(backend
             .with_collector_topk(
                 Arc::clone(&self.collector_topk),
@@ -987,7 +1171,8 @@ where
             backend.reader().index().unwrap(),
             backend.scoring_query(),
             config,
-            PruningBound::new(top_n, Arc::clone(&collector.shared_topk_threshold)),
+            PruningBound::new(top_n, Arc::clone(&collector.shared_topk_threshold))
+                .with_groups(backend.group_column()?),
             backend.segment_ord(),
             tie_break,
             collector.tie_break.comparator(),
@@ -1138,7 +1323,12 @@ where
             .filter_map(|r| r.index())
             .map(|i| i.num_clusters())
             .sum();
-        if !late_filter || meter.exhausted() || topk.kth_lower().is_some() || window >= clusters {
+        let filled = if collector.maxsim_field.is_some() {
+            collector.shared_topk_threshold.load().is_some()
+        } else {
+            topk.kth_lower().is_some()
+        };
+        if !late_filter || meter.exhausted() || filled || window >= clusters {
             break;
         }
         // The filtered top-k is still underfilled. Widen the routing window while preserving
@@ -1259,6 +1449,7 @@ mod ivf_e2e_tests {
     //! fixture so the manual flat/ivf scene construction the
     //! pre-consolidation tests carried is gone — `vector_storage_format`
     //! is the only knob.
+    use std::collections::BTreeMap;
     use std::ops::{Bound, Range};
     use std::sync::Arc;
 
@@ -1268,16 +1459,21 @@ mod ivf_e2e_tests {
     use crate::index::IndexSettings;
     use crate::indexer::NoMergePolicy;
     use crate::query::{AllQuery, EnableScoring, Query, RangeQuery};
-    use crate::schema::{Field, Metric, Schema, VectorDType, VectorOptions, FAST, STORED, STRING};
+    use crate::schema::{
+        Field, Metric, OwnedValue, Schema, VectorDType, VectorOptions, FAST, STORED, STRING,
+    };
     use crate::vector::diagnostics::VectorStorageFormat;
     use crate::vector::distance::l2_squared_bytes;
     use crate::vector::params::{LocatedPath, ProbeParams};
     use crate::vector::stats::AccessPath;
     use crate::vector::test_support::{FixtureSpec, Layout};
-    use crate::vector::tests::{exhaustive_params, ground_truth, Grid2DClusterer, TestVectorIndex};
+    use crate::vector::tests::{
+        exhaustive_params, ground_truth, routed_exhaustive_params, Grid2DClusterer, TestVectorIndex,
+    };
     use crate::vector::{
-        AdaptiveProbeParams, Candidate, ClusterRef, PostFilterStage, ProbeTermination, RouterKind,
-        TopClustersBySimilarityCollector, VectorFilterStrategy, VectorSearchBudget, VectorStage,
+        AdaptiveProbeParams, Candidate, ClusterRef, MaxSimHit, PostFilterStage, ProbeTermination,
+        RouterKind, TopClustersBySimilarityCollector, VectorFilterStrategy, VectorSearchBudget,
+        VectorStage,
     };
     use crate::{
         DocAddress, Index, IndexWriter, Order, Result, Score, TantivyDocument, TantivyError, Term,
@@ -2788,6 +2984,98 @@ mod ivf_e2e_tests {
                     .unwrap();
                 let actual = searcher.search(&AllQuery, &collector)?;
                 assert_eq!(actual.results, expected, "Flat query={query:?} k={k}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn maxsim_matches_grouped_oracle() -> Result<()> {
+        let dim = 128;
+        let mut query = vec![0.0; dim];
+        query[0] = 1.0;
+        let mut spec = FixtureSpec::clustered(Metric::L2, dim, 4, 128)
+            .segments(2)
+            .schedule(&[1, 4])
+            .label("eligible", |doc| doc % 16 != 0);
+        spec.group_keys = (0..spec.vectors.len())
+            .map(|doc| match doc % 16 {
+                0 => Some(9),
+                1 => None,
+                2 | 3 => Some(-5),
+                4 => Some(2),
+                5 => Some(9),
+                _ => Some(-1),
+            })
+            .collect();
+        for (doc, vector) in spec.vectors.iter_mut().enumerate() {
+            if doc % 16 <= 3 {
+                *vector = Some(query.clone());
+            } else if doc % 16 <= 5 {
+                *vector = Some(vec![0.0; dim]);
+            }
+        }
+
+        let mut flat = spec.clone();
+        flat.layout = Layout::Flat;
+        flat.schedule.clear();
+        for spec in [flat, spec] {
+            let fixture = spec.build()?;
+            let searcher = fixture.index.reader()?.searcher();
+            let group = searcher.schema().get_field("group")?;
+            let filter = fixture.filter("eligible");
+            let mut best = BTreeMap::new();
+            for (similarity, doc) in fixture.oracle(&filter, &query, usize::MAX)? {
+                if let Some(key) = spec.group_keys[fixture.ordinal(doc)?] {
+                    best.entry(key).or_insert(MaxSimHit {
+                        group_key: OwnedValue::I64(key),
+                        similarity,
+                        best_chunk: doc,
+                    });
+                }
+            }
+            let mut expected: Vec<_> = best.into_values().collect();
+            expected.sort_by(|a, b| b.similarity.total_cmp(&a.similarity));
+            let segments: Vec<_> = searcher
+                .segment_readers()
+                .iter()
+                .enumerate()
+                .map(|(ord, reader)| VectorSegment::from((ord as u32, reader)))
+                .collect();
+            let weight = fixture.weight(&filter)?;
+            let pre = Some(VectorFilterStrategy::Pre {
+                uses_fast_fields: false,
+            });
+            let post = Some(VectorFilterStrategy::Post {
+                stage: PostFilterStage::AfterQuantizedScoring,
+                estimated_selectivity: 0.9,
+            });
+            let strategies = if spec.schedule.is_empty() {
+                &[pre][..]
+            } else {
+                &[pre, post][..]
+            };
+            for &strategy in strategies {
+                let builder = |offset| {
+                    TopDocs::with_limit(2)
+                        .and_offset(offset)
+                        .order_by_similarity(fixture.field, query.clone())
+                        .maxsim(group)
+                        .with_probe_params(ProbeParams {
+                            filter_strategy: strategy,
+                            ..routed_exhaustive_params(4)
+                        })
+                };
+                let collector = builder(0).build_for_searcher(&searcher, &filter)?;
+                let actual = searcher.search(&filter, &collector)?;
+                assert_eq!(actual.results, expected[..2]);
+                let collector = builder(1).build_for_searcher(&searcher, &filter)?;
+                let fruits = collector.collect_segments(weight.as_ref(), &segments, |_| {})?;
+                let actual = collector.merge_fruits(fruits)?;
+                assert_eq!(actual.results, expected[1..3]);
+                if !spec.schedule.is_empty() {
+                    assert!(actual.stats.iter().any(|stat| stat.layers.get(0).is_some()));
+                }
             }
         }
         Ok(())

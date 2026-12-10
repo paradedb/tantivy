@@ -1,10 +1,12 @@
 //! Exact scoring: full-precision reads of a cluster's selected rows, scored into the pruning bound
 //! and the result heap.
 
+use columnar::Column;
 use common::OwnedBytes;
 
 use crate::collector::sort_key::{Comparator, NaturalComparator};
 use crate::collector::{SegmentSortKeyComputer, TopNComputer};
+use crate::vector::maxsim::GroupWinners;
 use crate::vector::search::cluster_source::ClusterRows;
 use crate::vector::search::prepared::VectorQuery;
 use crate::vector::search::scan::bound::{Candidate, PruningBound};
@@ -39,6 +41,7 @@ where
     reader: &'a VectorIndexReader,
     query: &'a VectorQuery<T>,
     topn: TieBreakHeap<K, C>,
+    maxsim: Option<GroupWinners>,
     tie_break: &'a mut K,
     segment_ord: SegmentOrdinal,
     /// A cluster's DocIds column, read when its selected rows carry no doc ids.
@@ -72,11 +75,16 @@ where
         segment_ord: SegmentOrdinal,
         tie_break: &'a mut K,
         tie_comparator: C,
+        groups: Option<Column<u64>>,
     ) -> Self {
         Self {
             reader,
             query,
-            topn: TopNComputer::new_with_comparator(top_n, (NaturalComparator, tie_comparator)),
+            topn: TopNComputer::new_with_comparator(
+                if groups.is_some() { 0 } else { top_n },
+                (NaturalComparator, tie_comparator),
+            ),
+            maxsim: groups.map(|keys| GroupWinners::new(keys, top_n)),
             tie_break,
             segment_ord,
             cluster_docs: Vec::new(),
@@ -93,6 +101,10 @@ where
     /// Keeps the DocIds columns read from now on for a later pass over the same clusters, or stops.
     pub(super) fn keep_doc_ids(&mut self, keep: bool) {
         self.keep_docs = keep;
+    }
+
+    pub(super) fn group_count(&self) -> Option<usize> {
+        self.maxsim.as_ref().map(GroupWinners::len)
     }
 
     /// Loads `cluster`'s DocIds column into `cluster_docs`: the copy an earlier pass kept, or a
@@ -321,7 +333,9 @@ where
                 self.cluster_docs[offset]
             }
         };
-        if let Some(key) = tie_break_key(&self.topn, &mut *self.tie_break, score, doc) {
+        if let Some(maxsim) = &mut self.maxsim {
+            bound.publish_threshold(maxsim.offer(doc, score));
+        } else if let Some(key) = tie_break_key(&self.topn, &mut *self.tie_break, score, doc) {
             self.topn.push_unordered(key, doc);
         }
         Ok(())
@@ -372,6 +386,15 @@ where
 
     /// The heap's hits, best first, tagged with `segment_ord`.
     pub(super) fn into_hits(self, segment_ord: SegmentOrdinal) -> TieBreakHits<K> {
+        if let Some(maxsim) = self.maxsim {
+            return maxsim
+                .hits()
+                .map(|(score, doc)| {
+                    let key = self.tie_break.segment_sort_key(doc, score);
+                    ((score, key), DocAddress::new(segment_ord, doc))
+                })
+                .collect();
+        }
         self.topn
             .into_sorted_vec()
             .into_iter()

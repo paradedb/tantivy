@@ -268,6 +268,7 @@ pub(crate) struct FixtureSpec {
     pub(crate) dim: usize,
     pub(crate) vectors: Vec<Option<Vec<f32>>>,
     pub(crate) labels: Vec<Vec<String>>,
+    pub(crate) group_keys: Vec<Option<i64>>,
     pub(crate) layout: Layout,
     /// Quantization layer bits; empty for full precision.
     pub(crate) schedule: Vec<u8>,
@@ -292,6 +293,7 @@ impl FixtureSpec {
             metric,
             dim,
             labels: vec![Vec::new(); vectors.len()],
+            group_keys: Vec::new(),
             vectors: vectors.into_iter().map(Some).collect(),
             layout: Layout::Ivf(centroids),
             schedule: Vec::new(),
@@ -337,6 +339,7 @@ impl FixtureSpec {
             metric,
             dim,
             labels: vec![Vec::new(); vectors.len()],
+            group_keys: Vec::new(),
             vectors,
             layout: Layout::Flat,
             schedule: Vec::new(),
@@ -447,6 +450,9 @@ impl FixtureSpec {
         );
         let label = schema.add_text_field("label", STRING | STORED);
         schema.add_u64_field("ordinal", FAST | INDEXED);
+        if !self.group_keys.is_empty() {
+            schema.add_i64_field("group", FAST);
+        }
         let ivf = matches!(self.layout, Layout::Ivf(_));
         let settings = IndexSettings {
             vector_clustering_threshold: if ivf { 1 } else { usize::MAX },
@@ -475,6 +481,7 @@ impl FixtureSpec {
     fn write(&self, index: &Index, field: Field, label: Field) -> crate::Result<()> {
         let ivf = matches!(self.layout, Layout::Ivf(_));
         let ordinal_field = index.schema().get_field("ordinal")?;
+        let group = index.schema().get_field("group").ok();
         let mut writer: IndexWriter = index.writer_with_num_threads(1, 30_000_000)?;
         writer.set_merge_policy(Box::new(NoMergePolicy));
         let commits = if ivf {
@@ -487,6 +494,9 @@ impl FixtureSpec {
             let mut doc = TantivyDocument::new();
             doc.add_text(label, format!("d{ordinal}"));
             doc.add_u64(ordinal_field, ordinal as u64);
+            if let Some((field, key)) = group.zip(self.group_keys.get(ordinal).copied().flatten()) {
+                doc.add_i64(field, key);
+            }
             for extra in &self.labels[ordinal] {
                 doc.add_text(label, extra);
             }
