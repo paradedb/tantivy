@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::collector::sort_key::{Comparator, NaturalComparator};
 use crate::collector::{
-    AtomicSharedThreshold, SegmentSortKeyComputer, SharedThreshold, TopNComputer,
+    AtomicSharedThreshold, RejectedDocCursor, SegmentSortKeyComputer, SharedThreshold, TopNComputer,
 };
 use crate::query::Weight;
 use crate::schema::Field;
@@ -411,8 +411,9 @@ impl<T: VectorElement> SegmentSearcher<T> {
             filter,
         )?;
         let rejected = self.segment.rejected_docs();
+        let mut rejected = (!rejected.is_empty()).then(|| RejectedDocCursor::new(rejected));
         for doc in docs {
-            if rejected.binary_search(&doc).is_ok() {
+            if rejected.as_mut().is_some_and(|cursor| cursor.contains(doc)) {
                 continue;
             }
             let Some(vbytes) = self.reader.vector_bytes(doc)? else {

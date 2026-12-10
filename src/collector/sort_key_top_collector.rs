@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use crate::collector::sort_key::shared_threshold::SharedThresholdArcOpt;
 use crate::collector::sort_key::{Comparator, SegmentSortKeyComputer, SortKeyComputer};
-use crate::collector::{Collector, RejectedDocs, SegmentCollector, TopNComputer};
+use crate::collector::{
+    Collector, RejectedDocCursor, RejectedDocs, SegmentCollector, TopNComputer,
+};
 use crate::query::Weight;
 use crate::schema::Schema;
 use crate::{DocAddress, DocId, Result, Score, SegmentOrdinal, SegmentReader};
@@ -68,7 +70,11 @@ where TSortKeyComputer: SortKeyComputer + Send + Sync + 'static
             topn_computer,
             segment_ord,
             segment_sort_key_computer,
-            rejected_docs: self.rejected_docs.get(&segment_ord).cloned(),
+            rejected_docs: self
+                .rejected_docs
+                .get(&segment_ord)
+                .cloned()
+                .map(RejectedDocCursor::new),
         })
     }
 
@@ -126,7 +132,7 @@ where
     pub(crate) topn_computer: TopNComputer<TSegmentSortKeyComputer::SegmentSortKey, DocId, C>,
     pub(crate) segment_ord: SegmentOrdinal,
     pub(crate) segment_sort_key_computer: TSegmentSortKeyComputer,
-    pub(crate) rejected_docs: Option<Arc<[DocId]>>,
+    pub(crate) rejected_docs: Option<RejectedDocCursor<Arc<[DocId]>>>,
 }
 
 impl<TSegmentSortKeyComputer, C> SegmentCollector
@@ -140,8 +146,8 @@ where
     fn collect(&mut self, doc: DocId, score: Score) {
         if self
             .rejected_docs
-            .as_deref()
-            .is_some_and(|docs| docs.binary_search(&doc).is_ok())
+            .as_mut()
+            .is_some_and(|docs| docs.contains(doc))
         {
             return;
         }

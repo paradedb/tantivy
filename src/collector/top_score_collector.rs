@@ -21,6 +21,40 @@ use crate::{DocAddress, DocId, Order, Score, SegmentOrdinal, SegmentReader};
 
 pub(crate) type RejectedDocs = HashMap<SegmentOrdinal, Arc<[DocId]>>;
 
+/// Walks sorted rejects alongside candidates, repositioning when doc IDs go backwards.
+pub(crate) struct RejectedDocCursor<D> {
+    docs: D,
+    next: usize,
+    previous_doc: DocId,
+}
+
+impl<D: AsRef<[DocId]>> RejectedDocCursor<D> {
+    pub(crate) fn new(docs: D) -> Self {
+        Self {
+            docs,
+            next: 0,
+            previous_doc: DocId::MAX,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&mut self, doc: DocId) -> bool {
+        let docs = self.docs.as_ref();
+        if doc < self.previous_doc {
+            self.next = docs.partition_point(|&rejected| rejected < doc);
+        }
+        self.previous_doc = doc;
+
+        while let Some(&rejected) = docs.get(self.next) {
+            if rejected >= doc {
+                return rejected == doc;
+            }
+            self.next += 1;
+        }
+        false
+    }
+}
+
 /// The `TopDocs` collector keeps track of the top `K` documents
 /// sorted by their score.
 ///
@@ -889,7 +923,7 @@ fn push_assuming_capacity<T>(el: T, buf: &mut Vec<T>) {
 mod tests {
     use proptest::prelude::*;
 
-    use super::{TopDocs, TopNComputer};
+    use super::{RejectedDocCursor, TopDocs, TopNComputer};
     use crate::collector::sort_key::{ComparatorEnum, NaturalComparator, ReverseComparator};
     use crate::collector::top_collector::ComparableDoc;
     use crate::collector::{Collector, DocSetCollector};
@@ -1512,6 +1546,15 @@ mod tests {
 
     const TITLE: &str = "title";
     const SIZE: &str = "size";
+
+    #[test]
+    fn reject_cursor_handles_repeated_and_out_of_order_docs() {
+        let rejected = [2, 7, 41];
+        let mut cursor = RejectedDocCursor::new(rejected);
+        for doc in [2, 2, 3, 7, 40, 41, 42, 0, 2, 41, 7, 6, 41] {
+            assert_eq!(cursor.contains(doc), rejected.binary_search(&doc).is_ok());
+        }
+    }
 
     #[test]
     fn top_docs_rejects_before_score_and_field_offsets() -> crate::Result<()> {

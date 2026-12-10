@@ -210,10 +210,10 @@ pub trait SortKeyComputer: Sync {
         let initial_pruning_threshold = get_pruning_threshold(top_n, segment_sort_key_computer);
 
         let alive = reader.alive_bitset();
-        let rejected = segment_collector.rejected_docs.as_deref();
+        let rejected = &mut segment_collector.rejected_docs;
         weight.for_each_pruning(initial_pruning_threshold, reader, &mut |doc, score| {
             if alive.is_none_or(|alive| alive.is_alive(doc))
-                && rejected.is_none_or(|docs| docs.binary_search(&doc).is_err())
+                && rejected.as_mut().is_none_or(|docs| !docs.contains(doc))
             {
                 segment_sort_key_computer.compute_sort_key_and_collect(doc, score, top_n);
             }

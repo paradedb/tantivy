@@ -5,6 +5,7 @@ use std::sync::Arc;
 use common::{BitSet, TinySet};
 use itertools::Either;
 
+use crate::collector::RejectedDocCursor;
 use crate::docset::{fill_all_candidates_mask, COLLECT_BLOCK_BUFFER_LEN};
 use crate::fastfield::AliveBitSet;
 use crate::query::{
@@ -564,9 +565,8 @@ impl<'a> RowGate<'a> {
         let verdicts = if rejected.is_empty() {
             self.select_rows(doc_ids, offsets, |_| true)
         } else {
-            self.select_rows(doc_ids, offsets, |doc| {
-                rejected.binary_search(&doc).is_err()
-            })
+            let mut rejected = RejectedDocCursor::new(rejected);
+            self.select_rows(doc_ids, offsets, |doc| !rejected.contains(doc))
         };
         let all = self.is_open() && verdicts.kept == doc_ids.len();
         if all {
@@ -584,7 +584,7 @@ impl<'a> RowGate<'a> {
         &self,
         doc_ids: &[DocId],
         offsets: &mut Vec<u32>,
-        accepted: impl Fn(DocId) -> bool,
+        mut accepted: impl FnMut(DocId) -> bool,
     ) -> GateCounts {
         match self {
             RowGate::Pending => unreachable!("routed filter must be collected before scoring"),
@@ -636,7 +636,7 @@ struct GateCounts {
 fn gate(
     doc_ids: &[DocId],
     offsets: &mut Vec<u32>,
-    verdict: impl Fn(DocId) -> RowVerdict,
+    mut verdict: impl FnMut(DocId) -> RowVerdict,
 ) -> GateCounts {
     offsets.resize(doc_ids.len(), 0);
     let mut kept = 0usize;

@@ -4,6 +4,7 @@
 
 use std::ops::Range;
 
+use crate::collector::RejectedDocCursor;
 use crate::vector::search::cluster_source::{ClusterRows, ClusterSource};
 use crate::vector::search::source::controller::{WorkBudget, WorkMeter};
 use crate::vector::storage::centroids::ClusterIndex;
@@ -60,10 +61,11 @@ impl<'a> MatchClusters<'a> {
         let _locate = enter_vector_stage(VectorStage::Locate);
         let matched = docs.len();
         let alive = segment.alive_bitset();
-        if alive.is_some() || !rejected.is_empty() {
-            docs.retain(|doc| {
-                alive.is_none_or(|alive| alive.is_alive(*doc))
-                    && rejected.binary_search(doc).is_err()
+        let mut rejected = (!rejected.is_empty()).then(|| RejectedDocCursor::new(rejected));
+        if alive.is_some() || rejected.is_some() {
+            docs.retain(|&doc| {
+                alive.is_none_or(|alive| alive.is_alive(doc))
+                    && rejected.as_mut().is_none_or(|cursor| !cursor.contains(doc))
             });
         }
         let mut located = Vec::with_capacity(docs.len());
