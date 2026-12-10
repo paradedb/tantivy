@@ -148,12 +148,12 @@ impl TopDocs {
         TopDocs { offset, ..self }
     }
 
-    /// Excludes these addresses before ranking and applying the offset.
+    /// Ignores these addresses before ranking and applying the offset.
     ///
     /// Addresses must belong to the searcher's segment snapshot. Calling this again replaces
     /// the previous list.
     #[must_use]
-    pub fn with_rejected_docs(mut self, docs: impl IntoIterator<Item = DocAddress>) -> Self {
+    pub fn ignore(mut self, docs: impl IntoIterator<Item = DocAddress>) -> Self {
         let mut by_segment = HashMap::<_, Vec<_>>::new();
         for doc in docs {
             by_segment
@@ -1533,7 +1533,7 @@ mod tests {
         let reject = DocAddress::new(0, 0);
         let top_docs = || {
             TopDocs::with_limit(1)
-                .with_rejected_docs([reject, reject])
+                .ignore([reject, reject])
                 .and_offset(1)
         };
 

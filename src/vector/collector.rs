@@ -1407,7 +1407,7 @@ mod ivf_e2e_tests {
             let rejected = expected.drain(..2).map(|(_, address)| address);
             let builder = TopDocs::with_limit(3)
                 .and_offset(1)
-                .with_rejected_docs(rejected)
+                .ignore(rejected)
                 .order_by_similarity(fixture.field, query)
                 .with_probe_params(ProbeParams {
                     located,
