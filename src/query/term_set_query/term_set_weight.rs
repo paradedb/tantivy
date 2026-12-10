@@ -10,10 +10,14 @@
 //!    block-skipping lookup for explicit sorted keys vs single-pass batch streaming for opaque
 //!    `TermPredicate`s).
 
+use std::fmt;
+#[cfg(not(feature = "quickwit"))]
+use std::io;
 use std::net::Ipv6Addr;
 use std::ops::{Bound, RangeInclusive};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::{fmt, io};
+#[cfg(not(feature = "quickwit"))]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, RwLock};
 
 use columnar::{BytesColumn, Column, ColumnType};
 use common::bounds::BoundsRange;
@@ -23,10 +27,10 @@ use tantivy_fst::raw::CompiledAddr;
 use tantivy_fst::{Automaton, Map};
 
 use super::term_predicate::{
-    resolve_explicit_dict_ordinals, resolve_remaining_into_cache, stream_predicate_dict_ordinals,
-    BytesBatcher, CachedDictPredicateDocSet, DictEvalScratch, DictKeyProbe, ExactFastField,
-    ExactPostings, PredicateColumnDocSet, SegmentDictEntry, SegmentDictState, TermPredicate,
-    U64Batcher,
+    resolve_explicit_dict_ordinals_with_keys, resolve_remaining_into_cache,
+    stream_predicate_dict_ordinals, BytesBatcher, CachedDictPredicateDocSet, DictEvalScratch,
+    DictKeyProbe, ExactFastField, ExactPostings, PredicateColumnDocSet, SegmentDictEntry,
+    SegmentDictState, TermPredicate, U64Batcher,
 };
 use super::term_set_bitset::bitset_from_postings_scorer;
 use super::term_set_gallop::TermSetGallopDocSet;
@@ -39,9 +43,11 @@ use crate::index::{SegmentId, SegmentReader};
 use crate::postings::TermInfo;
 use crate::query::bitset::or_term_info_into_bitset;
 use crate::query::range_query::sorted_internals::sorted_doc_range_for_bounds;
+#[cfg(not(feature = "quickwit"))]
+use crate::query::AutomatonWeight;
 use crate::query::{
-    AutomatonWeight, BitSetDocSet, CandidateHint, ConstScorer, EmptyScorer, Explanation, Scorer,
-    UnpositionedScorer, Weight,
+    BitSetDocSet, CandidateHint, ConstScorer, EmptyScorer, Explanation, Scorer, UnpositionedScorer,
+    Weight,
 };
 use crate::schema::{Field, FieldType, DATE_TIME_PRECISION_INDEXED};
 use crate::termdict::TermStreamer;
@@ -66,9 +72,11 @@ enum ExplicitTyped {
 struct ExplicitTerms {
     terms_bytes: Arc<[Vec<u8>]>,
     typed: ExplicitTyped,
+    #[cfg(not(feature = "quickwit"))]
     terms_fst: OnceLock<Arc<Map<Vec<u8>>>>,
 }
 
+#[cfg(not(feature = "quickwit"))]
 impl ExplicitTerms {
     fn fst(&self) -> crate::Result<Arc<Map<Vec<u8>>>> {
         if let Some(fst) = self.terms_fst.get() {
@@ -281,6 +289,7 @@ impl TermSetWeight {
             filter: KeyFilter::Terms(Arc::new(ExplicitTerms {
                 terms_bytes: terms_bytes.into(),
                 typed,
+                #[cfg(not(feature = "quickwit"))]
                 terms_fst: OnceLock::new(),
             })),
             fast_substrate,
@@ -345,6 +354,7 @@ impl TermSetWeight {
         }
     }
 
+    #[cfg(not(feature = "quickwit"))]
     fn automaton_scorer(
         &self,
         reader: &SegmentReader,
@@ -647,17 +657,12 @@ impl TermSetWeight {
                         (ords, None)
                     }
                     SegmentDictState::Unpopulated => match &self.filter {
-                        KeyFilter::Terms(explicit) => {
-                            let ords = resolve_explicit_dict_ordinals(
-                                &bytes_col,
-                                ord_range,
-                                &explicit.terms_bytes,
-                            )?;
-                            let keys = (self.exact_postings == ExactPostings::Available
-                                && ords.len() <= bitset_key_cap)
-                                .then(|| explicit.terms_bytes.to_vec());
-                            (ords, keys)
-                        }
+                        KeyFilter::Terms(explicit) => resolve_explicit_dict_ordinals_with_keys(
+                            &bytes_col,
+                            ord_range,
+                            &explicit.terms_bytes,
+                            bitset_key_cap,
+                        )?,
                         KeyFilter::Predicate { predicate, .. } => stream_predicate_dict_ordinals(
                             &bytes_col,
                             ord_range,
@@ -686,8 +691,10 @@ impl TermSetWeight {
             && ords_arc.len() <= bitset_key_cap
         {
             match &self.filter {
-                KeyFilter::Terms(explicit) => Some(explicit.terms_bytes.to_vec()),
-                KeyFilter::Predicate { .. } => {
+                KeyFilter::Terms(explicit) if explicit.terms_bytes.len() == ords_arc.len() => {
+                    Some(explicit.terms_bytes.to_vec())
+                }
+                KeyFilter::Terms(_) | KeyFilter::Predicate { .. } => {
                     let matched_u64s: Vec<u64> =
                         matched_ords_iter(&ords_arc).map(u64::from).collect();
                     let mut keys = Vec::with_capacity(matched_u64s.len());
@@ -882,7 +889,14 @@ impl TermSetWeight {
                     self.record_strategy_tag(StrategyTag::Empty);
                     return Ok(Box::new(EmptyScorer));
                 }
-                if (k as f64) / (max_doc as f64) <= self.strategy_config.bitset_max_density_multi {
+                #[cfg(feature = "quickwit")]
+                {
+                    // Under the SSTable backend, `bitset_from_postings_scorer` drives
+                    // `BatchedTermInfoIter` (decoding each touched block once, or streaming
+                    // sequentially with galloping merge on dense/small dictionaries) and builds
+                    // the same `BitSetDocSet` as `automaton_scorer` without building a query FST,
+                    // materializing the resident index FST, or feeding every dictionary byte
+                    // through `SetDfaWrapper`.
                     self.record_strategy_tag(StrategyTag::Bitset);
                     bitset_from_postings_scorer(
                         reader,
@@ -891,9 +905,24 @@ impl TermSetWeight {
                         boost,
                         self.bitmap_enabled,
                     )
-                } else {
-                    self.record_strategy_tag(StrategyTag::Automaton);
-                    self.automaton_scorer(reader, explicit, boost)
+                }
+                #[cfg(not(feature = "quickwit"))]
+                {
+                    if (k as f64) / (max_doc as f64)
+                        <= self.strategy_config.bitset_max_density_multi
+                    {
+                        self.record_strategy_tag(StrategyTag::Bitset);
+                        bitset_from_postings_scorer(
+                            reader,
+                            self.field,
+                            &explicit.terms_bytes,
+                            boost,
+                            self.bitmap_enabled,
+                        )
+                    } else {
+                        self.record_strategy_tag(StrategyTag::Automaton);
+                        self.automaton_scorer(reader, explicit, boost)
+                    }
                 }
             }
             KeyFilter::Predicate { predicate, bounds } => {

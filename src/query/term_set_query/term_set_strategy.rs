@@ -6,8 +6,10 @@
 //! `BytesColumn::ords()`) to decide between `Gallop`, `BitsetFromPostings`,
 //! and `LinearScan`, then constructs the right `DocSet`. Fields without a
 //! fast-field column (or dictionary fast fields where postings beat a full
-//! dictionary scan) take `TermSetWeight::dispatch_postings`, which applies a
-//! direct `BitsetFromPostings`-vs-`Automaton` density gate.
+//! dictionary scan) take `TermSetWeight::dispatch_postings`: under the SSTable
+//! (`quickwit`) backend explicit sorted keys always use `BitsetFromPostings`
+//! (`BatchedTermInfoIter`), while the non-`quickwit` FST backend applies a
+//! `BitsetFromPostings`-vs-`Automaton` density gate.
 //!
 //! ## `inputs.avg_docs_per_term` (`D`)
 //!
@@ -38,10 +40,10 @@ pub enum StrategyTag {
     Linear = 2,
     Bitset = 3,
     Empty = 4,
-    /// Streaming dictionary walk over inverted-index postings (via an FST
-    /// set-membership automaton for explicit terms, or batched predicate
-    /// evaluation over `TermDictionary`) when density exceeds
-    /// `bitset_max_density_multi`.
+    /// Streaming dictionary walk over inverted-index postings (via batched
+    /// predicate evaluation over `TermDictionary`, or via an FST set-membership
+    /// automaton for explicit terms on the non-`quickwit` backend when density
+    /// exceeds `bitset_max_density_multi`).
     Automaton = 5,
 }
 
