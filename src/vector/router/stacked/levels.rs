@@ -16,10 +16,13 @@
 
 use std::io::{self, Write};
 use std::ops::Deref;
+use std::sync::Arc;
 use std::{fmt, mem};
 
 use common::{BinarySerializable, HasLen};
-use superkmeans::{HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, SuperKMeansConfig};
+use superkmeans::{
+    HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, Parallelism, SuperKMeansConfig,
+};
 
 use crate::directory::FileSlice;
 use crate::schema::Metric;
@@ -183,9 +186,10 @@ pub trait LevelClusterer {
 /// [`HierarchicalSuperKMeans`] with `target_leaf_size ≈ n / nlist`. Meso and fine
 /// iterations keep the library defaults. [`Self::for_metric`] clusters Cosine
 /// and Dot by angle, the same rule as the segment's IVF.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SuperKMeansLevelClusterer {
     angular: bool,
+    parallelism: Parallelism,
 }
 
 impl SuperKMeansLevelClusterer {
@@ -193,7 +197,16 @@ impl SuperKMeansLevelClusterer {
     pub fn for_metric(metric: Metric) -> Self {
         Self {
             angular: metric.clusters_by_angle(),
+            parallelism: Parallelism::Sequential,
         }
+    }
+
+    pub(crate) fn with_pool(mut self, pool: Option<Arc<rayon::ThreadPool>>) -> Self {
+        self.parallelism = match pool {
+            Some(pool) => Parallelism::Pool(pool),
+            None => Parallelism::Sequential,
+        };
+        self
     }
 }
 
@@ -209,6 +222,7 @@ impl LevelClusterer for SuperKMeansLevelClusterer {
         let base = SuperKMeansConfig {
             data_already_rotated: true,
             angular: self.angular,
+            parallelism: self.parallelism.clone(),
             ..Default::default()
         };
         let cfg = HierarchicalSuperKMeansConfig {
@@ -216,10 +230,13 @@ impl LevelClusterer for SuperKMeansLevelClusterer {
             target_leaf_size,
             ..Default::default()
         };
-        let mut kmeans = HierarchicalSuperKMeans::with_config(dim, cfg);
-        let centroids = kmeans.train(data, n);
-        let assignments = kmeans.assign(data, &centroids, n);
-        (centroids, assignments)
+        let kmeans = HierarchicalSuperKMeans::with_config(dim, cfg);
+        let trained = kmeans.train(&mut Matrix::new(data, n, dim));
+        let assignments = kmeans.assign(
+            Matrix::new(data, n, dim),
+            Matrix::new(&trained.centroids, trained.n_clusters(), dim),
+        );
+        (trained.centroids, assignments)
     }
 }
 

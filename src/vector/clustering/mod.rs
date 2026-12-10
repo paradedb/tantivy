@@ -2,6 +2,7 @@
 //! outputs, and the built-in [`SuperKMeansClusterer`].
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::schema::VectorOptions;
 use crate::vector::VectorElement;
@@ -11,8 +12,8 @@ pub(crate) mod soar;
 mod superkmeans;
 
 pub use superkmeans::{
-    SuperKMeansClusterer, DEFAULT_TARGET_LEAF_SIZE, DESIRED_TRAINING_VECTORS_PER_LIST,
-    MINIMUM_TRAINING_VECTORS_PER_LIST,
+    ClusteringParallelism, SuperKMeansClusterer, DEFAULT_TARGET_LEAF_SIZE,
+    DESIRED_TRAINING_VECTORS_PER_LIST, MINIMUM_TRAINING_VECTORS_PER_LIST,
 };
 
 /// A router candidate with its exact squared Euclidean distance to the vector.
@@ -132,6 +133,13 @@ pub trait IvfClusterer: Send + Sync + 'static {
             })?;
         }
         Ok(())
+    }
+
+    /// Thread pool for merge stages that accompany clustering (router build and quantized row
+    /// encoding). `None` runs sequentially on the calling thread unless already inside a Rayon
+    /// pool.
+    fn thread_pool(&self) -> Option<Arc<rayon::ThreadPool>> {
+        None
     }
 }
 

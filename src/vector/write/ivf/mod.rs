@@ -310,9 +310,10 @@ pub(crate) fn merge_ivf(
                     continue;
                 };
                 ctx.report_phase(MergePhase::VectorAssign);
+                let pool = clusterer.thread_pool();
                 centroids += trained.num_centroids;
                 let mut centroids = trained.centroids;
-                let router = train::build_router(router, opts, &mut centroids)?;
+                let router = train::build_router(router, opts, &mut centroids, pool.clone())?;
                 let num_centroids = trained.num_centroids;
                 timings.router += finish_stage(&mut stage_start);
 
@@ -326,6 +327,7 @@ pub(crate) fn merge_ivf(
                     &centroids,
                     &centroid_bytes,
                     &router,
+                    pool,
                     &mut timings,
                 )?;
                 timings.end_assign(finish_stage(&mut stage_start), assigned.encode_and_write);

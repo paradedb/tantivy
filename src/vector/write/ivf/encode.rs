@@ -100,6 +100,7 @@ pub(super) fn encode_tile_rows(
 /// copies and the records not yet spilled stay within [`GROUP_DECODED_BYTES`].
 pub(super) struct RowEncoder<'a> {
     spec: EncodeSpec<'a>,
+    pool: Option<Arc<rayon::ThreadPool>>,
     /// Most row copies one chunk holds decoded.
     chunk_copies: usize,
     runs: RecordRuns<'a>,
@@ -140,7 +141,11 @@ struct RowCopy {
 }
 
 impl<'a> RowEncoder<'a> {
-    pub(super) fn new(merge: &FieldMerge<'a>, centroid_bytes: &'a [u8]) -> crate::Result<Self> {
+    pub(super) fn new(
+        merge: &FieldMerge<'a>,
+        centroid_bytes: &'a [u8],
+        pool: Option<Arc<rayon::ThreadPool>>,
+    ) -> crate::Result<Self> {
         let (opts, quantization) = (merge.opts, merge.quantization);
         debug_assert!(quantization.is_some(), "plain rows are read, not encoded");
         let meta = VectorColMetadata::build_ivf(opts, quantization)?;
@@ -171,6 +176,7 @@ impl<'a> RowEncoder<'a> {
                 scores_by_distance: opts.metric().scores_by_distance(),
                 normalize: opts.needs_normalization(),
             },
+            pool,
             chunk_copies,
             runs,
             cancel: merge.ctx.cancel,
@@ -256,14 +262,31 @@ impl<'a> RowEncoder<'a> {
         self.values.resize(self.copies.len() * spec.dim, 0.0);
         let groups = cluster_groups(&self.copies, &mut self.values, records, spec);
         let vectors = &batch.vectors.values[..];
-        groups.into_par_iter().try_for_each_init(
-            || EncodeWorkspace {
-                centroid: Vec::with_capacity(spec.dim),
-                prepared: PreparedCentroidWorkspace::new(Arc::clone(&spec.plan)),
-                batch: BatchEncodeWorkspace::with_capacity(spec.dim, spec.tile_rows, &spec.specs),
-            },
-            |workspace, group| group.encode(spec, vectors, docs, workspace),
-        )?;
+        let make_workspace = || EncodeWorkspace {
+            centroid: Vec::with_capacity(spec.dim),
+            prepared: PreparedCentroidWorkspace::new(Arc::clone(&spec.plan)),
+            batch: BatchEncodeWorkspace::with_capacity(spec.dim, spec.tile_rows, &spec.specs),
+        };
+        if let Some(pool) = &self.pool {
+            pool.install(|| {
+                groups
+                    .into_par_iter()
+                    .try_for_each_init(make_workspace, |workspace, group| {
+                        group.encode(spec, vectors, docs, workspace)
+                    })
+            })?;
+        } else if rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1 {
+            groups
+                .into_par_iter()
+                .try_for_each_init(make_workspace, |workspace, group| {
+                    group.encode(spec, vectors, docs, workspace)
+                })?;
+        } else {
+            let mut workspace = make_workspace();
+            groups
+                .into_iter()
+                .try_for_each(|group| group.encode(spec, vectors, docs, &mut workspace))?;
+        }
         self.encode += encode_start.elapsed();
         Ok(())
     }

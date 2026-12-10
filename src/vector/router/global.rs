@@ -214,7 +214,7 @@ mod tests {
             rows: 1,
             dims: 1,
         });
-        let exact = RouterKind::Exact.build(&options, &mut centroids)?;
+        let exact = RouterKind::Exact.build(&options, &mut centroids, None)?;
         let mut payload = Vec::new();
         exact.serialize(&mut payload)?;
         let exact = RouterKind::open(
@@ -555,7 +555,7 @@ mod tests {
                 dims: 8,
             });
             let options = VectorOptions::new(8, metric);
-            let exact = RouterKind::Exact.build(&options, &mut centroids)?;
+            let exact = RouterKind::Exact.build(&options, &mut centroids, None)?;
             let mut payload = Vec::new();
             exact.serialize(&mut payload)?;
             let exact = RouterKind::open(
@@ -721,7 +721,7 @@ mod tests {
         });
         let mut payload = Vec::new();
         RouterKind::Exact
-            .build(&options, &mut centroids)?
+            .build(&options, &mut centroids, None)?
             .serialize(&mut payload)?;
         let bytes: Vec<_> = rows.iter().flat_map(|x| x.to_le_bytes()).collect();
         RouterKind::open(FileSlice::from(payload), FileSlice::from(bytes), &options)

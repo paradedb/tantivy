@@ -1219,3 +1219,167 @@ fn merge_reports_vector_phases() -> crate::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn clustering_parallelism_modes_write_identical_vector_files() -> crate::Result<()> {
+    use std::num::NonZeroUsize;
+
+    use crate::directory::Directory;
+    use crate::index::SegmentComponent;
+    use crate::indexer::merger::IndexMerger;
+    use crate::vector::clustering::ClusteringParallelism;
+    use crate::vector::storage::header::{CENTROIDS_EXT, VEC_EXT};
+
+    let modes = [
+        ClusteringParallelism::Sequential,
+        ClusteringParallelism::Threads(NonZeroUsize::new(1).unwrap()),
+        ClusteringParallelism::Threads(NonZeroUsize::new(2).unwrap()),
+        ClusteringParallelism::Threads(NonZeroUsize::new(4).unwrap()),
+        ClusteringParallelism::Available,
+    ];
+
+    let build_index = |metric: Metric,
+                       quantized: bool,
+                       replication: u8,
+                       router: RouterKind,
+                       values: &[f32]|
+     -> crate::Result<(Index, Field)> {
+        let dim = 64;
+        let options = VectorOptions::new(dim, metric).with_dtype(VectorDType::F32);
+        let mut schema = Schema::builder();
+        let field = schema.add_vector_field("embedding", options.clone());
+        let quantization = if quantized {
+            vec![VectorQuantizationConfig::materialize(
+                "embedding".to_string(),
+                &options,
+                vec![VectorQuantizationLayer { bits: 1, seed: 7 }],
+            )?]
+        } else {
+            Vec::new()
+        };
+        let index = Index::builder()
+            .schema(schema.build())
+            .settings(IndexSettings {
+                vector_clustering_threshold: 1,
+                vector_replication: replication,
+                vector_quantization: quantization,
+                ..IndexSettings::default()
+            })
+            .ivf_router(router)
+            .create_in_ram()?;
+        let mut writer: IndexWriter = index.writer_with_num_threads(1, 50_000_000)?;
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        let rows = values.len() / dim;
+        for chunk in values.chunks_exact((rows / 2) * dim) {
+            for vector in chunk.chunks_exact(dim) {
+                let mut doc = TantivyDocument::new();
+                doc.add_vector(field, vector);
+                writer.add_document(doc)?;
+            }
+            writer.commit()?;
+        }
+        Ok((index, field))
+    };
+
+    let merge_bytes = |index: &Index,
+                       field: Field,
+                       segments: &[crate::Segment],
+                       leaf_size: usize,
+                       parallelism: ClusteringParallelism|
+     -> crate::Result<(Vec<u8>, Vec<u8>, usize)> {
+        let mut index_for_mode = index.clone();
+        index_for_mode.set_ivf_clusterer(Arc::new(
+            SuperKMeansClusterer::new()
+                .with_target_leaf_size(leaf_size)
+                .with_training_sample_ratio(Some(1.0))
+                .with_parallelism(parallelism),
+        ));
+        let target = index_for_mode.new_segment();
+        let max_doc = IndexMerger::open(
+            index_for_mode.schema(),
+            index_for_mode.settings().clone(),
+            segments,
+            Box::new(|| false),
+            false,
+        )?
+        .write(&target)?;
+        let reader = crate::SegmentReader::open(&target.clone().with_max_doc(max_doc))?;
+        let num_clusters = reader
+            .vector_index(field)?
+            .index()
+            .expect("merged IVF")
+            .num_clusters();
+        let read = |ext: &str| {
+            index_for_mode
+                .directory()
+                .atomic_read(&target.relative_path(SegmentComponent::Custom(ext.to_string())))
+        };
+        Ok((read(VEC_EXT)?, read(CENTROIDS_EXT)?, num_clusters))
+    };
+
+    let small = make_blobs(600, 64, 12, false, 1.0, 10.0, 42);
+    for metric in [Metric::L2, Metric::Cosine] {
+        for (quantized, replication, router) in [
+            (false, 1, RouterKind::Stacked),
+            (true, 1, RouterKind::QuantizedStacked),
+            (true, 2, RouterKind::QuantizedStacked),
+        ] {
+            let (index, field) = build_index(metric, quantized, replication, router, &small)?;
+            let segments = index.searchable_segments()?;
+            let (ref_vec, ref_centroids, _) = merge_bytes(
+                &index,
+                field,
+                &segments,
+                20,
+                ClusteringParallelism::Sequential,
+            )?;
+            for mode in &modes[1..] {
+                let (vec, centroids, _) = merge_bytes(&index, field, &segments, 20, *mode)?;
+                let case = format!(
+                    "{metric:?} quantized={quantized} replication={replication} mode={mode:?}"
+                );
+                assert!(vec == ref_vec, "{case}: .vec differs");
+                assert!(centroids == ref_centroids, "{case}: .centroids differs");
+            }
+        }
+    }
+
+    let routed_data = make_blobs(
+        2 * MIN_ROUTED_ASSIGNMENT_CENTROIDS,
+        64,
+        25,
+        false,
+        1.0,
+        10.0,
+        7,
+    );
+    let (index, field) = build_index(
+        Metric::L2,
+        true,
+        2,
+        RouterKind::QuantizedStacked,
+        &routed_data,
+    )?;
+    let segments = index.searchable_segments()?;
+    let (ref_vec, ref_centroids, clusters) = merge_bytes(
+        &index,
+        field,
+        &segments,
+        2,
+        ClusteringParallelism::Sequential,
+    )?;
+    assert!(
+        clusters >= MIN_ROUTED_ASSIGNMENT_CENTROIDS,
+        "expected routed assignment threshold ({MIN_ROUTED_ASSIGNMENT_CENTROIDS}), got {clusters}"
+    );
+    for mode in &modes[1..] {
+        let (vec, centroids, _) = merge_bytes(&index, field, &segments, 2, *mode)?;
+        assert!(vec == ref_vec, "routed {mode:?}: .vec differs");
+        assert!(
+            centroids == ref_centroids,
+            "routed {mode:?}: .centroids differs"
+        );
+    }
+
+    Ok(())
+}
