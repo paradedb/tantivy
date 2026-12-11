@@ -4,6 +4,7 @@
 
 use std::ops::Range;
 
+use crate::collector::RejectedDocCursor;
 use crate::vector::search::cluster_source::{ClusterRows, ClusterSource};
 use crate::vector::search::source::controller::{WorkBudget, WorkMeter};
 use crate::vector::storage::centroids::ClusterIndex;
@@ -52,14 +53,20 @@ impl<'a> MatchClusters<'a> {
         mut docs: Vec<DocId>,
         segment: &SegmentReader,
         budget: WorkBudget,
+        rejected: &[DocId],
     ) -> crate::Result<Self> {
         let index = reader
             .index()
             .expect("the filter source runs on an IVF segment");
         let _locate = enter_vector_stage(VectorStage::Locate);
         let matched = docs.len();
-        if let Some(alive) = segment.alive_bitset() {
-            docs.retain(|&doc| alive.is_alive(doc));
+        let alive = segment.alive_bitset();
+        let mut rejected = (!rejected.is_empty()).then(|| RejectedDocCursor::new(rejected));
+        if alive.is_some() || rejected.is_some() {
+            docs.retain(|&doc| {
+                alive.is_none_or(|alive| alive.is_alive(doc))
+                    && rejected.as_mut().is_none_or(|cursor| !cursor.contains(doc))
+            });
         }
         let mut located = Vec::with_capacity(docs.len());
         reader.locate_docs(&docs, &mut located)?;

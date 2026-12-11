@@ -5,6 +5,7 @@ use std::sync::Arc;
 use common::{BitSet, TinySet};
 use itertools::Either;
 
+use crate::collector::RejectedDocCursor;
 use crate::docset::{fill_all_candidates_mask, COLLECT_BLOCK_BUFFER_LEN};
 use crate::fastfield::AliveBitSet;
 use crate::query::{
@@ -547,43 +548,71 @@ impl<'a> RowGate<'a> {
     }
 
     /// Gates a cluster whose DocIds column is `doc_ids`, writing the kept cluster-local offsets.
-    pub(crate) fn select(&self, doc_ids: &[DocId], offsets: &mut Vec<u32>) -> GatedRows {
+    pub(crate) fn select(
+        &self,
+        doc_ids: &[DocId],
+        offsets: &mut Vec<u32>,
+        rejected: &[DocId],
+    ) -> GatedRows {
         offsets.clear();
-        let verdicts = match self {
+        if self.is_open() && rejected.is_empty() {
+            return GatedRows {
+                all: true,
+                pruned_filter: 0,
+                pruned_dead: 0,
+            };
+        }
+        let verdicts = if rejected.is_empty() {
+            self.select_rows(doc_ids, offsets, |_| true)
+        } else {
+            let mut rejected = RejectedDocCursor::new(rejected);
+            self.select_rows(doc_ids, offsets, |doc| !rejected.contains(doc))
+        };
+        let all = self.is_open() && verdicts.kept == doc_ids.len();
+        if all {
+            offsets.clear();
+        }
+        GatedRows {
+            all,
+            pruned_filter: doc_ids.len() - verdicts.matched,
+            pruned_dead: verdicts.matched - verdicts.kept,
+        }
+    }
+
+    #[inline]
+    fn select_rows(
+        &self,
+        doc_ids: &[DocId],
+        offsets: &mut Vec<u32>,
+        mut accepted: impl FnMut(DocId) -> bool,
+    ) -> GateCounts {
+        match self {
             RowGate::Pending => unreachable!("routed filter must be collected before scoring"),
-            RowGate::Open => {
-                return GatedRows {
-                    all: true,
-                    pruned_filter: 0,
-                    pruned_dead: 0,
-                }
-            }
+            RowGate::Open => gate(doc_ids, offsets, |doc| RowVerdict {
+                matches: true,
+                keep: accepted(doc),
+            }),
             RowGate::AliveOnly(alive) => gate(doc_ids, offsets, |doc| {
                 let alive = alive.is_alive(doc);
                 RowVerdict {
                     matches: true,
-                    keep: alive,
+                    keep: alive & accepted(doc),
                 }
             }),
             RowGate::FilterOnly(filter) => gate(doc_ids, offsets, |doc| {
                 let matches = filter.contains(doc);
                 RowVerdict {
                     matches,
-                    keep: matches,
+                    keep: matches & accepted(doc),
                 }
             }),
             RowGate::FilterAndAlive { filter, alive } => gate(doc_ids, offsets, |doc| {
                 let matches = filter.contains(doc);
                 RowVerdict {
                     matches,
-                    keep: matches & alive.is_alive(doc),
+                    keep: matches & alive.is_alive(doc) & accepted(doc),
                 }
             }),
-        };
-        GatedRows {
-            all: false,
-            pruned_filter: doc_ids.len() - verdicts.matched,
-            pruned_dead: verdicts.matched - verdicts.kept,
         }
     }
 }
@@ -607,7 +636,7 @@ struct GateCounts {
 fn gate(
     doc_ids: &[DocId],
     offsets: &mut Vec<u32>,
-    verdict: impl Fn(DocId) -> RowVerdict,
+    mut verdict: impl FnMut(DocId) -> RowVerdict,
 ) -> GateCounts {
     offsets.resize(doc_ids.len(), 0);
     let mut kept = 0usize;

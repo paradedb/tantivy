@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::collector::sort_key::{Comparator, NaturalComparator};
 use crate::collector::{
-    compare_for_top_k, AtomicSharedThreshold, Collector, ComparableDoc, SegmentCollector,
-    SegmentSortKeyComputer, SharedThresholdArc, SortKeyComputer,
+    compare_for_top_k, AtomicSharedThreshold, Collector, ComparableDoc, RejectedDocs,
+    SegmentCollector, SegmentSortKeyComputer, SharedThresholdArc, SortKeyComputer,
 };
 use crate::index::SegmentReader;
 use crate::query::Weight;
@@ -92,6 +92,7 @@ type PreparedCell = Arc<OnceLock<Arc<QuantizedQueryCtx>>>;
 /// Builds a [`TopDocsByVectorSimilarity`] collector.
 #[derive(Clone)]
 pub struct TopDocsByVectorSimilarityBuilder<T: VectorElement, S = NoTieBreak> {
+    rejected_docs: RejectedDocs,
     field: Field,
     query: Arc<Vec<T>>,
     limit: usize,
@@ -115,6 +116,7 @@ impl<T: VectorElement> TopDocsByVectorSimilarityBuilder<T, NoTieBreak> {
             max_scan_levels: usize::MAX,
             shared_threshold: None,
             tie_break: NoTieBreak,
+            rejected_docs: RejectedDocs::new(),
         }
     }
 }
@@ -124,6 +126,11 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarityBuilder<T, S> {
     /// `limit + offset`.
     pub fn and_offset(mut self, offset: usize) -> Self {
         self.offset = offset;
+        self
+    }
+
+    pub(crate) fn with_rejected_docs(mut self, docs: RejectedDocs) -> Self {
+        self.rejected_docs = docs;
         self
     }
 
@@ -167,6 +174,7 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarityBuilder<T, S> {
             max_scan_levels: self.max_scan_levels,
             shared_threshold: self.shared_threshold,
             tie_break,
+            rejected_docs: self.rejected_docs,
         }
     }
 
@@ -192,7 +200,7 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarityBuilder<T, S> {
                 "post-filtering requires quantized vector scanning".into(),
             ));
         }
-        PreparedVectorSearch::prepare(
+        let mut prepared = PreparedVectorSearch::prepare(
             self.field,
             self.limit.saturating_add(self.offset),
             &self.probe_params,
@@ -200,7 +208,11 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarityBuilder<T, S> {
             segments,
             budget,
             on_segment,
-        )
+        )?;
+        for segment in &mut prepared.segments {
+            segment.rejected_docs = self.rejected_docs.get(&segment.ordinal).cloned();
+        }
+        Ok(prepared)
     }
 
     /// Convenience orchestration: prepares filters, ranks only routed segments, then builds a
@@ -882,7 +894,7 @@ where
         totals[i].append(&measured);
         on_segment(i);
         let (plan, result) = result?;
-        plans.push(plan);
+        plans.push(plan.zip(prepared));
         finished.push(result);
     }
     let candidates = collector.inputs.candidates.iter().filter_map(|c| {
@@ -916,7 +928,7 @@ where
     {
         let (result, measured) = measure(|| -> Result<_> {
             let _init = enter_vector_stage(VectorStage::ScanInit);
-            let Some(plan) = plan else {
+            let Some((plan, prepared)) = plan else {
                 return Ok((None, None, None));
             };
             let capacity = plan.capacity_hint();
@@ -938,8 +950,8 @@ where
                 admission_pruning_disabled: false,
             };
             let source = match plan {
-                ScanInput::Routed { filter, budget, .. } => {
-                    GlobalSource::Router(RouterClusters::for_global(
+                ScanInput::Routed { filter, budget, .. } => GlobalSource::Router(
+                    RouterClusters::for_global(
                         reader,
                         budget,
                         filter,
@@ -957,8 +969,9 @@ where
                                     .kind()
                                     .empty_metrics()
                             }),
-                    ))
-                }
+                    )
+                    .with_rejected_docs(prepared.rejected_docs()),
+                ),
                 ScanInput::Located { docs, budget, .. } => {
                     reserved += budget.total;
                     GlobalSource::RouterBypass(MatchClusters::locate(
@@ -966,6 +979,7 @@ where
                         docs,
                         &segment.reader,
                         budget,
+                        prepared.rejected_docs(),
                     )?)
                 }
                 ScanInput::Flat { .. } => unreachable!(),
@@ -1272,7 +1286,7 @@ mod ivf_e2e_tests {
     use crate::vector::diagnostics::VectorStorageFormat;
     use crate::vector::distance::l2_squared_bytes;
     use crate::vector::params::{LocatedPath, ProbeParams};
-    use crate::vector::stats::AccessPath;
+    use crate::vector::stats::{AccessPath, SegmentScanKind};
     use crate::vector::test_support::{FixtureSpec, Layout};
     use crate::vector::tests::{exhaustive_params, ground_truth, Grid2DClusterer, TestVectorIndex};
     use crate::vector::{
@@ -1340,6 +1354,91 @@ mod ivf_e2e_tests {
                     .unwrap();
                 let actual = searcher.search(&AllQuery, &collector)?;
                 assert_eq!(actual.results, expected, "IVF query={query:?} k={k}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn top_docs_rejects_before_vector_offsets() -> Result<()> {
+        let flat = FixtureSpec::flat(
+            Metric::L2,
+            2,
+            (0..12).map(|i| Some(vec![i as f32, 0.0])).collect(),
+        )
+        .label("matches", |_| true)
+        .deletes(&[0])
+        .build()?;
+        let ivf_dim = 64;
+        let ivf = FixtureSpec::clustered(Metric::L2, ivf_dim, 8, 256)
+            .segments(2)
+            .schedule(&[1, 4])
+            .label("matches", |i| i % 16 == 0)
+            .deletes(&[0])
+            .build()?;
+        for (fixture, dim, located, expected_kind, expected_path) in [
+            (
+                &flat,
+                2,
+                LocatedPath::Off,
+                SegmentScanKind::Flat,
+                AccessPath::Routed,
+            ),
+            (
+                &ivf,
+                ivf_dim,
+                LocatedPath::Off,
+                SegmentScanKind::Ivf,
+                AccessPath::Routed,
+            ),
+            (
+                &ivf,
+                ivf_dim,
+                LocatedPath::Auto,
+                SegmentScanKind::Ivf,
+                AccessPath::Located,
+            ),
+        ] {
+            let searcher = fixture.index.reader()?.searcher();
+            let filter = fixture.filter("matches");
+            let query = vec![0.0; dim];
+            let mut expected = fixture.oracle(&filter, &query, 6)?;
+            assert_eq!(expected.len(), 6);
+            let rejected = expected.drain(..2).map(|(_, address)| address);
+            let builder = TopDocs::with_limit(3)
+                .and_offset(1)
+                .ignore(rejected)
+                .order_by_similarity(fixture.field, query)
+                .with_probe_params(ProbeParams {
+                    located,
+                    exact_plan: false,
+                    ..exhaustive_params(8)
+                });
+            let collector = builder.clone().build_for_searcher(&searcher, &filter)?;
+            let single_segment_fruits = searcher.search(&filter, &collector)?;
+
+            let segments: Vec<_> = searcher
+                .segment_readers()
+                .iter()
+                .enumerate()
+                .map(|(ord, reader)| VectorSegment::from((ord as u32, reader)))
+                .collect();
+            let weight = fixture.weight(&filter)?;
+            let collector = builder.build_for_segments(weight.as_ref(), &segments, |_| {})?;
+            let global_fruit = collector.merge_fruits(collector.collect_segments(
+                weight.as_ref(),
+                &segments,
+                |_| {},
+            )?)?;
+            for fruit in [single_segment_fruits, global_fruit] {
+                assert_eq!(fruit.results, expected[1..]);
+                assert!(
+                    fruit
+                        .stats
+                        .iter()
+                        .all(|stats| stats.kind == expected_kind
+                            && stats.access_path == expected_path)
+                );
             }
         }
         Ok(())

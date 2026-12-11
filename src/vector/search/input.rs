@@ -10,7 +10,7 @@ use crate::vector::search::segment::plan::{located_cap, PlanReport, ScanInput};
 use crate::vector::search::source::controller::{SharedVectorWork, WorkBudget, WorkUnits};
 use crate::vector::telemetry::{measure, StageTotals};
 use crate::vector::{ProbeParams, VectorFilterStrategy};
-use crate::{Result, SegmentOrdinal, TantivyError};
+use crate::{DocId, Result, SegmentOrdinal, TantivyError};
 
 /// A segment handle shared by preparation, routing and scanning.
 /// Construct from `(ordinal, &reader)`, then pass it to the builder's `prepare` method.
@@ -24,6 +24,7 @@ pub struct VectorSegment {
     /// Coarse partition centroid in the indexed vector field's coordinate space.
     pub partition_centroid: Option<Arc<[f32]>>,
     pub(crate) scan: Option<ScanInput>,
+    pub(crate) rejected_docs: Option<Arc<[DocId]>>,
 }
 
 impl From<(SegmentOrdinal, &SegmentReader)> for VectorSegment {
@@ -33,6 +34,7 @@ impl From<(SegmentOrdinal, &SegmentReader)> for VectorSegment {
             reader: reader.clone(),
             partition_centroid: None,
             scan: None,
+            rejected_docs: None,
         }
     }
 }
@@ -79,6 +81,10 @@ impl VectorSearchBudget {
 }
 
 impl VectorSegment {
+    pub(crate) fn rejected_docs(&self) -> &[DocId] {
+        self.rejected_docs.as_deref().unwrap_or_default()
+    }
+
     pub(crate) fn routed(&self) -> bool {
         matches!(self.scan, Some(ScanInput::Routed { .. }))
     }

@@ -1,8 +1,11 @@
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::collector::sort_key::shared_threshold::SharedThresholdArcOpt;
 use crate::collector::sort_key::{Comparator, SegmentSortKeyComputer, SortKeyComputer};
-use crate::collector::{Collector, SegmentCollector, TopNComputer};
+use crate::collector::{
+    Collector, RejectedDocCursor, RejectedDocs, SegmentCollector, TopNComputer,
+};
 use crate::query::Weight;
 use crate::schema::Schema;
 use crate::{DocAddress, DocId, Result, Score, SegmentOrdinal, SegmentReader};
@@ -12,6 +15,7 @@ where TSortKeyComputer: SortKeyComputer
 {
     sort_key_computer: TSortKeyComputer,
     doc_range: Range<usize>,
+    rejected_docs: RejectedDocs,
     shared_threshold: SharedThresholdArcOpt<
         <<TSortKeyComputer as SortKeyComputer>::Child as SegmentSortKeyComputer>::SegmentSortKey,
     >,
@@ -20,11 +24,16 @@ where TSortKeyComputer: SortKeyComputer
 impl<TSortKeyComputer> TopBySortKeyCollector<TSortKeyComputer>
 where TSortKeyComputer: SortKeyComputer
 {
-    pub fn new(sort_key_computer: TSortKeyComputer, doc_range: Range<usize>) -> Self {
+    pub fn new(
+        sort_key_computer: TSortKeyComputer,
+        doc_range: Range<usize>,
+        rejected_docs: RejectedDocs,
+    ) -> Self {
         let shared_threshold = sort_key_computer.shared_threshold();
         TopBySortKeyCollector {
             sort_key_computer,
             doc_range,
+            rejected_docs,
             shared_threshold,
         }
     }
@@ -61,6 +70,11 @@ where TSortKeyComputer: SortKeyComputer + Send + Sync + 'static
             topn_computer,
             segment_ord,
             segment_sort_key_computer,
+            rejected_docs: self
+                .rejected_docs
+                .get(&segment_ord)
+                .cloned()
+                .map(RejectedDocCursor::new),
         })
     }
 
@@ -118,6 +132,7 @@ where
     pub(crate) topn_computer: TopNComputer<TSegmentSortKeyComputer::SegmentSortKey, DocId, C>,
     pub(crate) segment_ord: SegmentOrdinal,
     pub(crate) segment_sort_key_computer: TSegmentSortKeyComputer,
+    pub(crate) rejected_docs: Option<RejectedDocCursor<Arc<[DocId]>>>,
 }
 
 impl<TSegmentSortKeyComputer, C> SegmentCollector
@@ -129,6 +144,13 @@ where
     type Fruit = Vec<(TSegmentSortKeyComputer::SortKey, DocAddress)>;
 
     fn collect(&mut self, doc: DocId, score: Score) {
+        if self
+            .rejected_docs
+            .as_mut()
+            .is_some_and(|docs| docs.contains(doc))
+        {
+            return;
+        }
         self.segment_sort_key_computer.compute_sort_key_and_collect(
             doc,
             score,

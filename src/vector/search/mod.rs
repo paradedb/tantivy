@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::collector::sort_key::{Comparator, NaturalComparator};
 use crate::collector::{
-    AtomicSharedThreshold, SegmentSortKeyComputer, SharedThreshold, TopNComputer,
+    AtomicSharedThreshold, RejectedDocCursor, SegmentSortKeyComputer, SharedThreshold, TopNComputer,
 };
 use crate::query::Weight;
 use crate::schema::Field;
@@ -321,7 +321,8 @@ impl<T: VectorElement> SegmentSearcher<T> {
                     filter,
                     &self.segment.reader,
                     self.shared_work.clone(),
-                );
+                )
+                .with_rejected_docs(self.segment.rejected_docs());
                 scan.run(&mut clusters)?;
                 let mut window = self.ranked.len().max(1);
                 while scan.needs_more_matches()
@@ -359,8 +360,13 @@ impl<T: VectorElement> SegmentSearcher<T> {
                 SourceReport::Router(clusters.finish())
             }
             ScanInput::Located { docs, budget, .. } => {
-                let mut clusters =
-                    MatchClusters::locate(&self.reader, docs, &self.segment.reader, budget)?;
+                let mut clusters = MatchClusters::locate(
+                    &self.reader,
+                    docs,
+                    &self.segment.reader,
+                    budget,
+                    self.segment.rejected_docs(),
+                )?;
                 scan.run(&mut clusters)?;
                 SourceReport::Matches(clusters.finish())
             }
@@ -404,7 +410,12 @@ impl<T: VectorElement> SegmentSearcher<T> {
             &self.segment.reader,
             filter,
         )?;
+        let rejected = self.segment.rejected_docs();
+        let mut rejected = (!rejected.is_empty()).then(|| RejectedDocCursor::new(rejected));
         for doc in docs {
+            if rejected.as_mut().is_some_and(|cursor| cursor.contains(doc)) {
+                continue;
+            }
             let Some(vbytes) = self.reader.vector_bytes(doc)? else {
                 continue;
             };

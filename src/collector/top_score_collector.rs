@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +18,42 @@ use crate::fastfield::FastValue;
 use crate::schema::Field;
 use crate::vector::{TopDocsByVectorSimilarityBuilder, VectorElement};
 use crate::{DocAddress, DocId, Order, Score, SegmentOrdinal, SegmentReader};
+
+pub(crate) type RejectedDocs = HashMap<SegmentOrdinal, Arc<[DocId]>>;
+
+/// Walks sorted rejects alongside candidates, repositioning when doc IDs go backwards.
+pub(crate) struct RejectedDocCursor<D> {
+    docs: D,
+    next: usize,
+    previous_doc: DocId,
+}
+
+impl<D: AsRef<[DocId]>> RejectedDocCursor<D> {
+    pub(crate) fn new(docs: D) -> Self {
+        Self {
+            docs,
+            next: 0,
+            previous_doc: DocId::MAX,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&mut self, doc: DocId) -> bool {
+        let docs = self.docs.as_ref();
+        if doc < self.previous_doc {
+            self.next = docs.partition_point(|&rejected| rejected < doc);
+        }
+        self.previous_doc = doc;
+
+        while let Some(&rejected) = docs.get(self.next) {
+            if rejected >= doc {
+                return rejected == doc;
+            }
+            self.next += 1;
+        }
+        false
+    }
+}
 
 /// The `TopDocs` collector keeps track of the top `K` documents
 /// sorted by their score.
@@ -63,6 +101,7 @@ use crate::{DocAddress, DocId, Order, Score, SegmentOrdinal, SegmentReader};
 pub struct TopDocs {
     limit: usize,
     offset: usize,
+    rejected_docs: RejectedDocs,
 }
 
 impl fmt::Debug for TopDocs {
@@ -80,6 +119,7 @@ impl TopDocs {
         TopDocs {
             limit: doc_range.end.saturating_sub(doc_range.start),
             offset: doc_range.start,
+            rejected_docs: RejectedDocs::new(),
         }
     }
 
@@ -94,7 +134,7 @@ impl TopDocs {
     /// The method panics if limit is 0
     pub fn with_limit(limit: usize) -> TopDocs {
         assert_ne!(limit, 0, "Limit must be greater than 0");
-        TopDocs { limit, offset: 0 }
+        Self::for_doc_range(0..limit)
     }
 
     /// Skip the first "offset" documents when collecting.
@@ -139,10 +179,31 @@ impl TopDocs {
     /// ```
     #[must_use]
     pub fn and_offset(self, offset: usize) -> TopDocs {
-        TopDocs {
-            limit: self.limit,
-            offset,
+        TopDocs { offset, ..self }
+    }
+
+    /// Ignores these addresses before ranking and applying the offset.
+    ///
+    /// Addresses must belong to the searcher's segment snapshot. Calling this again replaces
+    /// the previous list.
+    #[must_use]
+    pub fn ignore(mut self, docs: impl IntoIterator<Item = DocAddress>) -> Self {
+        let mut by_segment = HashMap::<_, Vec<_>>::new();
+        for doc in docs {
+            by_segment
+                .entry(doc.segment_ord)
+                .or_default()
+                .push(doc.doc_id);
         }
+        self.rejected_docs = by_segment
+            .into_iter()
+            .map(|(ordinal, mut docs)| {
+                docs.sort_unstable();
+                docs.dedup();
+                (ordinal, docs.into())
+            })
+            .collect();
+        self
     }
 
     /// Set top-K to rank documents by a given fast field.
@@ -226,7 +287,7 @@ impl TopDocs {
 
     /// Order docs by decreasing BM25 similarity score.
     pub fn order_by_score(self) -> impl Collector<Fruit = Vec<(Score, DocAddress)>> {
-        TopBySortKeyCollector::new(SortBySimilarityScore::new(), self.doc_range())
+        self.order_by(SortBySimilarityScore::new())
     }
 
     /// Set top-K to rank documents by a given fast field.
@@ -328,7 +389,7 @@ impl TopDocs {
     where
         TSortKey: 'static + Clone + Send + Sync + std::fmt::Debug,
     {
-        TopBySortKeyCollector::new(sort_key_computer, self.doc_range())
+        TopBySortKeyCollector::new(sort_key_computer, self.doc_range(), self.rejected_docs)
     }
 
     /// Ranks documents by similarity to a query vector against a
@@ -361,7 +422,9 @@ impl TopDocs {
     where
         T: VectorElement,
     {
-        TopDocsByVectorSimilarityBuilder::new(field, query, self.limit).and_offset(self.offset)
+        TopDocsByVectorSimilarityBuilder::new(field, query, self.limit)
+            .and_offset(self.offset)
+            .with_rejected_docs(self.rejected_docs)
     }
 
     /// Helper function to tweak the similarity score of documents using a function.
@@ -860,10 +923,11 @@ fn push_assuming_capacity<T>(el: T, buf: &mut Vec<T>) {
 mod tests {
     use proptest::prelude::*;
 
-    use super::{TopDocs, TopNComputer};
+    use super::{RejectedDocCursor, TopDocs, TopNComputer};
     use crate::collector::sort_key::{ComparatorEnum, NaturalComparator, ReverseComparator};
     use crate::collector::top_collector::ComparableDoc;
     use crate::collector::{Collector, DocSetCollector};
+    use crate::indexer::NoMergePolicy;
     use crate::query::{AllQuery, Query, QueryParser};
     use crate::schema::{Field, Schema, FAST, STORED, TEXT};
     use crate::time::format_description::well_known::Rfc3339;
@@ -1482,6 +1546,62 @@ mod tests {
 
     const TITLE: &str = "title";
     const SIZE: &str = "size";
+
+    #[test]
+    fn reject_cursor_handles_repeated_and_out_of_order_docs() {
+        let rejected = [2, 7, 41];
+        let mut cursor = RejectedDocCursor::new(rejected);
+        for doc in [2, 2, 3, 7, 40, 41, 42, 0, 2, 41, 7, 6, 41] {
+            assert_eq!(cursor.contains(doc), rejected.binary_search(&doc).is_ok());
+        }
+    }
+
+    #[test]
+    fn top_docs_rejects_before_score_and_field_offsets() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let title = schema_builder.add_text_field(TITLE, TEXT);
+        let size = schema_builder.add_u64_field(SIZE, FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests()?;
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        for sizes in [[3u64, 1], [4, 2]] {
+            for value in sizes {
+                writer.add_document(doc!(title => "beer", size => value))?;
+            }
+            writer.commit()?;
+        }
+        let searcher = index.reader()?.searcher();
+        assert_eq!(searcher.segment_readers().len(), 2);
+        let query = QueryParser::for_index(&index, vec![title]).parse_query("beer")?;
+        let reject = DocAddress::new(0, 0);
+        let top_docs = || {
+            TopDocs::with_limit(1)
+                .ignore([reject, reject])
+                .and_offset(1)
+        };
+
+        let mut scores =
+            searcher.search(query.as_ref(), &TopDocs::with_limit(4).order_by_score())?;
+        scores.retain(|&(_, address)| address != reject);
+        assert_eq!(
+            searcher.search(query.as_ref(), &top_docs().order_by_score())?,
+            scores[1..2]
+        );
+
+        let mut sizes = searcher.search(
+            query.as_ref(),
+            &TopDocs::with_limit(4).order_by_u64_field(SIZE, Order::Desc),
+        )?;
+        sizes.retain(|&(_, address)| address != reject);
+        assert_eq!(
+            searcher.search(
+                query.as_ref(),
+                &top_docs().order_by_u64_field(SIZE, Order::Desc)
+            )?,
+            sizes[1..2]
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_top_field_collector_not_at_capacity() -> crate::Result<()> {
