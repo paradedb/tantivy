@@ -115,6 +115,8 @@ pub(crate) mod write;
 #[cfg(test)]
 mod distinct_measure;
 #[cfg(test)]
+mod distinct_measure_m2b;
+#[cfg(test)]
 mod distinct_measure_m3;
 #[cfg(test)]
 mod exhaustive_metric_tests;
