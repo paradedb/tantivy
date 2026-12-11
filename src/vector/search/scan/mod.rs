@@ -1137,8 +1137,11 @@ where
                 let rows = state.candidates.rows(b);
                 offsets.clear();
                 offsets.extend(group.iter().map(|&(_, i)| rows.offsets.unwrap()[i - first]));
+                // The block's doc ids, one per candidate, where the source handed them.
+                let block_docs = rows.docs;
                 let selected = ClusterRows {
                     offsets: Some(&offsets),
+                    docs: None,
                     ..rows
                 };
                 state.admission_columns.truncate(0);
@@ -1185,16 +1188,19 @@ where
                         .late_filter_uppers
                         .push((BlockAddress::new(cluster as u32, offset), upper.0));
                     if threshold.is_none_or(|bar| upper.0 >= bar) {
-                        let docs = doc_cache.entry(cluster).or_default();
-                        if docs.is_empty() {
-                            self.reader.read_doc_ids(cluster, docs)?;
-                        }
+                        let doc = match block_docs {
+                            Some(docs) => docs[group[i].1 - first],
+                            None => {
+                                let docs = doc_cache.entry(cluster).or_default();
+                                if docs.is_empty() {
+                                    self.reader.read_doc_ids(cluster, docs)?;
+                                }
+                                docs[offset as usize]
+                            }
+                        };
                         refined.push(RankedCandidate {
                             sim: Similarity::new(upper.0),
-                            node: Reverse((
-                                docs[offset as usize],
-                                BlockAddress::new(cluster as u32, offset),
-                            )),
+                            node: Reverse((doc, BlockAddress::new(cluster as u32, offset))),
                         });
                     }
                 }
