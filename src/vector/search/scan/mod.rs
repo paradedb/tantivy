@@ -449,7 +449,11 @@ impl<'a, G: RowKeys> QuantizedState<'a, G> {
         }
         self.candidates
             .read_keys(self.candidates.blocks() - 1, bound, keys)?;
-        bound.offer(self.candidates.entries(at, self.segment_ord));
+        bound.offer(
+            self.candidates
+                .entries(at, self.segment_ord)
+                .filter(|candidate| keys.accepts(candidate.by)),
+        );
         Ok(())
     }
 
@@ -652,7 +656,12 @@ impl<'a, G: RowKeys> QuantizedState<'a, G> {
                     self.candidates.read_keys(b, bound, keys)?;
                 }
             }
-            bound.offer(self.candidates.live_offers(self.segment_ord));
+            bound.offer(
+                self.candidates
+                    .live_offers(self.segment_ord)
+                    .into_iter()
+                    .filter(|candidate| keys.accepts(candidate.by)),
+            );
         }
         let kth = bound.shared_threshold();
         let segment_ord = self.segment_ord;
@@ -925,8 +934,10 @@ where
         self.late_filter.is_some() && self.bound.shared_threshold().is_none()
     }
 
-    pub(crate) fn swap_topk(&mut self, top: &mut TopK<G::By>) {
-        self.bound.swap_topk(top);
+    pub(crate) fn swap_topk(&mut self, top: Option<&mut TopK<G::By>>) {
+        if let Some(top) = top {
+            self.bound.swap_topk(top);
+        }
     }
 
     /// Scores one segment: shortlists each cluster `source` supplies, narrows the shortlist one

@@ -27,7 +27,7 @@ use crate::vector::search::input::VectorSegment;
 use crate::vector::search::prepared::{QuantizedQueryCtx, ScoringQuery, VectorQuery};
 use crate::vector::search::scan::bound::{ByGroup, GroupKey, PruningBound, TopK};
 use crate::vector::search::scan::heap::{ResultHeap, TieBreakHits};
-use crate::vector::search::scan::keys::{DistinctReport, GroupKeys, NoKeys, RowKeys};
+use crate::vector::search::scan::keys::{DistinctKey, DistinctReport, GroupKeys, NoKeys, RowKeys};
 #[cfg(test)]
 use crate::vector::search::scan::plan::PlanOverride;
 use crate::vector::search::scan::{ScanConfig, SegmentScan};
@@ -76,7 +76,7 @@ pub(crate) struct SegmentSearcher<T: VectorElement> {
     pub(crate) collector_topk: Option<Arc<Mutex<TopK>>>,
     /// The key column of a distinct search and the best exact score per key from segments its
     /// collector has finished; the scan then keeps one hit per key and seeds its bound from them.
-    distinct: Option<(Field, Arc<Mutex<TopK<ByGroup>>>)>,
+    distinct: Option<(DistinctKey, Arc<Mutex<TopK<ByGroup>>>)>,
     /// The threshold this scan publishes. Defaults to a process-local
     /// [`AtomicSharedThreshold`] until the collector installs its shared slot.
     pub(crate) shared_topk_threshold: Arc<dyn SharedThreshold<Score>>,
@@ -136,7 +136,7 @@ impl<T: VectorElement> SegmentSearcher<T> {
     /// Keeps one hit per value of the key column, seeding the bound from the keys' top-k.
     pub(crate) fn with_distinct(
         mut self,
-        distinct: Option<(Field, Arc<Mutex<TopK<ByGroup>>>)>,
+        distinct: Option<(DistinctKey, Arc<Mutex<TopK<ByGroup>>>)>,
     ) -> Self {
         self.distinct = distinct;
         self
@@ -265,12 +265,14 @@ impl<T: VectorElement> SegmentSearcher<T> {
         let order = (tie_break, tie_comparator);
         match &self.distinct {
             None => self.search(top_n, order, weight, NoKeys, self.collector_topk.as_deref()),
-            Some((field, seed)) => {
+            Some((key, seed)) => {
                 let keys = {
                     let _init = enter_vector_stage(VectorStage::ScanInit);
-                    GroupKeys::open(&self.segment.reader, *field)?
+                    GroupKeys::open(&self.segment.reader, *key)?
                 };
-                self.search(top_n, order, weight, keys, Some(seed))
+                let seed =
+                    (!key.uses_local_keys(self.segment.reader.schema())).then_some(seed.as_ref());
+                self.search(top_n, order, weight, keys, seed)
             }
         }
     }
@@ -352,7 +354,12 @@ impl<T: VectorElement> SegmentSearcher<T> {
             #[cfg(test)]
             admission_pruning_disabled: self.admission_pruning_disabled,
         };
-        let mut bound = PruningBound::new(top_n, Arc::clone(&self.shared_topk_threshold));
+        let local_keys = self
+            .distinct
+            .as_ref()
+            .is_some_and(|(key, _)| key.uses_local_keys(self.segment.reader.schema()));
+        let mut bound = PruningBound::new(top_n, Arc::clone(&self.shared_topk_threshold))
+            .with_local_keys(local_keys);
         if let Some(seed) = seed {
             bound.seed(&seed.lock().unwrap());
         }
@@ -482,6 +489,9 @@ impl<T: VectorElement> SegmentSearcher<T> {
                 continue;
             }
             let by = keys.read(doc)?;
+            if !keys.accepts(by) {
+                continue;
+            }
             topn.add_ascending(by, (score, tie_break.segment_sort_key(doc, score)), doc);
         }
         drop(scan);

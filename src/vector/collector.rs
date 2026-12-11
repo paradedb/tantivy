@@ -26,10 +26,10 @@ use crate::vector::router::RoutingParams;
 use crate::vector::search::cluster_source::ClusterSource;
 use crate::vector::search::prepared::{invalid_query, QuantizedQueryCtx, VectorQuery};
 use crate::vector::search::scan::bound::{
-    ByGroup, Candidate as ScanCandidate, ExactMerge, GroupKey, PruningBound, TopK,
+    raise, ByGroup, Candidate as ScanCandidate, ExactMerge, GroupKey, PruningBound, TopK,
 };
 use crate::vector::search::scan::heap::TieBreakHits;
-use crate::vector::search::scan::keys::{check_key_field, GroupKeys, NoKeys, RowKeys};
+use crate::vector::search::scan::keys::{check_key_field, DistinctKey, GroupKeys, NoKeys, RowKeys};
 use crate::vector::search::scan::{
     best_estimates, best_estimates_first, RateApsState, ScanConfig, SegmentScan,
 };
@@ -104,7 +104,7 @@ pub struct TopDocsByVectorSimilarityBuilder<T: VectorElement, S = NoTieBreak> {
     /// Optional slot shared with other collectors searching the same query.
     shared_threshold: Option<SharedThresholdArc<Score>>,
     /// The key column of a distinct search.
-    distinct: Option<Field>,
+    distinct: Option<DistinctKey>,
     tie_break: S,
 }
 
@@ -164,7 +164,20 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarityBuilder<T, S> {
     /// segment whose key column holds several values for a document fails its search the same
     /// way. Every participant sharing a threshold slot must search with the same key.
     pub fn distinct_by(mut self, key: Field) -> Self {
-        self.distinct = Some(key);
+        self.distinct = Some(DistinctKey {
+            field: key,
+            skip_nulls: false,
+        });
+        self
+    }
+
+    /// Returns one hit per present key, excluding documents without a key before they can
+    /// contribute to the pruning cutoff.
+    pub fn distinct_by_non_null(mut self, key: Field) -> Self {
+        self.distinct = Some(DistinctKey {
+            field: key,
+            skip_nulls: true,
+        });
         self
     }
 
@@ -199,7 +212,7 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarityBuilder<T, S> {
         on_segment: impl FnMut(SegmentOrdinal),
     ) -> Result<PreparedVectorSearch> {
         if let (Some(key), Some(segment)) = (self.distinct, segments.first()) {
-            check_key_field(segment.reader.schema(), key)?;
+            check_key_field(segment.reader.schema(), key.field)?;
         }
         if self.max_scan_levels == 0
             && matches!(
@@ -330,7 +343,7 @@ pub struct TopDocsByVectorSimilarity<T: VectorElement, S = NoTieBreak> {
     /// segments seed their pruning-bound TopK from these for partial-k accounting.
     collector_topk: Arc<Mutex<TopK>>,
     /// The key column of a distinct search: results hold one hit per value.
-    distinct: Option<Field>,
+    distinct: Option<DistinctKey>,
     /// The best exact score per key from segments a distinct search has finished; what
     /// `collector_topk` is to a search without a key.
     collector_keys: Arc<Mutex<TopK<ByGroup>>>,
@@ -384,19 +397,64 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarity<T, S> {
 
     /// Adds a finished segment's hits to the collector's exact top-k: by key under a distinct
     /// search, else by document.
-    fn merge_hits<X>(&self, hits: &[((Score, X), DocAddress)], keys: &[GroupKey]) -> ExactMerge {
+    fn merge_hits<X>(
+        &self,
+        reader: &SegmentReader,
+        report: &SegmentReport,
+        hits: &[((Score, X), DocAddress)],
+        keys: &[GroupKey],
+    ) -> ExactMerge {
         match self.distinct {
             None => self
                 .collector_topk
                 .lock()
                 .unwrap()
                 .merge_exact(exact_hits::<NoKeys, X>(hits, keys)),
+            Some(key) if key.uses_local_keys(reader.schema()) => {
+                if let Some(((score, _), _)) = hits.last().filter(|_| {
+                    matches!(report, SegmentReport::Ivf { .. })
+                        && hits.len() == self.segment_top_n()
+                }) {
+                    raise(&*self.shared_topk_threshold, *score);
+                }
+                ExactMerge::default()
+            }
             Some(_) => self
                 .collector_keys
                 .lock()
                 .unwrap()
                 .merge_exact(exact_hits::<GroupKeys, X>(hits, keys)),
         }
+    }
+
+    fn result_keys<X>(
+        &self,
+        reader: &SegmentReader,
+        hits: &[((Score, X), DocAddress)],
+        keys: Vec<GroupKey>,
+        stats: &mut ProbeStats,
+    ) -> Result<Vec<ResultGroupKey>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key = self.distinct.expect("only distinct hits carry keys");
+        if !key.uses_local_keys(reader.schema()) {
+            return Ok(keys.into_iter().map(ResultGroupKey::Packed).collect());
+        }
+        let mut column = GroupKeys::open(reader, key)?;
+        let keys = keys
+            .into_iter()
+            .zip(hits)
+            .map(|(key, (_, doc))| {
+                column
+                    .resolve_text(key, doc.doc_id)
+                    .map(ResultGroupKey::Text)
+            })
+            .collect::<Result<_>>()?;
+        if let Some(distinct) = &mut stats.distinct {
+            distinct.term_decodes += column.report().unwrap().term_decodes;
+        }
+        Ok(keys)
     }
 
     /// The query prepared for `metric`, on first use, or the error for a refused query vector.
@@ -456,13 +514,19 @@ pub struct VectorSimilarityFruit {
     pub stats: Vec<ProbeStats>,
 }
 
+#[derive(Eq, Hash, PartialEq)]
+enum ResultGroupKey {
+    Packed(GroupKey),
+    Text(Option<Vec<u8>>),
+}
+
 /// One segment's results with their tie-break keys, before [`Collector::merge_fruits`].
 ///
 /// The merge orders by the same composite key as the segment heaps, then drops the tie-break.
 pub struct SegmentVectorFruit<K> {
     results: KeyedHits<K>,
     /// Each result's key under a distinct search; empty without one.
-    keys: Vec<GroupKey>,
+    keys: Vec<ResultGroupKey>,
     stats: ProbeStats,
 }
 
@@ -501,7 +565,7 @@ where
     fn check_schema(&self, schema: &Schema) -> Result<()> {
         VectorQuery::check_schema(self.field, &self.query, schema)?;
         if let Some(key) = self.distinct {
-            check_key_field(schema, key)?;
+            check_key_field(schema, key.field)?;
         }
         if self.tie_break.requires_scoring() {
             // No score is computed (`requires_scoring` is false), so every doc would tie.
@@ -571,6 +635,7 @@ where
         }
         let mut stats = self.segment_stats(report, totals);
         stats.record_shared_offer(merge);
+        let keys = self.result_keys(reader, &results, keys, &mut stats)?;
         Ok(SegmentVectorFruit {
             results,
             keys,
@@ -589,7 +654,7 @@ where
             let comparator = (NaturalComparator, self.tie_break.comparator());
             let mut stats = Vec::with_capacity(segment_fruits.len());
             let mut all: Vec<ComparableDoc<(Score, S::SortKey), DocAddress>> = Vec::new();
-            let mut keys: Vec<GroupKey> = Vec::new();
+            let mut keys = Vec::new();
             for fruit in segment_fruits {
                 stats.push(fruit.stats);
                 keys.extend(fruit.keys);
@@ -612,7 +677,7 @@ where
                 let mut seen = FxHashSet::default();
                 order
                     .into_iter()
-                    .filter(|&hit| seen.insert(keys[hit]))
+                    .filter(|&hit| seen.insert(&keys[hit]))
                     .skip(self.offset)
                     .take(self.limit)
                     .map(|hit| (all[hit].sort_key.0, all[hit].doc))
@@ -700,7 +765,7 @@ where
                 &mut tie_breaks,
                 &mut totals,
                 &mut on_scan,
-                &self.collector_topk,
+                Some(&self.collector_topk),
                 &|_| Ok(NoKeys),
             ),
             Some(key) => search_global(
@@ -711,7 +776,8 @@ where
                 &mut tie_breaks,
                 &mut totals,
                 &mut on_scan,
-                &self.collector_keys,
+                (!key.uses_local_keys(segments[0].reader.schema()))
+                    .then_some(self.collector_keys.as_ref()),
                 &|i: usize| GroupKeys::open(&segments[i].reader, key),
             ),
         }?;
@@ -719,24 +785,26 @@ where
             .into_iter()
             .zip(tie_breaks)
             .zip(totals)
-            .map(|(((hits, keys, report), tie_break), totals)| {
-                let merge = self.merge_hits(&hits, &keys);
+            .zip(segments)
+            .map(|((((hits, keys, report), tie_break), totals), segment)| {
+                let merge = self.merge_hits(&segment.reader, &report, &hits, &keys);
                 let mut stats = self.segment_stats(report, totals);
                 stats.record_shared_offer(merge);
+                let keys = self.result_keys(&segment.reader, &hits, keys, &mut stats)?;
                 let results = hits
                     .into_iter()
                     .map(|((score, key), address)| {
                         ((score, tie_break.convert_segment_sort_key(key)), address)
                     })
                     .collect();
-                SegmentVectorFruit {
+                Ok(SegmentVectorFruit {
                     results,
                     keys,
                     stats,
-                }
+                })
             })
             .collect();
-        Ok(fruits)
+        fruits
     }
 
     fn validate_input(&self, ordinal: SegmentOrdinal, reader: &SegmentReader) -> Result<()> {
@@ -840,7 +908,7 @@ where
         )?;
         let merge = {
             let _assembly = enter_vector_stage(VectorStage::ResultAssembly);
-            self.merge_hits(&hits, &keys)
+            self.merge_hits(reader, &report, &hits, &keys)
         };
         // A segment key can be a term ordinal: lift it before it leaves the segment.
         let results = hits
@@ -867,7 +935,7 @@ enum GlobalSource<'a> {
 fn refine_candidates<T, K, C, G>(
     scans: &mut [Option<SegmentScan<'_, T, K, C, G>>],
     candidates: &[ScanCandidate],
-    topk: &mut TopK<G::By>,
+    topk: &mut Option<TopK<G::By>>,
     totals: &mut [StageTotals],
     on_segment: &mut impl FnMut(usize),
 ) -> Result<()>
@@ -879,9 +947,9 @@ where
 {
     for (j, scan) in scans.iter_mut().enumerate() {
         let Some(scan) = scan else { continue };
-        scan.swap_topk(topk);
+        scan.swap_topk(topk.as_mut());
         let (result, measured) = measure(|| scan.refine_topk(candidates));
-        scan.swap_topk(topk);
+        scan.swap_topk(topk.as_mut());
         totals[j].append(&measured);
         on_segment(j);
         result?;
@@ -902,7 +970,7 @@ fn search_global<T, S, G>(
     tie_breaks: &mut [S::Child],
     totals: &mut [StageTotals],
     on_segment: &mut impl FnMut(usize),
-    seed: &Mutex<TopK<G::By>>,
+    seed: Option<&Mutex<TopK<G::By>>>,
     open_keys: &dyn Fn(usize) -> Result<G>,
 ) -> Result<Vec<(TieBreakHits<S::Child>, Vec<GroupKey>, SegmentReport)>>
 where
@@ -942,7 +1010,7 @@ where
     };
     global_budget.total = global_budget.total
         * (assigned_rows as f64 / collector.inputs.prepared.budget.rows.max(1) as f64);
-    let mut topk = seed.lock().unwrap().clone();
+    let mut topk = seed.map(|seed| seed.lock().unwrap().clone());
     let mut plans = Vec::with_capacity(vectors.len());
     let mut finished = Vec::with_capacity(vectors.len());
     for (i, (segment, tie_break)) in segments.iter().zip(tie_breaks.iter_mut()).enumerate() {
@@ -961,7 +1029,9 @@ where
                         collector.tie_break.comparator(),
                         weight,
                     )?;
-                    topk.merge_exact(exact_hits::<G, _>(&hits, &keys));
+                    if let Some(topk) = &mut topk {
+                        topk.merge_exact(exact_hits::<G, _>(&hits, &keys));
+                    }
                     Ok((None, Some((hits, keys, report))))
                 }
                 Some(input) => Ok((Some(input.clone()), None)),
@@ -1097,7 +1167,8 @@ where
             backend.reader().index().unwrap(),
             backend.scoring_query(),
             config,
-            PruningBound::new(top_n, Arc::clone(&collector.shared_topk_threshold)),
+            PruningBound::new(top_n, Arc::clone(&backend.shared_topk_threshold))
+                .with_local_keys(seed.is_none()),
             open_keys(i)?,
             backend.segment_ord(),
             (tie_break, collector.tie_break.comparator()),
@@ -1117,13 +1188,13 @@ where
         };
         let (result, measured) = measure(|| {
             let mut scan = start_scan(i, pending_scans[i].take().unwrap())?;
-            scan.swap_topk(&mut topk);
+            scan.swap_topk(topk.as_mut());
             let _stage = enter_vector_stage(scan.shortlist_stage());
             while let Some(rows) = source.next()? {
                 let scored = scan.shortlist(&rows)?;
                 source.admitted(scored)?;
             }
-            scan.swap_topk(&mut topk);
+            scan.swap_topk(topk.as_mut());
             scans[i] = Some(scan);
             Ok::<_, TantivyError>(())
         });
@@ -1131,7 +1202,7 @@ where
         on_segment(i);
         result?;
     }
-    let mut rate = (top_n > 0 && !late_filter)
+    let mut rate = (top_n > 0 && !late_filter && topk.is_some())
         .then(|| RateApsState::new(collector.probe_params.adaptive_probing.is_some()));
     let mut recall_reached = false;
     if collector
@@ -1188,7 +1259,7 @@ where
                     scans[i] = Some(start_scan(i, pending)?);
                 }
                 let scan = scans[i].as_mut().unwrap();
-                scan.swap_topk(&mut topk);
+                scan.swap_topk(topk.as_mut());
                 scan.swap_rate(&mut rate);
                 let _stage = enter_vector_stage(scan.shortlist_stage());
                 meter.open();
@@ -1199,7 +1270,7 @@ where
                     recall_reached = scan.recall_reached(&mut meter);
                 }
                 scan.swap_rate(&mut rate);
-                scan.swap_topk(&mut topk);
+                scan.swap_topk(topk.as_mut());
                 Ok::<_, TantivyError>(())
             });
             totals[i].append(&measured);
@@ -1221,9 +1292,9 @@ where
             let Some(scan) = scan else {
                 continue;
             };
-            scan.swap_topk(&mut topk);
+            scan.swap_topk(topk.as_mut());
             let (result, measured) = measure(|| scan.narrow_shortlist());
-            scan.swap_topk(&mut topk);
+            scan.swap_topk(topk.as_mut());
             totals[i].append(&measured);
             on_segment(i);
             result?;
@@ -1236,9 +1307,9 @@ where
             let Some(scan) = scan else {
                 continue;
             };
-            scan.swap_topk(&mut topk);
+            scan.swap_topk(topk.as_mut());
             let (result, measured) = measure(|| scan.score_shortlist());
-            scan.swap_topk(&mut topk);
+            scan.swap_topk(topk.as_mut());
             totals[i].append(&measured);
             on_segment(i);
             result?;
@@ -1248,7 +1319,16 @@ where
             .filter_map(|r| r.index())
             .map(|i| i.num_clusters())
             .sum();
-        if !late_filter || meter.exhausted() || topk.kth_lower().is_some() || window >= clusters {
+        let filled = topk.as_ref().map_or_else(
+            || {
+                scans
+                    .iter()
+                    .flatten()
+                    .any(|scan| !scan.needs_more_matches())
+            },
+            |topk| topk.kth_lower().is_some(),
+        );
+        if !late_filter || meter.exhausted() || filled || window >= clusters {
             break;
         }
         // The filtered top-k is still underfilled. Widen the routing window while preserving
@@ -1527,11 +1607,16 @@ mod ivf_e2e_tests {
                                 estimated_selectivity: 0.05,
                             },
                         ];
-                        for (batch_size, strategy, key_field) in [1, 2, readers.len()]
+                        for (batch_size, strategy, key_field, skip_nulls) in [1, 2, readers.len()]
                             .into_iter()
                             .flat_map(|size| strategies.map(|strategy| (size, strategy)))
                             .flat_map(|(size, strategy)| {
-                                key_fields.iter().map(move |key| (size, strategy, *key))
+                                key_fields.iter().flat_map(move |key| {
+                                    [false, true]
+                                        .into_iter()
+                                        .filter(move |skip| key.is_some() || !skip)
+                                        .map(move |skip| (size, strategy, *key, skip))
+                                })
                             })
                         {
                             let threshold: SharedThresholdArc<Score> =
@@ -1545,8 +1630,12 @@ mod ivf_e2e_tests {
                                     ..params.clone()
                                 });
                             if let Some(name) = key_field {
-                                builder =
-                                    builder.distinct_by(fixture.index.schema().get_field(name)?);
+                                let field = fixture.index.schema().get_field(name)?;
+                                builder = if skip_nulls {
+                                    builder.distinct_by_non_null(field)
+                                } else {
+                                    builder.distinct_by(field)
+                                };
                             }
                             let collector = builder.build_for_searcher(&searcher, filter)?;
                             let weight = fixture.weight(filter)?;
@@ -1564,7 +1653,9 @@ mod ivf_e2e_tests {
                             let expected: Vec<_> = ranked
                                 .iter()
                                 .filter(|(_, address)| {
-                                    key_field.is_none() || seen.insert(key(ordinals[address]))
+                                    let key = key(ordinals[address]);
+                                    key_field.is_none()
+                                        || ((!skip_nulls || key.is_some()) && seen.insert(key))
                                 })
                                 .take(10)
                                 .skip(3)
@@ -1572,12 +1663,13 @@ mod ivf_e2e_tests {
                                 .collect();
                             let context = format!(
                                 "{metric:?} {layout} {located:?} exact_plan={exact_plan} \
-                                 batch={batch_size} {strategy:?} key={key_field:?}"
+                                 batch={batch_size} {strategy:?} key={key_field:?} \
+                                 skip_nulls={skip_nulls}"
                             );
                             assert_eq!(fruit.results, expected, "{context}");
                             assert_eq!(fruit.stats.len(), readers.len());
                             // A flat scan publishes no threshold.
-                            if layout != "flat" {
+                            if layout != "flat" && key_field != Some("group_name") {
                                 assert_eq!(
                                     threshold.load().is_some(),
                                     !fruit.results.is_empty(),
@@ -1590,11 +1682,15 @@ mod ivf_e2e_tests {
                                     continue;
                                 };
                                 assert!(distinct.term_decodes <= distinct.key_reads, "{context}");
-                                assert_eq!(
-                                    distinct.term_decodes > 0,
-                                    key_field == Some("group_name") && distinct.key_reads > 0,
-                                    "{context}"
-                                );
+                                if key_field == Some("group_name") {
+                                    assert!(distinct.term_decodes <= distinct.groups, "{context}");
+                                    assert!(
+                                        distinct.term_decodes.saturating_add(1) >= distinct.groups,
+                                        "{context}"
+                                    );
+                                } else {
+                                    assert_eq!(distinct.term_decodes, 0, "{context}");
+                                }
                             }
                             let groups: usize = fruit
                                 .stats
