@@ -13,9 +13,8 @@ use crate::vector::search::cluster_source::ClusterRows;
 #[cfg(test)]
 use crate::vector::search::interval::LowerEndpoint;
 use crate::vector::search::interval::{Estimate, Threshold, UpperEndpoint};
-use crate::vector::search::scan::bound::Candidate;
-#[cfg(test)]
-use crate::vector::search::scan::bound::{ByRow, PruningBound};
+use crate::vector::search::scan::bound::{Bound, Candidate, PruningBound};
+use crate::vector::search::scan::keys::{NoKeys, RowKeys};
 use crate::vector::write::RowAddress;
 use crate::vector::BlockAddress;
 use crate::{DocId, SegmentOrdinal};
@@ -114,11 +113,16 @@ pub(crate) struct AdmittedCluster {
 
 /// The quantized candidates: one block per admitted cluster, compacted in place at each
 /// boundary.
-pub(crate) struct QuantizedCandidates {
+pub(crate) struct QuantizedCandidates<G: RowKeys = NoKeys> {
     /// Cluster-local offsets, ascending within each block.
     offsets: Vec<u32>,
     /// Doc ids of the blocks admitted with them.
     docs: Vec<DocId>,
+    /// Each candidate's slot identity, aligned with `offsets`; unread until
+    /// [`QuantizedCandidates::read_keys`] reads it.
+    held: Vec<G::Held>,
+    /// Scratch for the `(doc, index)` of one block's rows whose keys are read.
+    key_rows: Vec<(DocId, u32)>,
     /// Estimator state, aligned with `offsets`.
     pub(crate) columns: Columns,
     /// In admission order, which is storage order; compaction walks this.
@@ -127,13 +131,15 @@ pub(crate) struct QuantizedCandidates {
     kappa: f32,
 }
 
-impl QuantizedCandidates {
+impl<G: RowKeys> QuantizedCandidates<G> {
     /// Room for `capacity` candidates in the offsets and every column; doc ids are reserved when
     /// a block first brings them.
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             offsets: Vec::with_capacity(capacity),
             docs: Vec::new(),
+            held: Vec::new(),
+            key_rows: Vec::new(),
             columns: Columns::with_capacity(capacity),
             blocks: Vec::new(),
             kappa: QUANTIZED_BOUNDARY_KAPPA,
@@ -163,6 +169,7 @@ impl QuantizedCandidates {
             None => self.offsets.extend((0..).take(rows.rows.len())),
         }
         let at = start..self.offsets.len();
+        self.held.resize(at.end, G::UNREAD);
         let docs = rows.docs.map(|docs| {
             debug_assert_eq!(docs.len(), at.len());
             if self.docs.capacity() == 0 {
@@ -201,6 +208,7 @@ impl QuantizedCandidates {
             None => self.offsets.extend_from_slice(keep),
         }
         let at = start..self.offsets.len();
+        self.held.resize(at.end, G::UNREAD);
         let docs = rows.docs.map(|docs| {
             debug_assert_eq!(docs.len(), rows.len());
             if self.docs.capacity() == 0 {
@@ -240,15 +248,22 @@ impl QuantizedCandidates {
         }
     }
 
+    /// The slot identities of block `b`'s candidates, aligned with the rows of
+    /// [`QuantizedCandidates::rows`].
+    pub(crate) fn held(&self, b: usize) -> &[G::Held] {
+        &self.held[self.blocks[b].at.clone()]
+    }
+
     /// Drops, in place, block `b`'s candidates whose upper endpoint is below `threshold`, keeping
     /// row order and the doc ids aligned; the block's range shrinks and the entries past it stay
     /// dead until the next boundary compacts them. A row for which `counted` is true stays,
-    /// because the threshold counts it. Returns the rows dropped.
+    /// because the threshold counts it; a row whose identity is unread is never counted. Returns
+    /// the rows dropped.
     pub(crate) fn recheck(
         &mut self,
         b: usize,
         threshold: Threshold,
-        counted: impl Fn(BlockAddress) -> bool,
+        counted: impl Fn(BlockAddress, G::By) -> bool,
     ) -> usize {
         let cluster = self.blocks[b].cluster as u32;
         self.retain(b, |candidates, row| {
@@ -264,10 +279,11 @@ impl QuantizedCandidates {
         cluster: u32,
         index: usize,
         threshold: Threshold,
-        counted: &impl Fn(BlockAddress) -> bool,
+        counted: &impl Fn(BlockAddress, G::By) -> bool,
     ) -> bool {
         threshold.admits(self.upper(index))
-            || counted(BlockAddress::new(cluster, self.offsets[index]))
+            || G::known(self.held[index])
+                .is_some_and(|by| counted(BlockAddress::new(cluster, self.offsets[index]), by))
     }
 
     pub(crate) fn remove_rows(&mut self, b: usize, offsets: &[u32]) {
@@ -285,6 +301,7 @@ impl QuantizedCandidates {
             }
             if write != read {
                 self.offsets[write] = self.offsets[read];
+                self.held[write] = self.held[read];
                 self.columns.move_entry(read, write);
                 if let Some(docs) = docs {
                     self.docs[docs + (write - at.start)] = self.docs[docs + (read - at.start)];
@@ -328,24 +345,75 @@ impl QuantizedCandidates {
             .upper(self.columns.sigmas[index], self.kappa)
     }
 
-    /// One candidate per live row of the block just pushed, at `at`, keyed by [`RowAddress`].
+    /// The interval of the candidate at `index`, a row of `cluster`, under its identity; `None`
+    /// while the identity is unread.
+    #[inline]
+    fn candidate(
+        &self,
+        cluster: usize,
+        index: usize,
+        segment_ord: SegmentOrdinal,
+    ) -> Option<Candidate<G::By>> {
+        let by = G::known(self.held[index])?;
+        Some(Candidate {
+            address: RowAddress {
+                segment_ord,
+                block_address: BlockAddress::new(cluster as u32, self.offsets[index]),
+            },
+            bound: Bound::Interval {
+                lo: self.lower(index),
+                est: self.columns.estimates[index],
+            },
+            by,
+        })
+    }
+
+    /// One candidate per live row of the block just pushed, at `at`, whose identity is known.
     pub(crate) fn entries(
         &self,
         at: Range<usize>,
         segment_ord: SegmentOrdinal,
-    ) -> impl Iterator<Item = Candidate> + '_ {
+    ) -> impl Iterator<Item = Candidate<G::By>> + '_ {
         let block = self.blocks.last().expect("a block was just pushed");
         debug_assert_eq!(block.at, at, "the block just pushed");
-        at.map(move |index| {
-            Candidate::interval(
-                RowAddress {
-                    segment_ord,
-                    block_address: BlockAddress::new(block.cluster as u32, self.offsets[index]),
-                },
-                self.lower(index),
-                self.columns.estimates[index],
-            )
-        })
+        at.filter_map(move |index| self.candidate(block.cluster, index, segment_ord))
+    }
+
+    /// Reads the key of each live row of block `b` whose identity is unread and whose lower
+    /// endpoint `bound` would not turn away, from the block's doc ids in ascending doc order.
+    pub(crate) fn read_keys(
+        &mut self,
+        b: usize,
+        bound: &PruningBound<G::By>,
+        keys: &mut G,
+    ) -> crate::Result<()> {
+        if !G::KEYED {
+            return Ok(());
+        }
+        let block = &self.blocks[b];
+        let docs = block
+            .docs
+            .expect("a keyed scan's blocks carry their doc ids");
+        let mut rows = std::mem::take(&mut self.key_rows);
+        rows.clear();
+        rows.extend(
+            block
+                .at
+                .clone()
+                .filter(|&index| {
+                    G::known(self.held[index]).is_none() && !bound.rejects(self.lower(index))
+                })
+                .map(|index| (self.docs[docs + (index - block.at.start)], index as u32)),
+        );
+        let held = &mut self.held;
+        let read = keys.read_sorted(&mut rows, |index, by| held[index as usize] = G::hold(by));
+        self.key_rows = rows;
+        read
+    }
+
+    /// The number of blocks admitted.
+    pub(crate) fn blocks(&self) -> usize {
+        self.blocks.len()
     }
 
     /// Keeps, in place, each block's candidates whose upper endpoint reaches `threshold`, a
@@ -353,10 +421,10 @@ impl QuantizedCandidates {
     /// interval encloses its score. A row for which `counted` is true stays too, because the
     /// threshold counts it. Blocks keep their row order and a retired block keeps nothing.
     /// Blocks are walked in admission order, which is storage order, so writes never pass reads.
-    pub(crate) fn band(
+    pub(crate) fn band_by(
         &mut self,
         threshold: Option<Threshold>,
-        counted: impl Fn(BlockAddress) -> bool,
+        counted: impl Fn(BlockAddress, G::By) -> bool,
     ) {
         let (mut write, mut docs_write) = (0, 0);
         for b in 0..self.blocks.len() {
@@ -366,6 +434,7 @@ impl QuantizedCandidates {
             for read in at.clone() {
                 if threshold.is_none_or(|kth| self.stays(cluster, read, kth, &counted)) {
                     self.offsets[write] = self.offsets[read];
+                    self.held[write] = self.held[read];
                     self.columns.move_entry(read, write);
                     if let Some(docs) = docs {
                         self.docs[docs_write] = self.docs[docs + (read - at.start)];
@@ -378,12 +447,23 @@ impl QuantizedCandidates {
             self.blocks[b].docs = docs.map(|_| docs_start);
         }
         self.offsets.truncate(write);
+        self.held.truncate(write);
         self.columns.truncate(write);
         self.docs.truncate(docs_write);
     }
 
-    /// One interval per live candidate, in admission order, keyed by [`RowAddress`].
-    pub(crate) fn live_candidates(&self, segment_ord: SegmentOrdinal) -> Vec<Candidate> {
+    /// [`Self::band_by`] with rows counted by their address alone.
+    #[cfg(test)]
+    pub(crate) fn band(
+        &mut self,
+        threshold: Option<Threshold>,
+        counted: impl Fn(BlockAddress) -> bool,
+    ) {
+        self.band_by(threshold, |row, _| counted(row));
+    }
+
+    /// One interval per live candidate whose identity is known, in admission order.
+    pub(crate) fn live_offers(&self, segment_ord: SegmentOrdinal) -> Vec<Candidate<G::By>> {
         let mut out = Vec::new();
         for block in &self.blocks {
             for index in block.at.clone() {
@@ -392,6 +472,17 @@ impl QuantizedCandidates {
                     "quantized boundary inputs: a finite estimate and a non-negative sigma (+inf \
                      is an unbounded width)"
                 );
+                out.extend(self.candidate(block.cluster, index, segment_ord));
+            }
+        }
+        out
+    }
+
+    /// One interval per live candidate, in admission order, by row whatever its identity.
+    pub(crate) fn live_candidates(&self, segment_ord: SegmentOrdinal) -> Vec<Candidate> {
+        let mut out = Vec::new();
+        for block in &self.blocks {
+            for index in block.at.clone() {
                 out.push(Candidate::interval(
                     RowAddress {
                         segment_ord,
@@ -409,7 +500,7 @@ impl QuantizedCandidates {
 // --- Traces ---
 
 #[cfg(test)]
-impl QuantizedCandidates {
+impl<G: RowKeys> QuantizedCandidates<G> {
     /// `(block address, position)` of every live candidate, block by block: in admission order, or
     /// by cluster id, which is row order.
     fn live(&self, row_order: bool) -> Vec<(BlockAddress, usize)> {
@@ -508,6 +599,7 @@ impl QuantizedCandidates {
     /// Appends `row` with `doc`, `estimate` and `sigma` to the last test block.
     fn push_test_row(&mut self, row: usize, doc: DocId, estimate: f32, sigma: f32) {
         self.offsets.push(row as u32);
+        self.held.push(G::UNREAD);
         self.docs.push(doc);
         let columns = &mut self.columns;
         columns.bases.push(0.0);
@@ -640,10 +732,10 @@ impl BoundaryHarness {
         });
         bound.offer(self.candidates.live_candidates(0));
         let kth = bound.shared_threshold();
-        self.candidates
-            .band(kth.map(|score| Threshold(LowerEndpoint(score))), |row| {
-                kth.is_some_and(|kth| bound.counts(test_row(row), ByRow, kth))
-            });
+        self.candidates.band_by(
+            kth.map(|score| Threshold(LowerEndpoint(score))),
+            |row, by| kth.is_some_and(|kth| bound.counts(test_row(row), by, kth)),
+        );
     }
 
     /// The bound's shared-slot pruning threshold.
@@ -672,8 +764,8 @@ impl BoundaryHarness {
         self.block_open = false;
         let bound = self.bound.as_ref();
         self.candidates
-            .recheck(b, Threshold(LowerEndpoint(threshold)), |row| {
-                bound.is_some_and(|bound| bound.counts(test_row(row), ByRow, threshold))
+            .recheck(b, Threshold(LowerEndpoint(threshold)), |row, by| {
+                bound.is_some_and(|bound| bound.counts(test_row(row), by, threshold))
             })
     }
 }

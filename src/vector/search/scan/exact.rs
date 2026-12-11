@@ -3,19 +3,20 @@
 
 use common::OwnedBytes;
 
-use crate::collector::sort_key::{Comparator, NaturalComparator};
-use crate::collector::{SegmentSortKeyComputer, TopNComputer};
+use crate::collector::sort_key::Comparator;
+use crate::collector::SegmentSortKeyComputer;
 use crate::vector::search::cluster_source::ClusterRows;
 use crate::vector::search::prepared::VectorQuery;
-use crate::vector::search::scan::bound::{ByRow, Candidate, PruningBound};
-use crate::vector::search::scan::heap::{tie_break_key, TieBreakHeap, TieBreakHits};
+use crate::vector::search::scan::bound::{Candidate, GroupKey, PruningBound};
+use crate::vector::search::scan::heap::{ResultHeap, TieBreakHits};
 use crate::vector::search::scan::histogram::Fold;
+use crate::vector::search::scan::keys::RowKeys;
 use crate::vector::storage::quantized::ReadScratch;
 use crate::vector::storage::reader::{VectorIndexReader, VectorRowBatch};
 use crate::vector::telemetry::enter_vector_stage;
 use crate::vector::write::RowAddress;
 use crate::vector::{BlockAddress, VectorElement, VectorStage};
-use crate::{DocAddress, DocId, SegmentOrdinal};
+use crate::{DocId, SegmentOrdinal};
 
 /// Full-precision rows of one cluster's selection.
 enum ExactRows<'s> {
@@ -28,17 +29,31 @@ enum ExactRows<'s> {
     Docs(VectorRowBatch<'s>),
 }
 
+/// A row a keyed scan scored, waiting for its selection's keys to be read.
+struct Scored<U> {
+    score: f32,
+    address: RowAddress,
+    doc: DocId,
+    /// The row's identity when an earlier stage read it.
+    by: Option<U>,
+}
+
 /// Scores rows exactly into the pruning bound and the result heap; the only way rows reach the
 /// heap.
-pub(super) struct ExactScorer<'a, T, K, C>
+pub(super) struct ExactScorer<'a, T, K, C, G>
 where
     T: VectorElement,
     K: SegmentSortKeyComputer,
     C: Comparator<K::SegmentSortKey>,
+    G: RowKeys,
 {
     reader: &'a VectorIndexReader,
     query: &'a VectorQuery<T>,
-    topn: TieBreakHeap<K, C>,
+    hits: G::Hits<K, C>,
+    /// The rows of the selection a keyed scan is scoring, in scoring order.
+    scored: Vec<Scored<G::By>>,
+    /// Scratch for the `(doc, position in scored)` of the rows whose keys are read.
+    key_rows: Vec<(DocId, u32)>,
     tie_break: &'a mut K,
     segment_ord: SegmentOrdinal,
     /// A cluster's DocIds column, read when its selected rows carry no doc ids.
@@ -59,11 +74,12 @@ where
     pub(super) exact_scores: Vec<f32>,
 }
 
-impl<'a, T, K, C> ExactScorer<'a, T, K, C>
+impl<'a, T, K, C, G> ExactScorer<'a, T, K, C, G>
 where
     T: VectorElement,
     K: SegmentSortKeyComputer,
     C: Comparator<K::SegmentSortKey>,
+    G: RowKeys,
 {
     pub(super) fn new(
         reader: &'a VectorIndexReader,
@@ -76,7 +92,9 @@ where
         Self {
             reader,
             query,
-            topn: TopNComputer::new_with_comparator(top_n, (NaturalComparator, tie_comparator)),
+            hits: G::Hits::<K, C>::new(top_n, tie_comparator),
+            scored: Vec::new(),
+            key_rows: Vec::new(),
             tie_break,
             segment_ord,
             cluster_docs: Vec::new(),
@@ -115,22 +133,28 @@ where
     /// returns the rows scored. On plain storage a row without a doc id reads the cluster's DocIds
     /// column when it first needs one; on quantized storage the rows are read by document, so the
     /// column is read once, before the rows, when the selection carries no doc ids. Each exact is
-    /// `offer`ed to the bound (which CASes the shared slot).
+    /// `offer`ed to the bound (which CASes the shared slot). `held` is each selected row's
+    /// identity where an earlier stage held one.
     pub(super) fn score(
         &mut self,
         selected: &ClusterRows<'_>,
+        held: Option<&[G::Held]>,
         scratch: &mut ReadScratch,
-        bound: &mut PruningBound,
+        bound: &mut PruningBound<G::By>,
+        keys: &mut G,
         mut fold: Option<Fold<'_>>,
     ) -> crate::Result<usize> {
-        self.score_rows(selected, scratch, bound, &mut fold)
+        self.score_rows(selected, held, scratch, bound, keys, &mut fold)
     }
 
+    /// Scores `candidates`, rows of any clusters with their documents, whose identities are
+    /// unread.
     pub(super) fn score_candidates(
         &mut self,
         candidates: &[(DocId, BlockAddress)],
         scratch: &mut ReadScratch,
-        bound: &mut PruningBound,
+        bound: &mut PruningBound<G::By>,
+        keys: &mut G,
     ) -> crate::Result<usize> {
         if candidates.is_empty() {
             return Ok(0);
@@ -154,6 +178,7 @@ where
             };
             self.offer(
                 &selected,
+                None,
                 bound,
                 &mut None,
                 &mut false,
@@ -164,6 +189,7 @@ where
                 Some(doc),
             )?;
         }
+        self.settle(bound, keys)?;
         Ok(candidates.len())
     }
 
@@ -171,8 +197,10 @@ where
     pub(super) fn score_survivors(
         &mut self,
         selected: &ClusterRows<'_>,
+        held: &[G::Held],
         scratch: &mut ReadScratch,
-        bound: &mut PruningBound,
+        bound: &mut PruningBound<G::By>,
+        keys: &mut G,
     ) -> crate::Result<usize> {
         #[cfg(test)]
         self.exact_phase_rows.extend(
@@ -180,17 +208,20 @@ where
                 .local_rows()
                 .map(|row| BlockAddress::new(selected.cluster as u32, row as u32)),
         );
-        self.score(selected, scratch, bound, None)
+        self.score(selected, Some(held), scratch, bound, keys, None)
     }
 
     /// Reads `selected`'s rows in `ExactFetch` and scores them in `ExactScore`.
     fn score_rows(
         &mut self,
         selected: &ClusterRows<'_>,
+        held: Option<&[G::Held]>,
         scratch: &mut ReadScratch,
-        bound: &mut PruningBound,
+        bound: &mut PruningBound<G::By>,
+        keys: &mut G,
         fold: &mut Option<Fold<'_>>,
     ) -> crate::Result<usize> {
+        debug_assert!(held.is_none_or(|held| held.len() == selected.len()));
         let mut column_read = false;
         let rows = {
             let _fetch = enter_vector_stage(VectorStage::ExactFetch);
@@ -204,6 +235,7 @@ where
                 for (local, row_bytes) in bytes.chunks_exact(stride).enumerate() {
                     self.offer(
                         selected,
+                        held,
                         bound,
                         fold,
                         &mut column_read,
@@ -221,6 +253,7 @@ where
                 for (position, (row, row_bytes)) in planned.iter().enumerate() {
                     self.offer(
                         selected,
+                        held,
                         bound,
                         fold,
                         &mut column_read,
@@ -249,6 +282,7 @@ where
                     };
                     self.offer(
                         selected,
+                        held,
                         bound,
                         fold,
                         &mut column_read,
@@ -264,21 +298,24 @@ where
             }
         };
         debug_assert_eq!(scored, selected.len());
+        self.settle(bound, keys)?;
         Ok(scored)
     }
 
-    /// Scores one row into `bound`, `fold` and, when it can enter the top k, the heap.
+    /// Scores one row into `bound`, `fold` and, when it can enter the top k, the heap. A keyed
+    /// scan's row is scored into `fold` and waits for [`ExactScorer::settle`].
     ///
     /// `doc` is the row's document when the read resolved it; otherwise `position` indexes the
     /// selection's doc ids and `offset` the cluster's DocIds column, read once per selection on
-    /// first use. The bound is keyed by [`RowAddress`] so doc lookup stays deferred until the score
-    /// can enter the result heap.
+    /// first use. The bound is keyed without the document so doc lookup stays deferred until the
+    /// score can enter the result heap.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn offer(
         &mut self,
         selected: &ClusterRows<'_>,
-        bound: &mut PruningBound,
+        held: Option<&[G::Held]>,
+        bound: &mut PruningBound<G::By>,
         fold: &mut Option<Fold<'_>>,
         column_read: &mut bool,
         position: usize,
@@ -294,22 +331,50 @@ where
             segment_ord: self.segment_ord,
             block_address: BlockAddress::new(selected.cluster as u32, local_row as u32),
         };
-        bound.offer([Candidate::exact(address, score)]);
+        let by = G::known(held.map_or(G::UNREAD, |held| held[position]));
+        let by = match by {
+            Some(by) if !G::KEYED => by,
+            _ => {
+                if let Some(fold) = fold {
+                    fold.score(score);
+                }
+                let doc = self.doc_of(selected, column_read, position, offset, doc)?;
+                self.scored.push(Scored {
+                    score,
+                    address,
+                    doc,
+                    by,
+                });
+                return Ok(());
+            }
+        };
+        bound.offer([Candidate::exact_by(address, score, by)]);
         if let Some(fold) = fold {
             fold.score(score);
         }
         // Rows that cannot enter the top k skip the tie-break and the doc id lookup. A row the
         // shared threshold counts is kept, even when it scores below that threshold.
-        if bound.excludes_exact(address, ByRow, score)
-            || self
-                .topn
-                .threshold
-                .as_ref()
-                .is_some_and(|((threshold, _), _)| score < *threshold)
-        {
+        if bound.excludes_exact(address, by, score) || self.hits.excludes(score) {
             return Ok(());
         }
-        let doc = match (doc, selected.docs) {
+        let doc = self.doc_of(selected, column_read, position, offset, doc)?;
+        let sort_key = (score, self.tie_break.segment_sort_key(doc, score));
+        self.hits.add(by, sort_key, doc);
+        Ok(())
+    }
+
+    /// The document of a selected row: `doc` when the read resolved it, else the selection's doc
+    /// id at `position`, else the cluster's DocIds column at `offset`, read on first use.
+    #[inline]
+    fn doc_of(
+        &mut self,
+        selected: &ClusterRows<'_>,
+        column_read: &mut bool,
+        position: usize,
+        offset: usize,
+        doc: Option<DocId>,
+    ) -> crate::Result<DocId> {
+        Ok(match (doc, selected.docs) {
             (Some(doc), _) => doc,
             (None, Some(docs)) => docs[position],
             (None, None) => {
@@ -320,9 +385,42 @@ where
                 }
                 self.cluster_docs[offset]
             }
-        };
-        if let Some(key) = tie_break_key(&self.topn, &mut *self.tie_break, score, doc) {
-            self.topn.push_unordered(key, doc);
+        })
+    }
+
+    /// Offers the rows a keyed scan scored since the last call. The key of each row whose
+    /// identity is unread and whose score `bound` would not turn away is read, in ascending doc
+    /// order; every row with an identity then goes to `bound` and, when it can enter the top k,
+    /// the heap, in scoring order. A row turned away unread is never offered.
+    fn settle(&mut self, bound: &mut PruningBound<G::By>, keys: &mut G) -> crate::Result<()> {
+        if self.scored.is_empty() {
+            return Ok(());
+        }
+        self.key_rows.clear();
+        self.key_rows.extend(
+            self.scored
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.by.is_none() && !bound.rejects(row.score))
+                .map(|(position, row)| (row.doc, position as u32)),
+        );
+        let scored = &mut self.scored;
+        keys.read_sorted(&mut self.key_rows, |position, by| {
+            scored[position as usize].by = Some(by)
+        })?;
+        for row in self.scored.drain(..) {
+            let Some(by) = row.by else {
+                continue;
+            };
+            bound.offer([Candidate::exact_by(row.address, row.score, by)]);
+            if bound.excludes_exact(row.address, by, row.score) || self.hits.excludes(row.score) {
+                continue;
+            }
+            let sort_key = (
+                row.score,
+                self.tie_break.segment_sort_key(row.doc, row.score),
+            );
+            self.hits.add(by, sort_key, row.doc);
         }
         Ok(())
     }
@@ -370,17 +468,9 @@ where
         })
     }
 
-    /// The heap's hits, best first, tagged with `segment_ord`.
-    pub(super) fn into_hits(self, segment_ord: SegmentOrdinal) -> TieBreakHits<K> {
-        self.topn
-            .into_sorted_vec()
-            .into_iter()
-            .map(|candidate| {
-                (
-                    candidate.sort_key,
-                    DocAddress::new(segment_ord, candidate.doc),
-                )
-            })
-            .collect()
+    /// The heap's hits, best first, tagged with `segment_ord`, with each hit's key under a keyed
+    /// scan.
+    pub(super) fn into_hits(self, segment_ord: SegmentOrdinal) -> (TieBreakHits<K>, Vec<GroupKey>) {
+        self.hits.into_hits(segment_ord)
     }
 }

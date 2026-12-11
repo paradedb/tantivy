@@ -24,9 +24,10 @@ use crate::vector::router::RoutingParams;
 use crate::vector::search::cluster_source::ClusterSource;
 use crate::vector::search::prepared::{invalid_query, QuantizedQueryCtx, VectorQuery};
 use crate::vector::search::scan::bound::{
-    Candidate as ScanCandidate, ExactMerge, PruningBound, TopK,
+    ByGroup, Candidate as ScanCandidate, ExactMerge, GroupKey, PruningBound, TopK,
 };
 use crate::vector::search::scan::heap::TieBreakHits;
+use crate::vector::search::scan::keys::{check_key_field, GroupKeys, NoKeys, RowKeys};
 use crate::vector::search::scan::{
     best_estimates, best_estimates_first, RateApsState, ScanConfig, SegmentScan,
 };
@@ -100,6 +101,8 @@ pub struct TopDocsByVectorSimilarityBuilder<T: VectorElement, S = NoTieBreak> {
     max_scan_levels: usize,
     /// Optional slot shared with other collectors searching the same query.
     shared_threshold: Option<SharedThresholdArc<Score>>,
+    /// The key column of a distinct search.
+    distinct: Option<Field>,
     tie_break: S,
 }
 
@@ -114,6 +117,7 @@ impl<T: VectorElement> TopDocsByVectorSimilarityBuilder<T, NoTieBreak> {
             probe_params: ProbeParams::default(),
             max_scan_levels: usize::MAX,
             shared_threshold: None,
+            distinct: None,
             tie_break: NoTieBreak,
         }
     }
@@ -150,6 +154,17 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarityBuilder<T, S> {
         self
     }
 
+    /// Returns at most one hit per value of `key`: the best-scoring document holding it.
+    ///
+    /// `limit` and `offset` count keys, and documents without a value share one key. `key` must
+    /// be a text, bytes, integer, float, bool or date fast field: any other field fails
+    /// [`Self::prepare`] and [`Collector::check_schema`] with a schema error naming it. Every
+    /// participant sharing a threshold slot must search with the same key.
+    pub fn distinct_by(mut self, key: Field) -> Self {
+        self.distinct = Some(key);
+        self
+    }
+
     /// Orders equal similarities by `tie_break`, as `ORDER BY embedding <=> $1, id` does.
     ///
     /// The tie-break takes part in each segment's eviction but never in routing. Segments cut on
@@ -166,6 +181,7 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarityBuilder<T, S> {
             probe_params: self.probe_params,
             max_scan_levels: self.max_scan_levels,
             shared_threshold: self.shared_threshold,
+            distinct: self.distinct,
             tie_break,
         }
     }
@@ -179,6 +195,9 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarityBuilder<T, S> {
         budget: VectorSearchBudget,
         on_segment: impl FnMut(SegmentOrdinal),
     ) -> Result<PreparedVectorSearch> {
+        if let (Some(key), Some(segment)) = (self.distinct, segments.first()) {
+            check_key_field(segment.reader.schema(), key)?;
+        }
         if self.max_scan_levels == 0
             && matches!(
                 self.probe_params.filter_strategy()?,
@@ -276,6 +295,8 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarityBuilder<T, S> {
             quantized_queries: Mutex::new(HashMap::new()),
             prepared: Mutex::new(None),
             collector_topk: Arc::new(Mutex::new(TopK::new(segment_top_n))),
+            distinct: self.distinct,
+            collector_keys: Arc::new(Mutex::new(TopK::new(segment_top_n))),
             shared_topk_threshold,
             tie_break: self.tie_break,
         }
@@ -305,6 +326,11 @@ pub struct TopDocsByVectorSimilarity<T: VectorElement, S = NoTieBreak> {
     /// The top-k exact scores (with addresses) from segments this collector has finished. Later
     /// segments seed their pruning-bound TopK from these for partial-k accounting.
     collector_topk: Arc<Mutex<TopK>>,
+    /// The key column of a distinct search: results hold one hit per value.
+    distinct: Option<Field>,
+    /// The best exact score per key from segments a distinct search has finished; what
+    /// `collector_topk` is to a search without a key.
+    collector_keys: Arc<Mutex<TopK<ByGroup>>>,
     /// The shared top-k threshold every segment scan of this collector syncs and publishes.
     /// Either the caller's slot or a process-local [`AtomicSharedThreshold`] from `build`.
     shared_topk_threshold: SharedThresholdArc<Score>,
@@ -341,6 +367,33 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarity<T, S> {
 
     fn segment_top_n(&self) -> usize {
         self.limit.saturating_add(self.offset)
+    }
+
+    /// One segment's statistics. Every segment of a distinct search carries the key counters,
+    /// zero where no key was read.
+    fn segment_stats(&self, report: SegmentReport, totals: StageTotals) -> ProbeStats {
+        let mut stats = ProbeStats::new(report, totals);
+        if self.distinct.is_some() {
+            stats.distinct.get_or_insert_default();
+        }
+        stats
+    }
+
+    /// Adds a finished segment's hits to the collector's exact top-k: by key under a distinct
+    /// search, else by document.
+    fn merge_hits<X>(&self, hits: &[((Score, X), DocAddress)], keys: &[GroupKey]) -> ExactMerge {
+        match self.distinct {
+            None => self
+                .collector_topk
+                .lock()
+                .unwrap()
+                .merge_exact(exact_hits::<NoKeys, X>(hits, keys)),
+            Some(_) => self
+                .collector_keys
+                .lock()
+                .unwrap()
+                .merge_exact(exact_hits::<GroupKeys, X>(hits, keys)),
+        }
     }
 
     /// The query prepared for `metric`, on first use, or the error for a refused query vector.
@@ -405,7 +458,28 @@ pub struct VectorSimilarityFruit {
 /// The merge orders by the same composite key as the segment heaps, then drops the tie-break.
 pub struct SegmentVectorFruit<K> {
     results: KeyedHits<K>,
+    /// Each result's key under a distinct search; empty without one.
+    keys: Vec<GroupKey>,
     stats: ProbeStats,
+}
+
+/// A finished segment's hits as exact candidates of the collector's top-k: each under its key
+/// when `keys` holds the hits' keys, else under its document.
+fn exact_hits<'h, G: RowKeys, X>(
+    hits: &'h [((Score, X), DocAddress)],
+    keys: &'h [GroupKey],
+) -> impl Iterator<Item = ScanCandidate<G::By>> + 'h {
+    hits.iter().enumerate().map(|(i, ((score, _), address))| {
+        ScanCandidate::exact_by(
+            RowAddress {
+                segment_ord: address.segment_ord,
+                // Real block indices are below u32::MAX; reserve it for seed keys.
+                block_address: BlockAddress::new(u32::MAX, address.doc_id),
+            },
+            *score,
+            G::of_hit(keys.get(i).copied()),
+        )
+    })
 }
 
 /// One segment's hits with their tie-break keys lifted out of the segment.
@@ -423,6 +497,9 @@ where
 
     fn check_schema(&self, schema: &Schema) -> Result<()> {
         VectorQuery::check_schema(self.field, &self.query, schema)?;
+        if let Some(key) = self.distinct {
+            check_key_field(schema, key)?;
+        }
         if self.tie_break.requires_scoring() {
             // No score is computed (`requires_scoring` is false), so every doc would tie.
             return Err(TantivyError::InvalidArgument(
@@ -479,18 +556,23 @@ where
             };
             return Ok(SegmentVectorFruit {
                 results: Vec::new(),
-                stats: ProbeStats::new(report, totals),
+                keys: Vec::new(),
+                stats: self.segment_stats(report, totals),
             });
         }
         let (searched, mut totals) = measure(|| self.search_segment(segment_ord, reader, weight));
-        let (results, report, merge) = searched?;
+        let (results, keys, report, merge) = searched?;
         totals.append(preparation);
         if let Some(stats) = self.inputs.routing_stats.get(&segment_ord) {
             totals.append(&stats.totals);
         }
-        let mut stats = ProbeStats::new(report, totals);
+        let mut stats = self.segment_stats(report, totals);
         stats.record_shared_offer(merge);
-        Ok(SegmentVectorFruit { results, stats })
+        Ok(SegmentVectorFruit {
+            results,
+            keys,
+            stats,
+        })
     }
 
     fn merge_fruits(
@@ -504,8 +586,16 @@ where
             let comparator = (NaturalComparator, self.tie_break.comparator());
             let mut stats = Vec::with_capacity(segment_fruits.len());
             let mut all: Vec<ComparableDoc<(Score, S::SortKey), DocAddress>> = Vec::new();
+            let mut keys: HashMap<DocAddress, GroupKey> = HashMap::new();
             for fruit in segment_fruits {
                 stats.push(fruit.stats);
+                keys.extend(
+                    fruit
+                        .results
+                        .iter()
+                        .zip(fruit.keys)
+                        .map(|((_, doc), key)| (*doc, key)),
+                );
                 all.extend(
                     fruit
                         .results
@@ -515,6 +605,12 @@ where
             }
             // A total order (ascending `DocAddress` last), so the unstable sort is deterministic.
             all.sort_unstable_by(|lhs, rhs| compare_for_top_k(&comparator, lhs, rhs));
+            // Under a distinct search each fruit holds its segment's best hit per key: the best
+            // of them is the first of its key in this order. Offset and limit then count keys.
+            if self.distinct.is_some() {
+                let mut seen = HashSet::new();
+                all.retain(|hit| seen.insert(keys[&hit.doc]));
+            }
             let results = all
                 .into_iter()
                 .skip(self.offset)
@@ -586,35 +682,38 @@ where
             }
             totals.push(measured);
         }
-        let results = search_global(
-            self,
-            weight,
-            &vectors,
-            segments,
-            &mut tie_breaks,
-            &mut totals,
-            &mut |i| on_segment(segments[i].ordinal),
-        )?;
+        let mut on_scan = |i: usize| on_segment(segments[i].ordinal);
+        let results = match self.distinct {
+            None => search_global(
+                self,
+                weight,
+                &vectors,
+                segments,
+                &mut tie_breaks,
+                &mut totals,
+                &mut on_scan,
+                &self.collector_topk,
+                &|_| Ok(NoKeys),
+            ),
+            Some(key) => search_global(
+                self,
+                weight,
+                &vectors,
+                segments,
+                &mut tie_breaks,
+                &mut totals,
+                &mut on_scan,
+                &self.collector_keys,
+                &|i: usize| GroupKeys::open(&segments[i].reader, key),
+            ),
+        }?;
         let fruits = results
             .into_iter()
             .zip(tie_breaks)
             .zip(totals)
-            .map(|(((hits, report), tie_break), totals)| {
-                let merge = self
-                    .collector_topk
-                    .lock()
-                    .unwrap()
-                    .merge_exact(hits.iter().map(|((score, _), address)| {
-                        (
-                            RowAddress {
-                                segment_ord: address.segment_ord,
-                                // Reserve the sentinel block for exact document seed keys.
-                                block_address: BlockAddress::new(u32::MAX, address.doc_id),
-                            },
-                            *score,
-                        )
-                    }));
-                let mut stats = ProbeStats::new(report, totals);
+            .map(|(((hits, keys, report), tie_break), totals)| {
+                let merge = self.merge_hits(&hits, &keys);
+                let mut stats = self.segment_stats(report, totals);
                 stats.record_shared_offer(merge);
                 let results = hits
                     .into_iter()
@@ -622,7 +721,11 @@ where
                         ((score, tie_break.convert_segment_sort_key(key)), address)
                     })
                     .collect();
-                SegmentVectorFruit { results, stats }
+                SegmentVectorFruit {
+                    results,
+                    keys,
+                    stats,
+                }
             })
             .collect();
         Ok(fruits)
@@ -681,6 +784,10 @@ where
                 Arc::clone(&self.collector_topk),
                 Arc::clone(&self.shared_topk_threshold),
             )
+            .with_distinct(
+                self.distinct
+                    .map(|key| (key, Arc::clone(&self.collector_keys))),
+            )
             .with_candidates(
                 self.inputs
                     .candidates
@@ -699,19 +806,25 @@ where
     }
 
     /// Searches one segment: prepares the query, runs the segment searcher, and lifts each hit's
-    /// tie-break key out of the segment.
+    /// tie-break key out of the segment. Returns the hits with their keys under a distinct search.
+    #[allow(clippy::type_complexity)]
     fn search_segment(
         &self,
         segment_ord: SegmentOrdinal,
         reader: &SegmentReader,
         weight: &dyn Weight,
-    ) -> Result<(KeyedHits<S::SortKey>, SegmentReport, ExactMerge)> {
+    ) -> Result<(
+        KeyedHits<S::SortKey>,
+        Vec<GroupKey>,
+        SegmentReport,
+        ExactMerge,
+    )> {
         let init = enter_vector_stage(VectorStage::ScanInit);
         let mut backend = self.segment_searcher(segment_ord)?;
         backend.collect_filter_matches(weight)?;
         let mut tie_break = self.tie_break.segment_sort_key_computer(reader)?;
         drop(init);
-        let (hits, report) = backend.top_n_by(
+        let (hits, keys, report) = backend.top_n_by(
             self.segment_top_n(),
             &mut tie_break,
             self.tie_break.comparator(),
@@ -719,19 +832,7 @@ where
         )?;
         let merge = {
             let _assembly = enter_vector_stage(VectorStage::ResultAssembly);
-            self.collector_topk
-                .lock()
-                .unwrap()
-                .merge_exact(hits.iter().map(|((score, _), address)| {
-                    (
-                        RowAddress {
-                            segment_ord: address.segment_ord,
-                            // Real block indices are below u32::MAX; reserve it for seed keys.
-                            block_address: BlockAddress::new(u32::MAX, address.doc_id),
-                        },
-                        *score,
-                    )
-                }))
+            self.merge_hits(&hits, &keys)
         };
         // A segment key can be a term ordinal: lift it before it leaves the segment.
         let results = hits
@@ -743,7 +844,7 @@ where
                 )
             })
             .collect();
-        Ok((results, report, merge))
+        Ok((results, keys, report, merge))
     }
 }
 
@@ -755,10 +856,10 @@ enum GlobalSource<'a> {
 
 /// Scores `candidates` exactly in the scans holding them, each scan with the shared top-k swapped
 /// in. A scored row leaves its scan's shortlist.
-fn refine_candidates<T, K, C>(
-    scans: &mut [Option<SegmentScan<'_, T, K, C>>],
+fn refine_candidates<T, K, C, G>(
+    scans: &mut [Option<SegmentScan<'_, T, K, C, G>>],
     candidates: &[ScanCandidate],
-    topk: &mut TopK,
+    topk: &mut TopK<G::By>,
     totals: &mut [StageTotals],
     on_segment: &mut impl FnMut(usize),
 ) -> Result<()>
@@ -766,6 +867,7 @@ where
     T: VectorElement,
     K: SegmentSortKeyComputer,
     C: Comparator<K::SegmentSortKey>,
+    G: RowKeys,
 {
     for (j, scan) in scans.iter_mut().enumerate() {
         let Some(scan) = scan else { continue };
@@ -780,8 +882,11 @@ where
 }
 
 /// Searches multiple segments with a shared cluster order, work budget, and top-k score threshold.
-/// Returns each segment's hits and statistics so the collector can combine the results.
-fn search_global<T, S>(
+/// Returns each segment's hits, their keys and statistics so the collector can combine the
+/// results. `seed` holds the finished segments' exact top-k under the slot identity `open_keys`
+/// reads for each segment.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn search_global<T, S, G>(
     collector: &TopDocsByVectorSimilarity<T, S>,
     weight: &dyn Weight,
     vectors: &[Arc<VectorIndexReader>],
@@ -789,10 +894,13 @@ fn search_global<T, S>(
     tie_breaks: &mut [S::Child],
     totals: &mut [StageTotals],
     on_segment: &mut impl FnMut(usize),
-) -> Result<Vec<(TieBreakHits<S::Child>, SegmentReport)>>
+    seed: &Mutex<TopK<G::By>>,
+    open_keys: &dyn Fn(usize) -> Result<G>,
+) -> Result<Vec<(TieBreakHits<S::Child>, Vec<GroupKey>, SegmentReport)>>
 where
     T: VectorElement,
     S: SortKeyComputer + Send + Sync + 'static,
+    G: RowKeys,
 {
     let top_n = collector.segment_top_n();
     let backends: Vec<OnceLock<Result<SegmentSearcher<T>>>> =
@@ -826,7 +934,7 @@ where
     };
     global_budget.total = global_budget.total
         * (assigned_rows as f64 / collector.inputs.prepared.budget.rows.max(1) as f64);
-    let mut topk = collector.collector_topk.lock().unwrap().clone();
+    let mut topk = seed.lock().unwrap().clone();
     let mut plans = Vec::with_capacity(vectors.len());
     let mut finished = Vec::with_capacity(vectors.len());
     for (i, (segment, tie_break)) in segments.iter().zip(tie_breaks.iter_mut()).enumerate() {
@@ -839,28 +947,21 @@ where
         let (result, measured) = measure(|| -> Result<_> {
             match prepared.map(|segment| segment.scan.as_ref().expect("prepared segment")) {
                 Some(ScanInput::Flat { .. }) => {
-                    let (hits, report) = backend(i)?.top_n_by(
+                    let (hits, keys, report) = backend(i)?.top_n_by(
                         top_n,
                         tie_break,
                         collector.tie_break.comparator(),
                         weight,
                     )?;
-                    topk.merge_exact(hits.iter().map(|((score, _), address)| {
-                        (
-                            RowAddress {
-                                segment_ord: address.segment_ord,
-                                block_address: BlockAddress::new(u32::MAX, address.doc_id),
-                            },
-                            *score,
-                        )
-                    }));
-                    Ok((None, Some((hits, report))))
+                    topk.merge_exact(exact_hits::<G, _>(&hits, &keys));
+                    Ok((None, Some((hits, keys, report))))
                 }
                 Some(input) => Ok((Some(input.clone()), None)),
                 // Routing time is already in this segment's totals.
                 None => Ok((
                     None,
                     Some((
+                        Vec::new(),
                         Vec::new(),
                         match collector.inputs.unplanned.get(&segment.ordinal) {
                             Some(plan) => SegmentReport::Unplanned {
@@ -938,8 +1039,8 @@ where
                 admission_pruning_disabled: false,
             };
             let source = match plan {
-                ScanInput::Routed { filter, budget, .. } => {
-                    GlobalSource::Router(RouterClusters::for_global(
+                ScanInput::Routed { filter, budget, .. } => GlobalSource::Router(
+                    RouterClusters::for_global(
                         reader,
                         budget,
                         filter,
@@ -957,8 +1058,9 @@ where
                                     .kind()
                                     .empty_metrics()
                             }),
-                    ))
-                }
+                    )
+                    .with_doc_ids_for(G::KEYED),
+                ),
                 ScanInput::Located { docs, budget, .. } => {
                     reserved += budget.total;
                     GlobalSource::RouterBypass(MatchClusters::locate(
@@ -988,9 +1090,9 @@ where
             backend.scoring_query(),
             config,
             PruningBound::new(top_n, Arc::clone(&collector.shared_topk_threshold)),
+            open_keys(i)?,
             backend.segment_ord(),
-            tie_break,
-            collector.tie_break.comparator(),
+            (tie_break, collector.tie_break.comparator()),
         )
         .map(|scan| scan.with_late_filter(backend.late_filter(weight)))
     };
@@ -1195,7 +1297,7 @@ where
                 }
                 GlobalSource::RouterBypass(source) => SourceReport::Matches(source.finish()),
             };
-            let (hits, scan) = match scan {
+            let (hits, keys, scan) = match scan {
                 Some(scan) => scan.finish(segments[i].ordinal)?,
                 None => {
                     let layers = match vectors[i].metadata() {
@@ -1206,6 +1308,7 @@ where
                     };
                     (
                         Vec::new(),
+                        Vec::new(),
                         crate::vector::search::scan::ScanReport {
                             layers: vec![Default::default(); layers],
                             ..Default::default()
@@ -1215,6 +1318,7 @@ where
             };
             Ok::<_, TantivyError>((
                 hits,
+                keys,
                 SegmentReport::Ivf {
                     plan: report.unwrap(),
                     source,
@@ -1244,6 +1348,7 @@ impl<K: 'static + Send> SegmentCollector for NoOpSegmentCollector<K> {
     fn harvest(self) -> Self::Fruit {
         SegmentVectorFruit {
             results: Vec::new(),
+            keys: Vec::new(),
             stats: ProbeStats::default(),
         }
     }
@@ -1259,6 +1364,7 @@ mod ivf_e2e_tests {
     //! fixture so the manual flat/ivf scene construction the
     //! pre-consolidation tests carried is gone — `vector_storage_format`
     //! is the only knob.
+    use std::collections::HashSet;
     use std::ops::{Bound, Range};
     use std::sync::Arc;
 
@@ -1274,7 +1380,9 @@ mod ivf_e2e_tests {
     use crate::vector::params::{LocatedPath, ProbeParams};
     use crate::vector::stats::AccessPath;
     use crate::vector::test_support::{FixtureSpec, Layout};
-    use crate::vector::tests::{exhaustive_params, ground_truth, Grid2DClusterer, TestVectorIndex};
+    use crate::vector::tests::{
+        exhaustive_params, ground_truth, routed_exhaustive_params, Grid2DClusterer, TestVectorIndex,
+    };
     use crate::vector::{
         AdaptiveProbeParams, Candidate, ClusterRef, PostFilterStage, ProbeTermination, RouterKind,
         TopClustersBySimilarityCollector, VectorFilterStrategy, VectorSearchBudget, VectorStage,
@@ -1347,88 +1455,391 @@ mod ivf_e2e_tests {
 
     #[test]
     fn global_search_preserves_filtered_quantized_results() -> Result<()> {
+        // A key every 13th doc shares, across clusters and segments; some docs hold none.
+        let key = |i: usize| (i % 11 != 5).then_some((i % 13) as u64);
         for metric in [Metric::L2, Metric::Cosine, Metric::Dot] {
-            let fixture = FixtureSpec::clustered(metric, 128, 8, 768)
+            let spec = FixtureSpec::clustered(metric, 128, 8, 768)
                 .segments(3)
                 .schedule(&[1, 1])
                 .label("rare", |i| i % 19 == 0)
                 .deletes(&[0, 19, 201, 700])
-                .without_vectors(|i| i % 23 == 0)
-                .build()?;
-            let searcher = fixture.index.reader()?.searcher();
-            let mut readers: Vec<_> = searcher
-                .segment_readers()
-                .iter()
-                .enumerate()
-                .map(|(ord, reader)| VectorSegment::from((ord as u32, reader)))
-                .collect();
-            readers.reverse();
-            let mut query = vec![0.01; 128];
-            query[2] = 1.0;
-            for filter in [
-                &AllQuery as &dyn Query,
-                &fixture.filter("rare"),
-                &fixture.filter("absent"),
+                .without_vectors(|i| i % 23 == 0);
+            let keyed = spec.clone().keys(key);
+            let flat = FixtureSpec {
+                layout: Layout::Flat,
+                schedule: Vec::new(),
+                ..keyed.clone()
+            };
+            let by_key = [Some("group"), Some("group_name")];
+            for (layout, spec, key_fields) in [
+                ("quantized", spec, &[None][..]),
+                ("quantized", keyed.clone(), &by_key[..]),
+                ("replicated", keyed.replicated(), &by_key[..]),
+                ("flat", flat, &by_key[..]),
             ] {
-                for (located, exact_plan) in [
-                    (LocatedPath::Off, false),
-                    (LocatedPath::Auto, false),
-                    (LocatedPath::Off, true),
-                    (LocatedPath::Auto, true),
+                let fixture = spec.build()?;
+                let ordinals = fixture.ordinals()?;
+                let searcher = fixture.index.reader()?.searcher();
+                let mut readers: Vec<_> = searcher
+                    .segment_readers()
+                    .iter()
+                    .enumerate()
+                    .map(|(ord, reader)| VectorSegment::from((ord as u32, reader)))
+                    .collect();
+                readers.reverse();
+                let mut query = vec![0.01; 128];
+                query[2] = 1.0;
+                for filter in [
+                    &AllQuery as &dyn Query,
+                    &fixture.filter("rare"),
+                    &fixture.filter("absent"),
                 ] {
-                    let params = ProbeParams {
-                        located,
-                        exact_plan,
-                        ..exhaustive_params(8)
-                    };
-                    for (batch_size, batched) in [1, 2, readers.len()]
-                        .into_iter()
-                        .flat_map(|size| [(size, false), (size, true)])
-                    {
-                        let threshold: SharedThresholdArc<Score> =
-                            Arc::new(AtomicSharedThreshold::default());
-                        let collector = TopDocs::with_limit(7)
-                            .and_offset(3)
-                            .order_by_similarity(fixture.field, query.clone())
-                            .with_shared_threshold(Arc::clone(&threshold))
-                            .with_probe_params(ProbeParams {
-                                filter_strategy: Some(if batched {
-                                    VectorFilterStrategy::Post {
-                                        stage: PostFilterStage::BeforeQuantizedScoring,
-                                        estimated_selectivity: 0.05,
-                                    }
-                                } else {
-                                    VectorFilterStrategy::Pre {
-                                        uses_fast_fields: true,
-                                    }
-                                }),
-                                ..params.clone()
-                            })
-                            .build_for_searcher(&searcher, filter)?;
-                        let weight = fixture.weight(filter)?;
-                        let mut fruits = Vec::new();
-                        for batch in readers.chunks(batch_size) {
-                            fruits.extend(collector.collect_segments(
-                                weight.as_ref(),
-                                batch,
-                                |_| {},
-                            )?);
-                        }
-                        let fruit = collector.merge_fruits(fruits)?;
-                        let expected: Vec<_> = fixture
-                            .oracle(filter, &query, 10)?
+                    let ranked = fixture.oracle(filter, &query, usize::MAX)?;
+                    for (located, exact_plan) in [
+                        (LocatedPath::Off, false),
+                        (LocatedPath::Auto, false),
+                        (LocatedPath::Off, true),
+                        (LocatedPath::Auto, true),
+                    ] {
+                        let params = ProbeParams {
+                            located,
+                            exact_plan,
+                            ..exhaustive_params(8)
+                        };
+                        let strategies = [
+                            VectorFilterStrategy::Pre {
+                                uses_fast_fields: true,
+                            },
+                            VectorFilterStrategy::Post {
+                                stage: PostFilterStage::BeforeQuantizedScoring,
+                                estimated_selectivity: 0.05,
+                            },
+                            VectorFilterStrategy::Post {
+                                stage: PostFilterStage::AfterQuantizedScoring,
+                                estimated_selectivity: 0.05,
+                            },
+                        ];
+                        for (batch_size, strategy, key_field) in [1, 2, readers.len()]
                             .into_iter()
-                            .skip(3)
-                            .collect();
-                        assert_eq!(
-                            fruit.results, expected,
-                            "{metric:?} {located:?} batch={batch_size}"
-                        );
-                        assert_eq!(fruit.stats.len(), readers.len());
-                        assert_eq!(threshold.load().is_some(), !fruit.results.is_empty());
+                            .flat_map(|size| strategies.map(|strategy| (size, strategy)))
+                            .flat_map(|(size, strategy)| {
+                                key_fields.iter().map(move |key| (size, strategy, *key))
+                            })
+                        {
+                            let threshold: SharedThresholdArc<Score> =
+                                Arc::new(AtomicSharedThreshold::default());
+                            let mut builder = TopDocs::with_limit(7)
+                                .and_offset(3)
+                                .order_by_similarity(fixture.field, query.clone())
+                                .with_shared_threshold(Arc::clone(&threshold))
+                                .with_probe_params(ProbeParams {
+                                    filter_strategy: Some(strategy),
+                                    ..params.clone()
+                                });
+                            if let Some(name) = key_field {
+                                builder =
+                                    builder.distinct_by(fixture.index.schema().get_field(name)?);
+                            }
+                            let collector = builder.build_for_searcher(&searcher, filter)?;
+                            let weight = fixture.weight(filter)?;
+                            let mut fruits = Vec::new();
+                            for batch in readers.chunks(batch_size) {
+                                fruits.extend(collector.collect_segments(
+                                    weight.as_ref(),
+                                    batch,
+                                    |_| {},
+                                )?);
+                            }
+                            let fruit = collector.merge_fruits(fruits)?;
+                            // With a key, the brute-force best row per key; the window counts keys.
+                            let mut seen = HashSet::new();
+                            let expected: Vec<_> = ranked
+                                .iter()
+                                .filter(|(_, address)| {
+                                    key_field.is_none() || seen.insert(key(ordinals[address]))
+                                })
+                                .take(10)
+                                .skip(3)
+                                .copied()
+                                .collect();
+                            let context = format!(
+                                "{metric:?} {layout} {located:?} exact_plan={exact_plan} \
+                                 batch={batch_size} {strategy:?} key={key_field:?}"
+                            );
+                            assert_eq!(fruit.results, expected, "{context}");
+                            assert_eq!(fruit.stats.len(), readers.len());
+                            // A flat scan publishes no threshold.
+                            if layout != "flat" {
+                                assert_eq!(
+                                    threshold.load().is_some(),
+                                    !fruit.results.is_empty(),
+                                    "{context}"
+                                );
+                            }
+                            for stats in &fruit.stats {
+                                let Some(distinct) = stats.distinct else {
+                                    assert!(key_field.is_none(), "{context}");
+                                    continue;
+                                };
+                                assert!(distinct.term_decodes <= distinct.key_reads, "{context}");
+                                assert_eq!(
+                                    distinct.term_decodes > 0,
+                                    key_field == Some("group_name") && distinct.key_reads > 0,
+                                    "{context}"
+                                );
+                            }
+                            let groups: usize = fruit
+                                .stats
+                                .iter()
+                                .filter_map(|stats| stats.distinct)
+                                .map(|distinct| distinct.groups)
+                                .sum();
+                            assert!(groups >= fruit.results.len() || key_field.is_none());
+                        }
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The brute-force best row per key among the docs `filter` matches: score, address, ordinal.
+    fn best_per_key(
+        fixture: &crate::vector::test_support::Fixture,
+        filter: &dyn Query,
+        query: &[f32],
+        key: impl Fn(usize) -> Option<u64>,
+    ) -> Result<Vec<(Score, DocAddress, usize)>> {
+        let ordinals = fixture.ordinals()?;
+        let mut seen = HashSet::new();
+        Ok(fixture
+            .oracle(filter, query, usize::MAX)?
+            .into_iter()
+            .map(|(score, address)| (score, address, ordinals[&address]))
+            .filter(|(.., ordinal)| seen.insert(key(*ordinal)))
+            .collect())
+    }
+
+    /// Every filter placement.
+    fn filter_placements() -> [VectorFilterStrategy; 3] {
+        [
+            VectorFilterStrategy::Pre {
+                uses_fast_fields: true,
+            },
+            VectorFilterStrategy::Post {
+                stage: PostFilterStage::BeforeQuantizedScoring,
+                estimated_selectivity: 0.5,
+            },
+            VectorFilterStrategy::Post {
+                stage: PostFilterStage::AfterQuantizedScoring,
+                estimated_selectivity: 0.5,
+            },
+        ]
+    }
+
+    /// A key whose best row is deleted or removed by the filter returns at its next-best row:
+    /// the removed row never takes the key's slot.
+    #[test]
+    fn distinct_key_returns_at_its_next_best_row_when_the_best_is_removed() -> Result<()> {
+        let key = |i: usize| Some((i % 29) as u64);
+        let mut query = vec![0.01; 64];
+        query[2] = 1.0;
+        let quantized = FixtureSpec::clustered(Metric::L2, 64, 8, 512)
+            .segments(2)
+            .schedule(&[1, 1])
+            .keys(key);
+        let flat = FixtureSpec {
+            layout: Layout::Flat,
+            schedule: Vec::new(),
+            ..quantized.clone()
+        };
+        for (layout, spec) in [("quantized", quantized), ("flat", flat)] {
+            let intact = spec.clone().build()?;
+            let ranked = best_per_key(&intact, &AllQuery, &query, key)?;
+            let (_, _, best) = ranked[0];
+            let deleted = spec.clone().deletes(&[best]).build()?;
+            let filtered = spec.clone().label("kept", |i| i != best).build()?;
+            let kept = filtered.filter("kept");
+            let mut cases: Vec<(_, &dyn Query, VectorFilterStrategy)> =
+                vec![(&deleted, &AllQuery, filter_placements()[0])];
+            cases.extend(
+                filter_placements()
+                    .into_iter()
+                    .map(|strategy| (&filtered, &kept as &dyn Query, strategy)),
+            );
+            for (fixture, filter, strategy) in cases {
+                let expected = best_per_key(fixture, filter, &query, key)?;
+                let at = expected
+                    .iter()
+                    .position(|(.., ordinal)| key(*ordinal) == key(best))
+                    .expect("the key has other rows");
+                assert_ne!(expected[at].2, best);
+                let searcher = fixture.index.reader()?.searcher();
+                for name in ["group", "group_name"] {
+                    for limit in [at + 1, expected.len()] {
+                        let collector = TopDocs::with_limit(limit)
+                            .order_by_similarity(fixture.field, query.clone())
+                            .with_probe_params(ProbeParams {
+                                filter_strategy: Some(strategy),
+                                ..exhaustive_params(8)
+                            })
+                            .distinct_by(fixture.index.schema().get_field(name)?)
+                            .build_for_searcher(&searcher, filter)?;
+                        let fruit = searcher.search(filter, &collector)?;
+                        let removal = match std::ptr::eq(fixture, &deleted) {
+                            true => "deleted",
+                            false => "filtered",
+                        };
+                        let context =
+                            format!("{layout} {removal} {strategy:?} {name} limit={limit}");
+                        assert_eq!(
+                            fruit.results,
+                            expected
+                                .iter()
+                                .take(limit)
+                                .map(|(score, address, _)| (*score, *address))
+                                .collect::<Vec<_>>(),
+                            "{context}"
+                        );
+                        assert_eq!(
+                            fruit.results[at],
+                            (expected[at].0, expected[at].1),
+                            "{context}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Under a late filter a key is read only for a row that matched the filter and was scored
+    /// exactly: with room for every key, one read per such row; with a full heap, no more.
+    #[test]
+    fn distinct_late_filter_reads_keys_of_exactly_scored_matches_only() -> Result<()> {
+        let key = |i: usize| Some((i % 97) as u64);
+        let fixture = FixtureSpec::clustered(Metric::L2, 64, 16, 4096)
+            .segments(2)
+            .schedule(&[1, 1])
+            .label("matches", |i| i % 5 == 0)
+            .keys(key)
+            .build()?;
+        let filter = fixture.filter("matches");
+        let mut query = vec![0.01; 64];
+        query[2] = 1.0;
+        let expected = best_per_key(&fixture, &filter, &query, key)?;
+        let searcher = fixture.index.reader()?.searcher();
+        for name in ["group", "group_name"] {
+            for (limit, every_key_fits) in [(200, true), (10, false)] {
+                let collector = TopDocs::with_limit(limit)
+                    .order_by_similarity(fixture.field, query.clone())
+                    .with_probe_params(ProbeParams {
+                        filter_strategy: Some(VectorFilterStrategy::Post {
+                            stage: PostFilterStage::AfterQuantizedScoring,
+                            estimated_selectivity: 0.2,
+                        }),
+                        located: LocatedPath::Off,
+                        ..exhaustive_params(16)
+                    })
+                    .distinct_by(fixture.index.schema().get_field(name)?)
+                    .build_for_searcher(&searcher, &filter)?;
+                let fruit = searcher.search(&filter, &collector)?;
+                assert_eq!(
+                    fruit.results,
+                    expected
+                        .iter()
+                        .take(limit)
+                        .map(|(score, address, _)| (*score, *address))
+                        .collect::<Vec<_>>(),
+                    "{name} limit={limit}"
+                );
+                for stats in &fruit.stats {
+                    let distinct = stats.distinct.expect("a distinct search");
+                    assert!(stats.exact_rows > 0);
+                    if every_key_fits {
+                        assert_eq!(distinct.key_reads, stats.exact_rows, "{name}");
+                    } else {
+                        assert!(distinct.key_reads <= stats.exact_rows, "{name}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Without a filter a key is read only for a row admission kept.
+    #[test]
+    fn distinct_reads_keys_of_admitted_rows_only() -> Result<()> {
+        let key = |i: usize| Some((i % 97) as u64);
+        let fixture = FixtureSpec::clustered(Metric::L2, 64, 16, 4096)
+            .segments(2)
+            .schedule(&[1, 1])
+            .keys(key)
+            .build()?;
+        let mut query = vec![0.01; 64];
+        query[2] = 1.0;
+        let expected = best_per_key(&fixture, &AllQuery, &query, key)?;
+        let searcher = fixture.index.reader()?.searcher();
+        for name in ["group", "group_name"] {
+            let collector = TopDocs::with_limit(10)
+                .order_by_similarity(fixture.field, query.clone())
+                .with_probe_params(routed_exhaustive_params(16))
+                .distinct_by(fixture.index.schema().get_field(name)?)
+                .build_for_searcher(&searcher, &AllQuery)?;
+            let fruit = searcher.search(&AllQuery, &collector)?;
+            assert_eq!(
+                fruit.results,
+                expected
+                    .iter()
+                    .take(10)
+                    .map(|(score, address, _)| (*score, *address))
+                    .collect::<Vec<_>>(),
+                "{name}"
+            );
+            for stats in &fruit.stats {
+                let distinct = stats.distinct.expect("a distinct search");
+                let admission = stats.layers.get(0).expect("a quantized scan");
+                let kept = admission.scored() - admission.admission_pruned();
+                assert!(distinct.key_reads > 0, "{name}");
+                assert!(
+                    distinct.key_reads <= kept,
+                    "{name}: {distinct:?} kept={kept}"
+                );
+                assert!(
+                    kept < stats.segment_rows.unwrap(),
+                    "{name}: admission pruned"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A key field that is not a fast field of a supported type is refused when the search is
+    /// built, with a schema error naming it.
+    #[test]
+    fn distinct_rejects_an_unsupported_key_field() -> Result<()> {
+        let fixture = FixtureSpec::clustered(Metric::L2, 64, 4, 64)
+            .keys(|i| Some(i as u64))
+            .build()?;
+        let searcher = fixture.index.reader()?.searcher();
+        let builder = |field| {
+            TopDocs::with_limit(3)
+                .order_by_similarity(fixture.field, vec![0.0f32; 64])
+                .distinct_by(field)
+        };
+        for name in ["label", "embedding"] {
+            let field = fixture.index.schema().get_field(name)?;
+            let refusal = builder(field)
+                .build_for_searcher(&searcher, &AllQuery)
+                .err();
+            let Some(TantivyError::SchemaError(message)) = refusal else {
+                panic!("{name}: expected a schema error, got {refusal:?}");
+            };
+            assert!(message.contains(&format!("`{name}`")), "{message}");
+        }
+        for name in ["group", "group_name", "ordinal"] {
+            let field = fixture.index.schema().get_field(name)?;
+            builder(field).build_for_searcher(&searcher, &AllQuery)?;
         }
         Ok(())
     }

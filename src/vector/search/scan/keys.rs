@@ -1,0 +1,289 @@
+//! Slot identities of a segment's rows: the row itself, or the value its document holds in the
+//! key column of a distinct search.
+
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
+#[cfg(feature = "plain_codec")]
+use columnar::PlainValueReader;
+use columnar::{BytesColumn, Column, ColumnType, DynamicColumn};
+use rustc_hash::FxHashMap;
+
+use crate::collector::sort_key::Comparator;
+use crate::collector::SegmentSortKeyComputer;
+use crate::schema::{Field, FieldType, Schema};
+use crate::vector::search::scan::bound::{ByGroup, ByRow, GroupKey, Unique};
+use crate::vector::search::scan::heap::{BestPerKey, ResultHeap, TieBreakHeap};
+use crate::vector::telemetry::enter_vector_stage;
+use crate::vector::VectorStage;
+use crate::{DocId, SegmentReader, TantivyError};
+
+/// What a distinct search held and what its key reads cost; zero without a key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DistinctReport {
+    /// Keys among the segment's hits.
+    pub(crate) groups: usize,
+    /// Rows whose entry in the key column was read.
+    pub(crate) key_reads: usize,
+    /// Terms decoded from the dictionary and hashed into a key.
+    pub(crate) term_decodes: usize,
+}
+
+/// How a scan finds the slot identity of its rows.
+pub(crate) trait RowKeys {
+    type By: Unique;
+    /// A shortlisted row's identity, before or after it is read.
+    type Held: Copy;
+    /// The result heap: one hit per identity.
+    type Hits<K: SegmentSortKeyComputer, C: Comparator<K::SegmentSortKey>>: ResultHeap<
+        K,
+        C,
+        Self::By,
+    >;
+
+    /// Whether an identity is read from a document's key. Sources then hand every opened
+    /// cluster's doc ids.
+    const KEYED: bool;
+    /// A row whose identity has not been read.
+    const UNREAD: Self::Held;
+
+    /// The identity `held` carries, once read.
+    fn known(held: Self::Held) -> Option<Self::By>;
+
+    fn hold(by: Self::By) -> Self::Held;
+
+    /// The identity of the row of `doc`, read outside the key stage.
+    fn read(&mut self, doc: DocId) -> crate::Result<Self::By>;
+
+    /// Reads the identity of each `(doc, row)` in ascending doc order, as one visit of the key
+    /// stage, and hands it to `set` with the row.
+    fn read_sorted(
+        &mut self,
+        rows: &mut [(DocId, u32)],
+        set: impl FnMut(u32, Self::By),
+    ) -> crate::Result<()>;
+
+    /// The identity of a segment's hit from the key it returned with.
+    fn of_hit(key: Option<GroupKey>) -> Self::By;
+
+    /// What the reads cost so far; `None` when nothing is read.
+    fn report(&self) -> Option<DistinctReport>;
+}
+
+/// One slot per row: nothing is read.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NoKeys;
+
+impl RowKeys for NoKeys {
+    type By = ByRow;
+    type Held = ByRow;
+    type Hits<K: SegmentSortKeyComputer, C: Comparator<K::SegmentSortKey>> = TieBreakHeap<K, C>;
+
+    const KEYED: bool = false;
+    const UNREAD: ByRow = ByRow;
+
+    #[inline(always)]
+    fn known(held: ByRow) -> Option<ByRow> {
+        Some(held)
+    }
+
+    #[inline(always)]
+    fn hold(by: ByRow) -> ByRow {
+        by
+    }
+
+    #[inline(always)]
+    fn read(&mut self, _doc: DocId) -> crate::Result<ByRow> {
+        Ok(ByRow)
+    }
+
+    #[inline(always)]
+    fn read_sorted(
+        &mut self,
+        _rows: &mut [(DocId, u32)],
+        _set: impl FnMut(u32, ByRow),
+    ) -> crate::Result<()> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn of_hit(_key: Option<GroupKey>) -> ByRow {
+        ByRow
+    }
+
+    fn report(&self) -> Option<DistinctReport> {
+        None
+    }
+}
+
+// --- Key column ---
+
+/// One segment's key column.
+enum KeyColumn {
+    /// No document of the segment holds a value.
+    Absent,
+    /// A numeric column, read as its stored `u64` bits.
+    Values(Column<u64>),
+    /// A dictionary column: term ordinals, decoded through the dictionary.
+    Terms(BytesColumn),
+    /// A term column stored without ordinals: each value is read in full.
+    #[cfg(feature = "plain_codec")]
+    Plain(PlainValueReader),
+}
+
+/// Fails with a schema error naming `field` unless it is a text, bytes, integer, float, bool or
+/// date fast field.
+pub(crate) fn check_key_field(schema: &Schema, field: Field) -> crate::Result<()> {
+    let entry = schema.get_field_entry(field);
+    let supported = matches!(
+        entry.field_type(),
+        FieldType::Str(_)
+            | FieldType::Bytes(_)
+            | FieldType::U64(_)
+            | FieldType::I64(_)
+            | FieldType::F64(_)
+            | FieldType::Bool(_)
+            | FieldType::Date(_)
+    );
+    if supported && entry.field_type().is_fast() {
+        return Ok(());
+    }
+    Err(TantivyError::SchemaError(format!(
+        "distinct vector search needs `{}` to be a text, bytes, integer, float, bool or date fast \
+         field",
+        entry.name()
+    )))
+}
+
+/// A row's key from the value its document holds in the segment's key column.
+///
+/// A numeric value is its stored bits. A term is hashed to 64 bits, once per ordinal for the
+/// segment, so equal terms of different segments make one key.
+pub(crate) struct GroupKeys {
+    column: KeyColumn,
+    /// The key of each term ordinal decoded so far.
+    by_ordinal: FxHashMap<u64, GroupKey>,
+    term: Vec<u8>,
+    report: DistinctReport,
+}
+
+/// The key of a term.
+fn term_key(term: &[u8]) -> GroupKey {
+    GroupKey(Some(
+        BuildHasherDefault::<DefaultHasher>::default().hash_one(term),
+    ))
+}
+
+impl GroupKeys {
+    /// Opens `field`'s column in `segment`.
+    pub(crate) fn open(segment: &SegmentReader, field: Field) -> crate::Result<Self> {
+        let schema = segment.schema();
+        check_key_field(schema, field)?;
+        let name = schema.get_field_name(field);
+        let handles = segment.fast_fields().dynamic_column_handles(name)?;
+        let column = match handles.first() {
+            None => KeyColumn::Absent,
+            Some(handle) => match handle.column_type() {
+                ColumnType::Str | ColumnType::Bytes => match handle.open()? {
+                    DynamicColumn::Str(column) => KeyColumn::Terms(BytesColumn::clone(&column)),
+                    DynamicColumn::Bytes(column) => KeyColumn::Terms(column),
+                    #[cfg(feature = "plain_codec")]
+                    DynamicColumn::PlainStr(column) => KeyColumn::Plain(column.reader()),
+                    #[cfg(feature = "plain_codec")]
+                    DynamicColumn::PlainBytes(column) => KeyColumn::Plain(column.reader()),
+                    _ => unreachable!("a term column opens as bytes or str"),
+                },
+                _ => match handle.open_u64_lenient()? {
+                    Some(column) => KeyColumn::Values(column),
+                    None => KeyColumn::Absent,
+                },
+            },
+        };
+        Ok(Self {
+            column,
+            by_ordinal: FxHashMap::default(),
+            term: Vec::new(),
+            report: DistinctReport::default(),
+        })
+    }
+
+    /// The key of the row of `doc`: the first value its document holds.
+    fn key(&mut self, doc: DocId) -> crate::Result<GroupKey> {
+        self.report.key_reads += 1;
+        Ok(match &mut self.column {
+            KeyColumn::Absent => GroupKey(None),
+            KeyColumn::Values(column) => GroupKey(column.first(doc)),
+            KeyColumn::Terms(column) => match column.ords().first(doc) {
+                None => GroupKey(None),
+                Some(ordinal) => {
+                    if let Some(&key) = self.by_ordinal.get(&ordinal) {
+                        return Ok(key);
+                    }
+                    self.term.clear();
+                    column.ord_to_bytes(ordinal, &mut self.term)?;
+                    self.report.term_decodes += 1;
+                    let key = term_key(&self.term);
+                    self.by_ordinal.insert(ordinal, key);
+                    key
+                }
+            },
+            #[cfg(feature = "plain_codec")]
+            KeyColumn::Plain(reader) => {
+                self.term.clear();
+                if reader.append_first_value(doc, &mut self.term)? {
+                    self.report.term_decodes += 1;
+                    term_key(&self.term)
+                } else {
+                    GroupKey(None)
+                }
+            }
+        })
+    }
+}
+
+impl RowKeys for GroupKeys {
+    type By = ByGroup;
+    type Held = Option<ByGroup>;
+    type Hits<K: SegmentSortKeyComputer, C: Comparator<K::SegmentSortKey>> = BestPerKey<K, C>;
+
+    const KEYED: bool = true;
+    const UNREAD: Option<ByGroup> = None;
+
+    #[inline]
+    fn known(held: Option<ByGroup>) -> Option<ByGroup> {
+        held
+    }
+
+    #[inline]
+    fn hold(by: ByGroup) -> Option<ByGroup> {
+        Some(by)
+    }
+
+    fn read(&mut self, doc: DocId) -> crate::Result<ByGroup> {
+        Ok(ByGroup(self.key(doc)?))
+    }
+
+    fn read_sorted(
+        &mut self,
+        rows: &mut [(DocId, u32)],
+        mut set: impl FnMut(u32, ByGroup),
+    ) -> crate::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let _stage = enter_vector_stage(VectorStage::KeyRead);
+        rows.sort_unstable();
+        for &(doc, row) in rows.iter() {
+            set(row, ByGroup(self.key(doc)?));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn of_hit(key: Option<GroupKey>) -> ByGroup {
+        ByGroup(key.expect("a distinct search's hits carry their keys"))
+    }
+
+    fn report(&self) -> Option<DistinctReport> {
+        Some(self.report)
+    }
+}
