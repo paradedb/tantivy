@@ -119,6 +119,8 @@ mod distinct_measure_m2b;
 #[cfg(test)]
 mod distinct_measure_m3;
 #[cfg(test)]
+mod distinct_measure_m4;
+#[cfg(test)]
 mod exhaustive_metric_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
