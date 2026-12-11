@@ -163,6 +163,10 @@ pub(crate) struct GroupKeys {
     /// The key of each term ordinal decoded so far.
     by_ordinal: FxHashMap<u64, GroupKey>,
     term: Vec<u8>,
+    /// Scratch: the term ordinal of each row of the batch being read.
+    row_ordinals: Vec<Option<u64>>,
+    /// Scratch: the batch's ordinals without a key, ascending.
+    unread: Vec<u64>,
     report: DistinctReport,
 }
 
@@ -202,6 +206,8 @@ impl GroupKeys {
             column,
             by_ordinal: FxHashMap::default(),
             term: Vec::new(),
+            row_ordinals: Vec::new(),
+            unread: Vec::new(),
             report: DistinctReport::default(),
         })
     }
@@ -238,6 +244,52 @@ impl GroupKeys {
             }
         })
     }
+
+    /// The keys of `rows`' documents from a dictionary column, handed to `set` with each row.
+    /// The batch's ordinals without a key are decoded in one ascending pass over the
+    /// dictionary, so a dictionary block is decoded once per batch however many of its terms
+    /// the batch holds.
+    fn term_keys(
+        &mut self,
+        rows: &[(DocId, u32)],
+        mut set: impl FnMut(u32, ByGroup),
+    ) -> crate::Result<()> {
+        let KeyColumn::Terms(column) = &self.column else {
+            unreachable!("term keys are read from a dictionary column");
+        };
+        self.report.key_reads += rows.len();
+        self.row_ordinals.clear();
+        self.unread.clear();
+        for &(doc, _) in rows {
+            let ordinal = column.ords().first(doc);
+            self.row_ordinals.push(ordinal);
+            if let Some(ordinal) = ordinal {
+                if !self.by_ordinal.contains_key(&ordinal) {
+                    self.unread.push(ordinal);
+                }
+            }
+        }
+        self.unread.sort_unstable();
+        self.unread.dedup();
+        let (unread, by_ordinal) = (&self.unread, &mut self.by_ordinal);
+        let mut decoded = 0;
+        let found = column.dictionary().sorted_ords_to_term_cb(unread, |term| {
+            by_ordinal.insert(unread[decoded], term_key(term));
+            decoded += 1;
+        })?;
+        if !found || decoded != unread.len() {
+            return Err(crate::error::DataCorruption::comment_only(
+                "a key column's term ordinal is missing from its dictionary",
+            )
+            .into());
+        }
+        self.report.term_decodes += decoded;
+        for (&(_, row), ordinal) in rows.iter().zip(&self.row_ordinals) {
+            let key = ordinal.map_or(GroupKey(None), |ordinal| self.by_ordinal[&ordinal]);
+            set(row, ByGroup(key));
+        }
+        Ok(())
+    }
 }
 
 impl RowKeys for GroupKeys {
@@ -272,6 +324,9 @@ impl RowKeys for GroupKeys {
         }
         let _stage = enter_vector_stage(VectorStage::KeyRead);
         rows.sort_unstable();
+        if matches!(self.column, KeyColumn::Terms(_)) {
+            return self.term_keys(rows, set);
+        }
         for &(doc, row) in rows.iter() {
             set(row, ByGroup(self.key(doc)?));
         }
