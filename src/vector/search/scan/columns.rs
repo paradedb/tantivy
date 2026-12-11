@@ -433,11 +433,17 @@ impl<G: RowKeys> QuantizedCandidates<G> {
             let (start, docs_start) = (write, docs_write);
             for read in at.clone() {
                 if threshold.is_none_or(|kth| self.stays(cluster, read, kth, &counted)) {
-                    self.offsets[write] = self.offsets[read];
-                    self.held[write] = self.held[read];
-                    self.columns.move_entry(read, write);
+                    // A row with nothing dropped before it is already in place.
+                    if write != read {
+                        self.offsets[write] = self.offsets[read];
+                        self.held[write] = self.held[read];
+                        self.columns.move_entry(read, write);
+                    }
                     if let Some(docs) = docs {
-                        self.docs[docs_write] = self.docs[docs + (read - at.start)];
+                        let docs_read = docs + (read - at.start);
+                        if docs_write != docs_read {
+                            self.docs[docs_write] = self.docs[docs_read];
+                        }
                         docs_write += 1;
                     }
                     write += 1;
