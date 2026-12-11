@@ -3,14 +3,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::collector::{Collector, TopDocs};
 use crate::query::{AllQuery, Query};
-use crate::schema::Metric;
+use crate::schema::{Field, Metric};
 use crate::vector::params::ProbeParams;
 use crate::vector::test_support::{Fixture, FixtureSpec, Lcg};
-use crate::vector::{PostFilterStage, ProbeStats, VectorFilterStrategy, VectorSegment};
+use crate::vector::{
+    AtomicVectorWork, PostFilterStage, ProbeStats, SharedVectorWork,
+    TopClustersBySimilarityCollector, VectorFilterStrategy, VectorSearchBudget, VectorSegment,
+};
 use crate::{DocAddress, Score};
 
 const DIM: usize = 64;
@@ -388,6 +392,231 @@ fn m1_distinct_against_over_fetch() -> crate::Result<()> {
             integer.recall,
             text.recall,
         );
+    }
+    Ok(())
+}
+
+// --- M2 ---
+
+const M2_SEGMENTS: usize = 8;
+const M2_SEARCHERS: [usize; 3] = [1, 4, 8];
+const M2_REPETITIONS: usize = 20;
+
+type Hits = Vec<(Score, DocAddress)>;
+
+/// The `(segment, cluster)` of each cluster a search opened.
+type Opened = HashSet<(u32, u32)>;
+
+/// The M1 rows and keys over `M2_SEGMENTS` segments.
+fn m2_fixture() -> crate::Result<Fixture> {
+    let (centroids, bases) = bases();
+    let mut rng = Lcg(0xc0ffee);
+    let vectors = (0..KEYS * ROWS_PER_KEY)
+        .map(|ordinal| add(&bases[ordinal % KEYS], &rng.vector(DIM, 0.02)))
+        .collect();
+    FixtureSpec::ivf(Metric::L2, centroids, vectors)
+        .segments(M2_SEGMENTS)
+        .schedule(&[1, 1])
+        .keys(|ordinal| Some((ordinal % KEYS) as u64))
+        .build()
+}
+
+/// One search by `searchers` searchers under one budget: the clusters of every segment are
+/// ranked once, segment `i` is scanned by searcher `i % searchers` from its own candidates, the
+/// searchers run concurrently and charge one work counter, and their fruits are merged. Returns
+/// the hits and the `(segment, cluster)` of every cluster opened.
+fn shared_budget_search(
+    fixture: &Fixture,
+    segments: &[VectorSegment],
+    searchers: usize,
+    budget: usize,
+    key: Option<Field>,
+    query: &[f32],
+) -> crate::Result<(Hits, Opened)> {
+    let weight = fixture.weight(&AllQuery)?;
+    let params = ProbeParams {
+        max_probe: budget,
+        filter_strategy: Some(VectorFilterStrategy::Pre {
+            uses_fast_fields: true,
+        }),
+        ..ProbeParams::prefilter()
+    };
+    let builder = || {
+        let builder = TopDocs::with_limit(K)
+            .order_by_similarity(fixture.field, query.to_vec())
+            .with_probe_params(params.clone());
+        match key {
+            Some(key) => builder.distinct_by(key),
+            None => builder,
+        }
+    };
+    let work = VectorSearchBudget::for_segments(fixture.field, &params, segments)?;
+    let groups: Vec<Vec<VectorSegment>> = (0..searchers)
+        .map(|searcher| {
+            segments
+                .iter()
+                .filter(|segment| segment.ordinal as usize % searchers == searcher)
+                .cloned()
+                .collect()
+        })
+        .collect();
+    let prepared = groups
+        .iter()
+        .map(|group| builder().prepare(weight.as_ref(), group, work, |_| {}))
+        .collect::<crate::Result<Vec<_>>>()?;
+    let routed: Vec<_> = prepared
+        .iter()
+        .flat_map(|prepared| prepared.routing_segments())
+        .collect();
+    let router =
+        TopClustersBySimilarityCollector::new(fixture.field, query.to_vec(), params.clone(), 1.0)?
+            .with_budget(work);
+    let candidates = router.collect_segments(&routed, |_| {})?;
+    let shared: Option<Arc<dyn SharedVectorWork>> = Some(Arc::new(AtomicVectorWork::default()));
+    let fruits = std::thread::scope(|scope| {
+        groups
+            .iter()
+            .zip(prepared)
+            .map(|(group, prepared)| {
+                let own = candidates
+                    .iter()
+                    .filter(|candidate| group.iter().any(|s| s.ordinal == candidate.node.0))
+                    .copied()
+                    .collect();
+                let collector = builder().build(prepared.with_candidates(own, shared.clone())?);
+                let weight = &weight;
+                Ok(scope.spawn(move || collector.collect_segments(weight.as_ref(), group, |_| {})))
+            })
+            .collect::<crate::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect::<crate::Result<Vec<_>>>()
+    })?;
+    let fruit = builder()
+        .build_for_segments(weight.as_ref(), &[], |_| {})?
+        .merge_fruits(fruits.into_iter().flatten().collect())?;
+    // A segment opens its candidates in rank order: the clusters it opened are that many of
+    // its first candidates.
+    let mut opened = HashSet::new();
+    for (segment, stats) in groups.iter().flatten().zip(&fruit.stats) {
+        let own = candidates
+            .iter()
+            .filter(|candidate| candidate.node.0 == segment.ordinal);
+        opened.extend(own.take(stats.clusters_probed()).map(|c| c.node));
+        for row in &stats.quantized_trace.scored_rows {
+            assert!(opened.contains(&(segment.ordinal, row.block)));
+        }
+    }
+    Ok((fruit.results, opened))
+}
+
+fn mean(values: &[f64]) -> f64 {
+    values.iter().sum::<f64>() / values.len() as f64
+}
+
+fn least(values: &[f64]) -> f64 {
+    values.iter().copied().fold(f64::INFINITY, f64::min)
+}
+
+fn most(values: &[f64]) -> f64 {
+    values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// M2: one budget shared by `M2_SEARCHERS` searchers, for plain top-`K` and distinct `K`. The
+/// reference opened set of a query is the one of the first single-searcher repetition.
+#[test]
+#[ignore = "measurement; run by hand in a release build"]
+fn m2_one_budget_shared_by_searchers() -> crate::Result<()> {
+    let fixture = m2_fixture()?;
+    let ordinals = fixture.ordinals()?;
+    let key_of = |address: &DocAddress| (ordinals[address] % KEYS) as u64;
+    let searcher = fixture.index.reader()?.searcher();
+    let segments: Vec<_> = searcher
+        .segment_readers()
+        .iter()
+        .enumerate()
+        .map(|(ordinal, reader)| VectorSegment::from((ordinal as u32, reader)))
+        .collect();
+    assert_eq!(segments.len(), M2_SEGMENTS);
+    let queries = m1_queries();
+    let truth = queries
+        .iter()
+        .map(|query| fixture.oracle(&AllQuery, query, usize::MAX))
+        .collect::<crate::Result<Vec<_>>>()?;
+    let best_keys = |ranked: &[(Score, DocAddress)]| {
+        let mut seen = HashSet::new();
+        ranked
+            .iter()
+            .map(|(_, address)| key_of(address))
+            .filter(|key| seen.insert(*key))
+            .take(K)
+            .collect::<HashSet<u64>>()
+    };
+    let group = fixture.index.schema().get_field("group")?;
+
+    println!(
+        "\nM2: {M2_SEGMENTS} segments, {QUERIES} queries, {M2_REPETITIONS} repetitions; mean \
+         (least to most) over queries and repetitions\n"
+    );
+    println!(
+        "| arm | budget | searchers | recall | clusters opened | of them in the 1-searcher set |"
+    );
+    println!("|---|---|---|---|---|---|");
+    for (arm, key) in [
+        ("plain top-100", None),
+        ("distinct K=100 integer key", Some(group)),
+    ] {
+        for budget in BUDGETS {
+            let mut reference: Vec<Opened> = Vec::new();
+            for searchers in M2_SEARCHERS {
+                let (mut recalls, mut counts, mut shared) = (Vec::new(), Vec::new(), Vec::new());
+                for repetition in 0..M2_REPETITIONS {
+                    for (q, query) in queries.iter().enumerate() {
+                        let (results, opened) = shared_budget_search(
+                            &fixture, &segments, searchers, budget, key, query,
+                        )?;
+                        if searchers == 1 && repetition == 0 {
+                            reference.push(opened.clone());
+                        }
+                        let recall = match key {
+                            None => {
+                                let rows: HashSet<DocAddress> = truth[q]
+                                    .iter()
+                                    .take(K)
+                                    .map(|(_, address)| *address)
+                                    .collect();
+                                let found = results
+                                    .iter()
+                                    .filter(|(_, address)| rows.contains(address))
+                                    .count();
+                                found as f64 / rows.len() as f64
+                            }
+                            Some(_) => {
+                                let keys = best_keys(&truth[q]);
+                                let found = best_keys(&results).intersection(&keys).count();
+                                found as f64 / keys.len() as f64
+                            }
+                        };
+                        recalls.push(recall);
+                        counts.push(opened.len() as f64);
+                        shared.push(opened.intersection(&reference[q]).count() as f64);
+                    }
+                }
+                println!(
+                    "| {arm} | {budget} | {searchers} | {:.4} ({:.4} to {:.4}) | {:.1} ({:.0} to \
+                     {:.0}) | {:.1} ({:.0} to {:.0}) |",
+                    mean(&recalls),
+                    least(&recalls),
+                    most(&recalls),
+                    mean(&counts),
+                    least(&counts),
+                    most(&counts),
+                    mean(&shared),
+                    least(&shared),
+                    most(&shared),
+                );
+            }
+        }
     }
     Ok(())
 }
