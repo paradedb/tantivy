@@ -55,11 +55,12 @@ pub(crate) struct RouterClusters<'a> {
     meter: WorkMeter,
     controller: ProbeController,
     gate: RowGate<'a>,
-    /// Whether a document may sit in two clusters: the scan then needs every opened cluster's
-    /// doc ids to score each document once.
-    replicated: bool,
-    /// The current cluster's DocIds column; read when the gate is closed or the segment is
-    /// replicated.
+    /// Whether the scan takes every opened cluster's doc ids: on a replicated segment, where a
+    /// document may sit in two clusters, to score each document once, and under a keyed search,
+    /// to read its rows' keys.
+    hands_docs: bool,
+    /// The current cluster's DocIds column; read when the gate is closed or the scan takes every
+    /// cluster's doc ids.
     docs: Vec<DocId>,
     offsets: Vec<u32>,
     selected_docs: Vec<DocId>,
@@ -84,13 +85,19 @@ impl<'a> RouterClusters<'a> {
             meter: WorkMeter::new(budget, shared_work),
             controller: ProbeController::new(index.num_clusters()),
             gate: RowGate::new(filter, segment.alive_bitset()),
-            replicated: reader.replicated(),
+            hands_docs: reader.replicated(),
             docs: Vec::new(),
             offsets: Vec::new(),
             selected_docs: Vec::new(),
             counters: RouterCounters::default(),
             visited: BitSet::with_max_value(index.num_clusters() as u32),
         }
+    }
+
+    /// Hands every opened cluster's doc ids to the scan when `keyed`.
+    pub(crate) fn with_doc_ids_for(mut self, keyed: bool) -> Self {
+        self.hands_docs |= keyed;
+        self
     }
 
     pub(crate) fn replace_ranking(&mut self, ranked: RouterIter) {
@@ -153,10 +160,10 @@ impl<'a> RouterClusters<'a> {
     }
 
     /// The gated selection as the scan takes it: offsets and doc ids of the kept rows, or, with
-    /// every row kept, no offsets and the whole DocIds column when the segment is replicated.
+    /// every row kept, no offsets and the whole DocIds column when the scan takes every cluster's.
     fn selection(&mut self, gated: GatedRows) -> (Option<&[u32]>, Option<&[DocId]>) {
         if gated.all {
-            return (None, self.replicated.then_some(&self.docs[..]));
+            return (None, self.hands_docs.then_some(&self.docs[..]));
         }
         self.selected_docs.clear();
         self.selected_docs.extend(
@@ -167,12 +174,12 @@ impl<'a> RouterClusters<'a> {
         (Some(&self.offsets[..]), Some(&self.selected_docs[..]))
     }
 
-    /// The row count of `cluster`, with its DocIds column in `docs` when the gate or replication
+    /// The row count of `cluster`, with its DocIds column in `docs` when the gate or the scan
     /// needs it: the count then comes from the block lookup that reads the column.
     fn open_cluster(&mut self, cluster: usize) -> crate::Result<usize> {
         // DocIds alone, then the gate, before any payload read; a replicated segment reads them for
         // every cluster so the scan can drop a document's second copy.
-        if !self.gate.is_open() || self.replicated {
+        if !self.gate.is_open() || self.hands_docs {
             self.reader.read_doc_ids(cluster, &mut self.docs)?;
             Ok(self.docs.len())
         } else {
@@ -182,7 +189,7 @@ impl<'a> RouterClusters<'a> {
 
     /// Selects the opened cluster's `rows` into `offsets` and counts what the gate pruned.
     fn gate_cluster(&mut self, rows: usize) -> GatedRows {
-        debug_assert!((self.gate.is_open() && !self.replicated) || self.docs.len() == rows);
+        debug_assert!((self.gate.is_open() && !self.hands_docs) || self.docs.len() == rows);
         let gated = {
             let _routing = enter_vector_stage(VectorStage::Routing);
             self.gate.select(&self.docs, &mut self.offsets)

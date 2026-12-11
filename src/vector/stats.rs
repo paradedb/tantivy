@@ -4,6 +4,7 @@
 
 use crate::vector::router::RouterMetrics;
 use crate::vector::search::scan::bound::ExactMerge;
+use crate::vector::search::scan::keys::DistinctReport;
 use crate::vector::search::scan::ScanReport;
 #[cfg(test)]
 use crate::vector::search::scan::ScanTrace;
@@ -360,6 +361,37 @@ pub struct ProbeStats {
     /// IVF clusters in the segment.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub segment_clusters: Option<usize>,
+    /// The key counters of a distinct search; absent without a key.
+    #[serde(flatten)]
+    pub distinct: Option<DistinctStats>,
+}
+
+/// What one segment of a distinct search held and what reading its keys cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct DistinctStats {
+    /// Keys among the segment's hits.
+    #[serde(rename = "distinct_groups")]
+    pub groups: usize,
+    /// Rows whose key was read.
+    #[serde(rename = "distinct_key_reads")]
+    pub key_reads: usize,
+    /// Terms decoded from the dictionary and hashed into a key.
+    #[serde(rename = "distinct_term_decodes")]
+    pub term_decodes: usize,
+    /// Nanoseconds reading keys.
+    #[serde(rename = "distinct_key_read_ns")]
+    pub key_read_ns: u64,
+}
+
+impl From<DistinctReport> for DistinctStats {
+    fn from(report: DistinctReport) -> Self {
+        Self {
+            groups: report.groups,
+            key_reads: report.key_reads,
+            term_decodes: report.term_decodes,
+            key_read_ns: 0,
+        }
+    }
 }
 
 // --- Segment report ---
@@ -368,6 +400,11 @@ pub struct ProbeStats {
 pub(crate) enum SegmentReport {
     /// A segment without an IVF index: rows scored by the flat scan.
     Flat { rows_read: usize },
+    /// A flat scan of a distinct search, with its key counters.
+    FlatDistinct {
+        rows_read: usize,
+        distinct: DistinctReport,
+    },
     /// Nothing could match; the located cap still reports.
     Empty { located_cap: usize },
     /// A routed IVF segment the global ranking gave no cluster: nothing was probed, but its plan
@@ -389,16 +426,11 @@ impl ProbeStats {
     /// Statistics of one segment search from its report and the totals of its measure.
     pub(crate) fn new(report: SegmentReport, totals: StageTotals) -> Self {
         let mut stats = match report {
-            SegmentReport::Flat { rows_read } => {
-                let mut stats = Self {
-                    kind: SegmentScanKind::Flat,
-                    exact_rows: rows_read,
-                    exact_scan_ns: Some(0),
-                    ..Self::default()
-                };
-                stats.record_io(&totals);
-                stats
-            }
+            SegmentReport::Flat { rows_read } => Self::flat(rows_read, None, &totals),
+            SegmentReport::FlatDistinct {
+                rows_read,
+                distinct,
+            } => Self::flat(rows_read, Some(distinct.into()), &totals),
             SegmentReport::Empty { located_cap } => Self {
                 kind: SegmentScanKind::Empty,
                 located_cap,
@@ -423,6 +455,19 @@ impl ProbeStats {
         // Every segment search reports its result assembly, an empty one included.
         stats.result_assembly_ns = Some(0);
         stats.apply_timings(&totals);
+        stats
+    }
+
+    /// Statistics of a flat scan of `rows_read` rows, timings aside.
+    fn flat(rows_read: usize, distinct: Option<DistinctStats>, totals: &StageTotals) -> Self {
+        let mut stats = Self {
+            kind: SegmentScanKind::Flat,
+            exact_rows: rows_read,
+            exact_scan_ns: Some(0),
+            distinct,
+            ..Self::default()
+        };
+        stats.record_io(totals);
         stats
     }
 
@@ -461,6 +506,7 @@ impl ProbeStats {
             segment_clusters: Some(plan.segment_clusters),
             planned_clusters: plan.planned_clusters,
             located_cap: plan.located_cap,
+            distinct: scan.distinct.map(DistinctStats::from),
             ..Self::default()
         };
         match source {
@@ -546,6 +592,9 @@ impl ProbeStats {
         self.centroid_ns = totals.time_ns(VectorStage::Centroid);
         self.exact_fetch_ns = totals.time_ns(VectorStage::ExactFetch);
         self.exact_score_ns = totals.time_ns(VectorStage::ExactScore);
+        if let Some(distinct) = self.distinct.as_mut() {
+            distinct.key_read_ns = totals.time_ns(VectorStage::KeyRead);
+        }
         if let Some(exact_scan_ns) = self.exact_scan_ns.as_mut() {
             *exact_scan_ns = totals.time_ns(VectorStage::ExactScan);
         }
@@ -631,6 +680,23 @@ impl Absorb for u64 {
 impl Absorb for f64 {
     fn absorb(&mut self, later: Self) {
         *self += later;
+    }
+}
+
+/// The key counters are present once either probe searched with a key; the keys among the hits
+/// describe the segment and keep the larger value.
+impl Absorb for Option<DistinctStats> {
+    fn absorb(&mut self, later: Self) {
+        *self = match (*self, later) {
+            (Some(earlier), Some(later)) => Some(DistinctStats {
+                groups: earlier.groups.max(later.groups),
+                key_reads: earlier.key_reads.saturating_add(later.key_reads),
+                term_decodes: earlier.term_decodes.saturating_add(later.term_decodes),
+                key_read_ns: earlier.key_read_ns.saturating_add(later.key_read_ns),
+            }),
+            (earlier, None) => earlier,
+            (None, later) => later,
+        };
     }
 }
 
@@ -807,6 +873,7 @@ impl ProbeStats {
             shared_bound_tightenings,
             segment_rows,
             segment_clusters,
+            distinct,
         } = later;
         if self.kind != SegmentScanKind::Ivf {
             self.kind = kind;
@@ -857,6 +924,7 @@ impl ProbeStats {
             .absorb(shared_bound_tightenings);
         self.segment_rows = self.segment_rows.max(segment_rows);
         self.segment_clusters = self.segment_clusters.max(segment_clusters);
+        self.distinct.absorb(distinct);
     }
 }
 
@@ -897,6 +965,18 @@ pub struct ProbeSummary {
     time_full_precision_fetch_ns: u64,
     time_full_precision_score_ns: u64,
     time_flat_scan_ns: u64,
+    /// The key counters, once a segment of a distinct search was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    distinct: Option<DistinctSummary>,
+}
+
+/// Key counters summed over the segments of a distinct search.
+#[derive(Debug, Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+struct DistinctSummary {
+    groups: u64,
+    key_reads: u64,
+    term_decodes: u64,
+    key_read_ns: u64,
 }
 
 /// A summed counter's value.
@@ -931,6 +1011,7 @@ const ROWS_VISITED: &str = "Rows Visited";
 const ACCESS: &str = "Access";
 const WORK: &str = "Work";
 const TIME: &str = "Time";
+const DISTINCT: &str = "Distinct";
 const QUANTIZED_LAYER: &str = "quantized_layer_";
 
 fn count(value: usize) -> u64 {
@@ -941,8 +1022,12 @@ impl ProbeSummary {
     /// The group holding rows scored per layer, where a display shows the quantization schedule.
     pub const ROWS_SCORED: &'static str = ROWS_SCORED;
 
-    /// Every group [`ProbeSummary::fields`] uses, in display order.
-    pub const GROUPS: [&'static str; 8] = [
+    /// The group holding a distinct search's key counters, the last of [`ProbeSummary::GROUPS`].
+    pub const DISTINCT: &'static str = DISTINCT;
+
+    /// Every group [`ProbeSummary::fields`] uses, in display order. A search without a key lists
+    /// no field of the last one.
+    pub const GROUPS: [&'static str; 9] = [
         SEGMENTS,
         CLUSTERS,
         STOP,
@@ -951,6 +1036,7 @@ impl ProbeSummary {
         ACCESS,
         WORK,
         TIME,
+        DISTINCT,
     ];
 
     /// Adds one segment's final stats. A segment is added once.
@@ -1006,6 +1092,13 @@ impl ProbeSummary {
         self.time_routing_ns += stats.routing_ns;
         self.time_full_precision_fetch_ns += stats.exact_fetch_ns;
         self.time_full_precision_score_ns += stats.exact_score_ns;
+        if let Some(distinct) = stats.distinct {
+            let summary = self.distinct.get_or_insert_default();
+            summary.groups += count(distinct.groups);
+            summary.key_reads += count(distinct.key_reads);
+            summary.term_decodes += count(distinct.term_decodes);
+            summary.key_read_ns += distinct.key_read_ns;
+        }
     }
 
     /// Adds a summary of other segments.
@@ -1028,7 +1121,8 @@ impl ProbeSummary {
         self.segments_ivf + self.segments_flat + self.segments_empty == 0
     }
 
-    /// Every counter with its group and name, in display order.
+    /// Every counter with its group and name, in display order. The key-read time and the
+    /// [`ProbeSummary::DISTINCT`] group are listed only for a distinct search.
     pub fn fields(&self) -> Vec<ProbeField> {
         let field = |group, name: &str, value, detail| ProbeField {
             group,
@@ -1161,6 +1255,34 @@ impl ProbeSummary {
                 true,
             ),
         ]);
+        if let Some(distinct) = self.distinct {
+            fields.extend([
+                field(
+                    TIME,
+                    "key_read",
+                    ProbeValue::Nanos(distinct.key_read_ns),
+                    true,
+                ),
+                field(
+                    DISTINCT,
+                    "groups",
+                    ProbeValue::Count(distinct.groups),
+                    false,
+                ),
+                field(
+                    DISTINCT,
+                    "key_reads",
+                    ProbeValue::Count(distinct.key_reads),
+                    true,
+                ),
+                field(
+                    DISTINCT,
+                    "term_decodes",
+                    ProbeValue::Count(distinct.term_decodes),
+                    true,
+                ),
+            ]);
+        }
         fields
     }
 
@@ -1223,6 +1345,10 @@ impl ProbeSummary {
             (TIME, "full_precision_fetch") => &mut self.time_full_precision_fetch_ns,
             (TIME, "full_precision_score") => &mut self.time_full_precision_score_ns,
             (TIME, "flat_scan") => &mut self.time_flat_scan_ns,
+            (TIME, "key_read") => &mut self.distinct.get_or_insert_default().key_read_ns,
+            (DISTINCT, "groups") => &mut self.distinct.get_or_insert_default().groups,
+            (DISTINCT, "key_reads") => &mut self.distinct.get_or_insert_default().key_reads,
+            (DISTINCT, "term_decodes") => &mut self.distinct.get_or_insert_default().term_decodes,
             _ => return,
         };
         *target += count + nanos;
@@ -1729,7 +1855,73 @@ mod tests {
         let groups: Vec<_> = names.iter().map(|(group, ..)| *group).collect();
         assert!(ProbeSummary::GROUPS
             .iter()
-            .all(|group| groups.contains(group)));
+            .all(|group| *group == ProbeSummary::DISTINCT || groups.contains(group)));
+    }
+
+    /// The key counters are listed after the other groups, and only once a segment of a distinct
+    /// search was added; they add across segments and survive a rebuild from fields.
+    #[test]
+    fn distinct_fields_are_listed_for_a_distinct_search_only() {
+        let mut summary = ProbeSummary::default();
+        summary.add(&flat(9));
+        let plain = summary.fields();
+        assert!(plain
+            .iter()
+            .all(|field| field.group != ProbeSummary::DISTINCT && field.name != "key_read"));
+        assert!(!serde_json::to_string(&summary)
+            .unwrap()
+            .contains("distinct"));
+
+        for (groups, key_reads, term_decodes, key_read_ns) in [(2, 7, 3, 11), (1, 5, 0, 4)] {
+            let mut stats = flat(9);
+            stats.distinct = Some(DistinctStats {
+                groups,
+                key_reads,
+                term_decodes,
+                key_read_ns,
+            });
+            summary.add(&stats);
+        }
+        let fields = summary.fields();
+        assert_eq!(fields[..plain.len()].len(), plain.len());
+        let listed: Vec<_> = fields[plain.len()..]
+            .iter()
+            .map(|field| (field.group, field.name.as_str(), field.value, field.detail))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("Time", "key_read", ProbeValue::Nanos(15), true),
+                ("Distinct", "groups", ProbeValue::Count(3), false),
+                ("Distinct", "key_reads", ProbeValue::Count(12), true),
+                ("Distinct", "term_decodes", ProbeValue::Count(3), true),
+            ]
+        );
+        assert_eq!(ProbeSummary::GROUPS.last(), Some(&ProbeSummary::DISTINCT));
+        let mut groups: Vec<_> = fields.iter().map(|field| field.group).collect();
+        groups.dedup();
+        assert_eq!(groups, ProbeSummary::GROUPS);
+        assert_eq!(ProbeSummary::from_fields(fields), summary);
+        let json = serde_json::to_string(&summary).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ProbeSummary>(&json).unwrap(),
+            summary
+        );
+
+        let stats = flat(9);
+        assert!(!keys(&stats).iter().any(|key| key.starts_with("distinct")));
+        let mut keyed = flat(9);
+        keyed.distinct = Some(DistinctStats::default());
+        let added: Vec<_> = keys(&keyed).difference(&keys(&stats)).cloned().collect();
+        assert_eq!(
+            added,
+            [
+                "distinct_groups",
+                "distinct_key_read_ns",
+                "distinct_key_reads",
+                "distinct_term_decodes"
+            ]
+        );
     }
 
     /// A summary rebuilt from its fields equals the summary.

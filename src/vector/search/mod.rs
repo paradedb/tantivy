@@ -13,10 +13,10 @@ pub(crate) mod source;
 
 use std::sync::{Arc, Mutex};
 
-use crate::collector::sort_key::{Comparator, NaturalComparator};
-use crate::collector::{
-    AtomicSharedThreshold, SegmentSortKeyComputer, SharedThreshold, TopNComputer,
-};
+use crate::collector::sort_key::Comparator;
+#[cfg(test)]
+use crate::collector::sort_key::NaturalComparator;
+use crate::collector::{AtomicSharedThreshold, SegmentSortKeyComputer, SharedThreshold};
 use crate::query::Weight;
 use crate::schema::Field;
 use crate::vector::filter::DocFilter;
@@ -25,8 +25,9 @@ use crate::vector::router::global::GlobalRanking;
 use crate::vector::router::{RouterIter, RoutingParams};
 use crate::vector::search::input::VectorSegment;
 use crate::vector::search::prepared::{QuantizedQueryCtx, ScoringQuery, VectorQuery};
-use crate::vector::search::scan::bound::{PruningBound, TopK};
-use crate::vector::search::scan::heap::{tie_break_key, TieBreakHits};
+use crate::vector::search::scan::bound::{ByGroup, GroupKey, PruningBound, TopK};
+use crate::vector::search::scan::heap::{ResultHeap, TieBreakHits};
+use crate::vector::search::scan::keys::{DistinctReport, GroupKeys, NoKeys, RowKeys};
 #[cfg(test)]
 use crate::vector::search::scan::plan::PlanOverride;
 use crate::vector::search::scan::{ScanConfig, SegmentScan};
@@ -46,7 +47,17 @@ use crate::vector::telemetry::{enter_vector_stage, StageTotals};
 #[cfg(test)]
 use crate::vector::tie_break::NoTieBreak;
 use crate::vector::{Candidate, RouterMetrics, VectorElement, VectorFilterStrategy, VectorStage};
-use crate::{DocAddress, Result, Score, SegmentOrdinal, SegmentReader, TantivyError};
+#[cfg(test)]
+use crate::DocAddress;
+use crate::{Result, Score, SegmentOrdinal, SegmentReader, TantivyError};
+
+/// A flat scan's hits, their keys, the rows read and what reading keys cost.
+type FlatHits<K> = (
+    TieBreakHits<K>,
+    Vec<GroupKey>,
+    usize,
+    Option<DistinctReport>,
+);
 
 /// Per-segment vector search state: the segment's [`VectorIndexReader`] and the prepared query.
 /// Build via [`SegmentSearcher::for_segment`].
@@ -63,6 +74,9 @@ pub(crate) struct SegmentSearcher<T: VectorElement> {
     /// Exact scores segments of this collector have finished. The scan seeds its TopK from them
     /// (partial k). `None` seeds nothing.
     pub(crate) collector_topk: Option<Arc<Mutex<TopK>>>,
+    /// The key column of a distinct search and the best exact score per key from segments its
+    /// collector has finished; the scan then keeps one hit per key and seeds its bound from them.
+    distinct: Option<(Field, Arc<Mutex<TopK<ByGroup>>>)>,
     /// The threshold this scan publishes. Defaults to a process-local
     /// [`AtomicSharedThreshold`] until the collector installs its shared slot.
     pub(crate) shared_topk_threshold: Arc<dyn SharedThreshold<Score>>,
@@ -97,6 +111,7 @@ impl<T: VectorElement> SegmentSearcher<T> {
             ranked: Vec::new(),
             routing_metrics: RouterMetrics::Exact { visited_count: 0 },
             collector_topk: None,
+            distinct: None,
             shared_work: None,
             shared_topk_threshold: Arc::new(AtomicSharedThreshold::default()),
             #[cfg(test)]
@@ -115,6 +130,15 @@ impl<T: VectorElement> SegmentSearcher<T> {
     ) -> Self {
         self.collector_topk = Some(collector_topk);
         self.shared_topk_threshold = shared_topk_threshold;
+        self
+    }
+
+    /// Keeps one hit per value of the key column, seeding the bound from the keys' top-k.
+    pub(crate) fn with_distinct(
+        mut self,
+        distinct: Option<(Field, Arc<Mutex<TopK<ByGroup>>>)>,
+    ) -> Self {
+        self.distinct = distinct;
         self
     }
 
@@ -211,7 +235,7 @@ impl<T: VectorElement> SegmentSearcher<T> {
     ) -> crate::Result<(Vec<(Score, DocAddress)>, ProbeStats)> {
         let (searched, totals) =
             measure(|| self.top_n_by(top_n, &mut NoTieBreak, NaturalComparator, weight));
-        let (hits, report) = searched?;
+        let (hits, _, report) = searched?;
         Ok((
             hits.into_iter()
                 .map(|((score, ()), address)| (score, address))
@@ -220,8 +244,10 @@ impl<T: VectorElement> SegmentSearcher<T> {
         ))
     }
 
-    /// The top matches by `(similarity, tie_break)` and the segment's report; the tie-break takes
-    /// part in the heap's eviction, so it decides which documents tied at the k-th place survive.
+    /// The top matches by `(similarity, tie_break)`, each match's key under a distinct search, and
+    /// the segment's report; the tie-break takes part in the heap's eviction, so it decides which
+    /// documents tied at the k-th place survive. A distinct search returns the best match of each
+    /// of the `top_n` best keys.
     ///
     /// # Errors
     /// Returns an error when segment vector data cannot be opened or scored.
@@ -231,41 +257,80 @@ impl<T: VectorElement> SegmentSearcher<T> {
         tie_break: &mut K,
         tie_comparator: CTail,
         weight: &dyn Weight,
-    ) -> crate::Result<(TieBreakHits<K>, SegmentReport)>
+    ) -> crate::Result<(TieBreakHits<K>, Vec<GroupKey>, SegmentReport)>
     where
         K: SegmentSortKeyComputer,
         CTail: Comparator<K::SegmentSortKey>,
     {
+        let order = (tie_break, tie_comparator);
+        match &self.distinct {
+            None => self.search(top_n, order, weight, NoKeys, self.collector_topk.as_deref()),
+            Some((field, seed)) => {
+                let keys = {
+                    let _init = enter_vector_stage(VectorStage::ScanInit);
+                    GroupKeys::open(&self.segment.reader, *field)?
+                };
+                self.search(top_n, order, weight, keys, Some(seed))
+            }
+        }
+    }
+
+    /// [`Self::top_n_by`] with rows' slot identities read by `keys` and the bound seeded from
+    /// `seed`.
+    fn search<K, CTail, G>(
+        &self,
+        top_n: usize,
+        order: (&mut K, CTail),
+        weight: &dyn Weight,
+        keys: G,
+        seed: Option<&Mutex<TopK<G::By>>>,
+    ) -> crate::Result<(TieBreakHits<K>, Vec<GroupKey>, SegmentReport)>
+    where
+        K: SegmentSortKeyComputer,
+        CTail: Comparator<K::SegmentSortKey>,
+        G: RowKeys,
+    {
         match self.segment.scan.as_ref().expect("prepared segment") {
             ScanInput::Flat { filter } => {
-                let (hits, rows_read) =
-                    self.flat_top_n(filter, top_n, tie_break, tie_comparator, weight)?;
-                Ok((hits, SegmentReport::Flat { rows_read }))
+                let (hits, hit_keys, rows_read, distinct) =
+                    self.flat_top_n(filter, top_n, order, weight, keys)?;
+                let report = match distinct {
+                    Some(distinct) => SegmentReport::FlatDistinct {
+                        rows_read,
+                        distinct,
+                    },
+                    None => SegmentReport::Flat { rows_read },
+                };
+                Ok((hits, hit_keys, report))
             }
             input => self.search_ivf(
                 self.reader.index().expect("IVF input"),
                 input,
                 top_n,
-                tie_break,
-                tie_comparator,
+                order,
                 weight,
+                keys,
+                seed,
             ),
         }
     }
 
-    /// Scans one prepared IVF segment and returns its hits and stage reports.
-    fn search_ivf<K, C>(
+    /// Scans one prepared IVF segment and returns its hits, their keys and stage reports.
+    #[allow(clippy::too_many_arguments)]
+    fn search_ivf<K, C, G>(
         &self,
         index: &ClusterIndex,
         input: &ScanInput,
         top_n: usize,
-        tie_break: &mut K,
-        tie_comparator: C,
+        (tie_break, tie_comparator): (&mut K, C),
         weight: &dyn Weight,
-    ) -> crate::Result<(TieBreakHits<K>, SegmentReport)>
+        keys: G,
+        seed: Option<&Mutex<TopK<G::By>>>,
+    ) -> crate::Result<(TieBreakHits<K>, Vec<GroupKey>, SegmentReport)>
     where
         K: SegmentSortKeyComputer,
         C: Comparator<K::SegmentSortKey>,
+        G: RowKeys,
     {
         let init = enter_vector_stage(VectorStage::ScanInit);
         let capacity = input.capacity_hint();
@@ -288,8 +353,8 @@ impl<T: VectorElement> SegmentSearcher<T> {
             admission_pruning_disabled: self.admission_pruning_disabled,
         };
         let mut bound = PruningBound::new(top_n, Arc::clone(&self.shared_topk_threshold));
-        if let Some(collector_topk) = &self.collector_topk {
-            bound.seed(&collector_topk.lock().unwrap());
+        if let Some(seed) = seed {
+            bound.seed(&seed.lock().unwrap());
         }
         let mut scan = SegmentScan::new(
             &self.reader,
@@ -297,9 +362,9 @@ impl<T: VectorElement> SegmentSearcher<T> {
             self.scoring_query(),
             config,
             bound,
+            keys,
             self.segment.ordinal,
-            tie_break,
-            tie_comparator,
+            (tie_break, tie_comparator),
         )?
         .with_late_filter(self.late_filter(weight));
         drop(init);
@@ -321,7 +386,8 @@ impl<T: VectorElement> SegmentSearcher<T> {
                     filter,
                     &self.segment.reader,
                     self.shared_work.clone(),
-                );
+                )
+                .with_doc_ids_for(G::KEYED);
                 scan.run(&mut clusters)?;
                 let mut window = self.ranked.len().max(1);
                 while scan.needs_more_matches()
@@ -366,9 +432,10 @@ impl<T: VectorElement> SegmentSearcher<T> {
             }
             ScanInput::Flat { .. } => unreachable!(),
         };
-        let (hits, scan) = scan.finish(self.segment.ordinal)?;
+        let (hits, hit_keys, scan) = scan.finish(self.segment.ordinal)?;
         Ok((
             hits,
+            hit_keys,
             SegmentReport::Ivf {
                 plan: report,
                 source,
@@ -379,23 +446,24 @@ impl<T: VectorElement> SegmentSearcher<T> {
 
     // --- Flat scan ---
 
-    /// Scores every filtered, alive document with a vector from one row read; returns the hits and
-    /// the rows read.
-    fn flat_top_n<K, CTail>(
+    /// Scores every filtered, alive document with a vector from one row read; returns the hits,
+    /// their keys, the rows read and what reading keys cost. A row's key is read only when its
+    /// score can place.
+    fn flat_top_n<K, CTail, G>(
         &self,
         filter: &DocFilter,
         top_n: usize,
-        tie_break: &mut K,
-        tie_comparator: CTail,
+        (tie_break, tie_comparator): (&mut K, CTail),
         weight: &dyn Weight,
-    ) -> crate::Result<(TieBreakHits<K>, usize)>
+        mut keys: G,
+    ) -> crate::Result<FlatHits<K>>
     where
         K: SegmentSortKeyComputer,
         CTail: Comparator<K::SegmentSortKey>,
+        G: RowKeys,
     {
         let init = enter_vector_stage(VectorStage::ScanInit);
-        let mut topn =
-            TopNComputer::new_with_comparator(top_n, (NaturalComparator, tie_comparator));
+        let mut topn = G::Hits::<K, CTail>::new(top_n, tie_comparator);
         let mut rows_read = 0usize;
         drop(init);
         let scan = enter_vector_stage(VectorStage::ExactScan);
@@ -410,18 +478,19 @@ impl<T: VectorElement> SegmentSearcher<T> {
             };
             rows_read += 1;
             let score = self.query.score_row(&vbytes).score();
-            if let Some(key) = tie_break_key(&topn, tie_break, score, doc) {
-                topn.push(key, doc);
+            if topn.excludes(score) {
+                continue;
             }
+            let by = keys.read(doc)?;
+            topn.add_ascending(by, (score, tie_break.segment_sort_key(doc, score)), doc);
         }
         drop(scan);
-        let segment_ord = self.segment.ordinal;
         let _assembly = enter_vector_stage(VectorStage::ResultAssembly);
-        let hits = topn
-            .into_sorted_vec()
-            .into_iter()
-            .map(|cd| (cd.sort_key, DocAddress::new(segment_ord, cd.doc)))
-            .collect();
-        Ok((hits, rows_read))
+        let (hits, hit_keys) = topn.into_hits(self.segment.ordinal);
+        let distinct = keys.report().map(|reads| DistinctReport {
+            groups: hit_keys.len(),
+            ..reads
+        });
+        Ok((hits, hit_keys, rows_read, distinct))
     }
 }

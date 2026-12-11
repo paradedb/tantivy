@@ -1,7 +1,7 @@
 //! Shared fixtures for vector search tests: one fixture builder and clusterer, one filter weight,
 //! the brute-force oracle, run helpers, the read log and trace translation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -282,6 +282,9 @@ pub(crate) struct FixtureSpec {
     pub(crate) segments: usize,
     /// Doc ordinals deleted after the build.
     pub(crate) deletes: Vec<usize>,
+    /// Each doc's key, written to the `group` and `group_name` fast fields; empty for a fixture
+    /// without key columns.
+    pub(crate) keys: Vec<Option<u64>>,
 }
 
 impl FixtureSpec {
@@ -303,6 +306,7 @@ impl FixtureSpec {
             router: RouterKind::Exact,
             segments: 1,
             deletes: Vec::new(),
+            keys: Vec::new(),
         }
     }
 
@@ -346,6 +350,7 @@ impl FixtureSpec {
             router: RouterKind::Exact,
             segments: 1,
             deletes: Vec::new(),
+            keys: Vec::new(),
         }
     }
 
@@ -382,6 +387,13 @@ impl FixtureSpec {
 
     pub(crate) fn deletes(mut self, deletes: &[usize]) -> Self {
         self.deletes = deletes.to_vec();
+        self
+    }
+
+    /// Adds the key columns: doc `ordinal` holds `key(ordinal)` in the integer fast field `group`
+    /// and as `g{key}` in the text fast field `group_name`, or no value in either.
+    pub(crate) fn keys(mut self, key: impl Fn(usize) -> Option<u64>) -> Self {
+        self.keys = (0..self.vectors.len()).map(key).collect();
         self
     }
 
@@ -447,6 +459,10 @@ impl FixtureSpec {
         );
         let label = schema.add_text_field("label", STRING | STORED);
         schema.add_u64_field("ordinal", FAST | INDEXED);
+        if !self.keys.is_empty() {
+            schema.add_u64_field("group", FAST);
+            schema.add_text_field("group_name", STRING | FAST);
+        }
         let ivf = matches!(self.layout, Layout::Ivf(_));
         let settings = IndexSettings {
             vector_clustering_threshold: if ivf { 1 } else { usize::MAX },
@@ -475,6 +491,13 @@ impl FixtureSpec {
     fn write(&self, index: &Index, field: Field, label: Field) -> crate::Result<()> {
         let ivf = matches!(self.layout, Layout::Ivf(_));
         let ordinal_field = index.schema().get_field("ordinal")?;
+        let key_fields = match self.keys.is_empty() {
+            true => None,
+            false => Some((
+                index.schema().get_field("group")?,
+                index.schema().get_field("group_name")?,
+            )),
+        };
         let mut writer: IndexWriter = index.writer_with_num_threads(1, 30_000_000)?;
         writer.set_merge_policy(Box::new(NoMergePolicy));
         let commits = if ivf {
@@ -492,6 +515,12 @@ impl FixtureSpec {
             }
             if let Some(vector) = vector {
                 doc.add_vector(field, vector.as_slice());
+            }
+            if let (Some((group, group_name)), Some(Some(key))) =
+                (key_fields, self.keys.get(ordinal))
+            {
+                doc.add_u64(group, *key);
+                doc.add_text(group_name, format!("g{key}"));
             }
             writer.add_document(doc)?;
             if (ordinal + 1) % per_commit == 0 || ordinal + 1 == self.vectors.len() {
@@ -916,6 +945,20 @@ impl Fixture {
         ranked.retain(|(_, address)| matching.contains(address));
         ranked.truncate(k);
         Ok(ranked)
+    }
+
+    /// The ordinal every doc was written with, deleted docs included.
+    pub(crate) fn ordinals(&self) -> crate::Result<HashMap<DocAddress, usize>> {
+        let searcher = self.index.reader()?.searcher();
+        let mut ordinals = HashMap::new();
+        for (segment, reader) in searcher.segment_readers().iter().enumerate() {
+            let column = reader.fast_fields().u64("ordinal")?;
+            for doc in 0..reader.max_doc() {
+                let ordinal = column.first(doc).expect("ordinal") as usize;
+                ordinals.insert(DocAddress::new(segment as u32, doc), ordinal);
+            }
+        }
+        Ok(ordinals)
     }
 
     /// The ordinal a doc was written with.
