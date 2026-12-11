@@ -118,9 +118,10 @@ pub(crate) struct QuantizedCandidates<G: RowKeys = NoKeys> {
     offsets: Vec<u32>,
     /// Doc ids of the blocks admitted with them.
     docs: Vec<DocId>,
-    /// Each candidate's slot identity, aligned with `offsets`; unread until
-    /// [`QuantizedCandidates::read_keys`] reads it.
-    held: Vec<G::Held>,
+    /// The slot identities of each block's candidates, by block and then by position in the
+    /// block. A block without an entry, or with an empty one, holds only unread identities:
+    /// [`QuantizedCandidates::read_keys`] fills a block's entry when it first reads one.
+    held: Vec<Vec<G::Held>>,
     /// Scratch for the `(doc, index)` of one block's rows whose keys are read.
     key_rows: Vec<(DocId, u32)>,
     /// Estimator state, aligned with `offsets`.
@@ -169,7 +170,6 @@ impl<G: RowKeys> QuantizedCandidates<G> {
             None => self.offsets.extend((0..).take(rows.rows.len())),
         }
         let at = start..self.offsets.len();
-        self.held.resize(at.end, G::UNREAD);
         let docs = rows.docs.map(|docs| {
             debug_assert_eq!(docs.len(), at.len());
             if self.docs.capacity() == 0 {
@@ -208,7 +208,6 @@ impl<G: RowKeys> QuantizedCandidates<G> {
             None => self.offsets.extend_from_slice(keep),
         }
         let at = start..self.offsets.len();
-        self.held.resize(at.end, G::UNREAD);
         let docs = rows.docs.map(|docs| {
             debug_assert_eq!(docs.len(), rows.len());
             if self.docs.capacity() == 0 {
@@ -250,8 +249,21 @@ impl<G: RowKeys> QuantizedCandidates<G> {
 
     /// The slot identities of block `b`'s candidates, aligned with the rows of
     /// [`QuantizedCandidates::rows`].
-    pub(crate) fn held(&self, b: usize) -> &[G::Held] {
-        &self.held[self.blocks[b].at.clone()]
+    /// `None` when every one of them is unread.
+    pub(crate) fn held(&self, b: usize) -> Option<&[G::Held]> {
+        self.held
+            .get(b)
+            .filter(|held| !held.is_empty())
+            .map(|held| &held[..self.blocks[b].at.len()])
+    }
+
+    /// The slot identity of the candidate at `index` of block `b`.
+    #[inline]
+    fn held_at(&self, b: usize, index: usize) -> G::Held {
+        match self.held.get(b) {
+            Some(held) if !held.is_empty() => held[index - self.blocks[b].at.start],
+            _ => G::UNREAD,
+        }
     }
 
     /// Drops, in place, block `b`'s candidates whose upper endpoint is below `threshold`, keeping
@@ -265,25 +277,26 @@ impl<G: RowKeys> QuantizedCandidates<G> {
         threshold: Threshold,
         counted: impl Fn(BlockAddress, G::By) -> bool,
     ) -> usize {
-        let cluster = self.blocks[b].cluster as u32;
         self.retain(b, |candidates, row| {
-            candidates.stays(cluster, row, threshold, &counted)
+            candidates.stays(b, row, threshold, &counted)
         })
     }
 
-    /// Whether the candidate at `index`, a row of `cluster`, stays at `threshold`. It stays when
-    /// its upper endpoint reaches the threshold, or when `counted` is true for the row.
+    /// Whether the candidate at `index` of block `b` stays at `threshold`. It stays when its
+    /// upper endpoint reaches the threshold, or when `counted` is true for the row.
     #[inline]
     fn stays(
         &self,
-        cluster: u32,
+        b: usize,
         index: usize,
         threshold: Threshold,
         counted: &impl Fn(BlockAddress, G::By) -> bool,
     ) -> bool {
         threshold.admits(self.upper(index))
-            || G::known(self.held[index])
-                .is_some_and(|by| counted(BlockAddress::new(cluster, self.offsets[index]), by))
+            || G::known(self.held_at(b, index)).is_some_and(|by| {
+                let cluster = self.blocks[b].cluster as u32;
+                counted(BlockAddress::new(cluster, self.offsets[index]), by)
+            })
     }
 
     pub(crate) fn remove_rows(&mut self, b: usize, offsets: &[u32]) {
@@ -301,7 +314,9 @@ impl<G: RowKeys> QuantizedCandidates<G> {
             }
             if write != read {
                 self.offsets[write] = self.offsets[read];
-                self.held[write] = self.held[read];
+                if let Some(held) = self.held.get_mut(b).filter(|held| !held.is_empty()) {
+                    held[write - at.start] = held[read - at.start];
+                }
                 self.columns.move_entry(read, write);
                 if let Some(docs) = docs {
                     self.docs[docs + (write - at.start)] = self.docs[docs + (read - at.start)];
@@ -345,20 +360,23 @@ impl<G: RowKeys> QuantizedCandidates<G> {
             .upper(self.columns.sigmas[index], self.kappa)
     }
 
-    /// The interval of the candidate at `index`, a row of `cluster`, under its identity; `None`
-    /// while the identity is unread.
+    /// The interval of the candidate at `index` of block `b` under its identity; `None` while
+    /// the identity is unread.
     #[inline]
     fn candidate(
         &self,
-        cluster: usize,
+        b: usize,
         index: usize,
         segment_ord: SegmentOrdinal,
     ) -> Option<Candidate<G::By>> {
-        let by = G::known(self.held[index])?;
+        let by = G::known(self.held_at(b, index))?;
         Some(Candidate {
             address: RowAddress {
                 segment_ord,
-                block_address: BlockAddress::new(cluster as u32, self.offsets[index]),
+                block_address: BlockAddress::new(
+                    self.blocks[b].cluster as u32,
+                    self.offsets[index],
+                ),
             },
             bound: Bound::Interval {
                 lo: self.lower(index),
@@ -374,9 +392,9 @@ impl<G: RowKeys> QuantizedCandidates<G> {
         at: Range<usize>,
         segment_ord: SegmentOrdinal,
     ) -> impl Iterator<Item = Candidate<G::By>> + '_ {
-        let block = self.blocks.last().expect("a block was just pushed");
-        debug_assert_eq!(block.at, at, "the block just pushed");
-        at.filter_map(move |index| self.candidate(block.cluster, index, segment_ord))
+        let b = self.blocks.len() - 1;
+        debug_assert_eq!(self.blocks[b].at, at, "the block just pushed");
+        at.filter_map(move |index| self.candidate(b, index, segment_ord))
     }
 
     /// Reads the key of each live row of block `b` whose identity is unread and whose lower
@@ -401,12 +419,23 @@ impl<G: RowKeys> QuantizedCandidates<G> {
                 .at
                 .clone()
                 .filter(|&index| {
-                    G::known(self.held[index]).is_none() && !bound.rejects(self.lower(index))
+                    G::known(self.held_at(b, index)).is_none() && !bound.rejects(self.lower(index))
                 })
                 .map(|index| (self.docs[docs + (index - block.at.start)], index as u32)),
         );
-        let held = &mut self.held;
-        let read = keys.read_sorted(&mut rows, |index, by| held[index as usize] = G::hold(by));
+        if rows.is_empty() {
+            self.key_rows = rows;
+            return Ok(());
+        }
+        let at = block.at.clone();
+        if self.held.len() <= b {
+            self.held.resize_with(b + 1, Vec::new);
+        }
+        let held = &mut self.held[b];
+        held.resize(at.len(), G::UNREAD);
+        let read = keys.read_sorted(&mut rows, |index, by| {
+            held[index as usize - at.start] = G::hold(by)
+        });
         self.key_rows = rows;
         read
     }
@@ -429,15 +458,16 @@ impl<G: RowKeys> QuantizedCandidates<G> {
         let (mut write, mut docs_write) = (0, 0);
         for b in 0..self.blocks.len() {
             let (at, docs) = (self.blocks[b].at.clone(), self.blocks[b].docs);
-            let cluster = self.blocks[b].cluster as u32;
             let (start, docs_start) = (write, docs_write);
             for read in at.clone() {
-                if threshold.is_none_or(|kth| self.stays(cluster, read, kth, &counted)) {
+                if threshold.is_none_or(|kth| self.stays(b, read, kth, &counted)) {
                     // A row with nothing dropped before it is already in place.
                     if write != read {
                         self.offsets[write] = self.offsets[read];
-                        self.held[write] = self.held[read];
                         self.columns.move_entry(read, write);
+                    }
+                    if let Some(held) = self.held.get_mut(b).filter(|held| !held.is_empty()) {
+                        held[write - start] = held[read - at.start];
                     }
                     if let Some(docs) = docs {
                         let docs_read = docs + (read - at.start);
@@ -453,7 +483,6 @@ impl<G: RowKeys> QuantizedCandidates<G> {
             self.blocks[b].docs = docs.map(|_| docs_start);
         }
         self.offsets.truncate(write);
-        self.held.truncate(write);
         self.columns.truncate(write);
         self.docs.truncate(docs_write);
     }
@@ -471,14 +500,14 @@ impl<G: RowKeys> QuantizedCandidates<G> {
     /// One interval per live candidate whose identity is known, in admission order.
     pub(crate) fn live_offers(&self, segment_ord: SegmentOrdinal) -> Vec<Candidate<G::By>> {
         let mut out = Vec::new();
-        for block in &self.blocks {
+        for (b, block) in self.blocks.iter().enumerate() {
             for index in block.at.clone() {
                 debug_assert!(
                     self.columns.estimates[index].is_finite() && self.columns.sigmas[index] >= 0.0,
                     "quantized boundary inputs: a finite estimate and a non-negative sigma (+inf \
                      is an unbounded width)"
                 );
-                out.extend(self.candidate(block.cluster, index, segment_ord));
+                out.extend(self.candidate(b, index, segment_ord));
             }
         }
         out
@@ -605,7 +634,6 @@ impl<G: RowKeys> QuantizedCandidates<G> {
     /// Appends `row` with `doc`, `estimate` and `sigma` to the last test block.
     fn push_test_row(&mut self, row: usize, doc: DocId, estimate: f32, sigma: f32) {
         self.offsets.push(row as u32);
-        self.held.push(G::UNREAD);
         self.docs.push(doc);
         let columns = &mut self.columns;
         columns.bases.push(0.0);
