@@ -3,7 +3,7 @@ use std::str::FromStr;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use columnar::{ColumnType, NumericalType};
+use columnar::{ColumnType, NumericalType, StrColumnCodec};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use thiserror::Error;
@@ -343,6 +343,17 @@ impl FieldType {
             FieldType::Custom(_) => false,
             FieldType::Vector(_) => false,
         }
+    }
+
+    /// Returns true if the field's fast column uses [`StrColumnCodec::Plain`], so it has no term
+    /// dictionary.
+    pub fn has_plain_fast_column(&self) -> bool {
+        let codec = match self {
+            FieldType::Str(text_options) => text_options.get_fast_field_codec(),
+            FieldType::Bytes(bytes_options) => bytes_options.get_fast_field_codec(),
+            _ => None,
+        };
+        codec == Some(StrColumnCodec::Plain)
     }
 
     /// returns true if the field is normed (see [fieldnorms](crate::fieldnorm)).

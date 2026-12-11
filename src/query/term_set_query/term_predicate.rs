@@ -1867,6 +1867,67 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn plain_codec_field_uses_postings() -> crate::Result<()> {
+        use columnar::StrColumnCodec;
+
+        let mut sb = SchemaBuilder::new();
+        let tag_field = sb.add_text_field("tag", STRING);
+        let key_field = sb.add_text_field("key", STRING.set_fast_codec(StrColumnCodec::Plain));
+        let fast_only_field = sb.add_text_field(
+            "fast_only",
+            TextOptions::from(FAST).set_fast_codec(StrColumnCodec::Plain),
+        );
+        let index = Index::create_in_ram(sb.build());
+        {
+            let mut writer = index.writer_for_tests()?;
+            for i in 0..3000u32 {
+                let key = format!("key-{i:06}");
+                let tag = if i % 1000 == 42 { "rare" } else { "common" };
+                writer.add_document(doc!(
+                    tag_field => tag,
+                    key_field => key.as_str(),
+                    fast_only_field => key.as_str(),
+                ))?;
+            }
+            writer.commit()?;
+        }
+        let searcher = index.reader()?.searcher();
+        let keys = ["key-000042", "key-000043", "key-002042"];
+
+        let predicate_query =
+            TermPredicateQuery::new(key_field, Arc::new(SetPredicate::from_strings(keys)));
+        assert_eq!(
+            searcher.search(&predicate_query, &DocSetCollector)?.len(),
+            3
+        );
+
+        let rare_keys_query = BooleanQuery::new(vec![
+            (
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(tag_field, "rare"),
+                    IndexRecordOption::Basic,
+                )) as Box<dyn Query>,
+            ),
+            (Occur::Must, Box::new(predicate_query)),
+        ]);
+        assert_eq!(
+            searcher.search(&rare_keys_query, &DocSetCollector)?.len(),
+            2
+        );
+
+        let term_set_query =
+            TermSetQuery::new(keys.map(|key| Term::from_field_text(key_field, key)));
+        assert_eq!(searcher.search(&term_set_query, &DocSetCollector)?.len(), 3);
+
+        let fast_only_query =
+            TermSetQuery::new([Term::from_field_text(fast_only_field, "key-000042")]);
+        assert!(searcher.search(&fast_only_query, &DocSetCollector).is_err());
+        Ok(())
+    }
+
     #[test]
     fn dictionary_strategies_and_selective_candidate_bypass() -> crate::Result<()> {
         let mut sb = SchemaBuilder::new();

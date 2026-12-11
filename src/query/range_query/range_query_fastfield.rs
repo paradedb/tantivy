@@ -1652,10 +1652,10 @@ mod tests {
 
     #[cfg(feature = "plain_codec")]
     #[test]
-    fn test_range_query_plain_codec_returns_error() {
+    fn test_range_query_plain_codec() {
         use columnar::StrColumnCodec;
 
-        use crate::schema::{BytesOptions, STRING};
+        use crate::schema::{BytesOptions, TextOptions};
 
         let mut schema_builder = Schema::builder();
         let text_field =
@@ -1666,10 +1666,17 @@ mod tests {
                 .set_indexed()
                 .set_fast_codec(StrColumnCodec::Plain),
         );
+        let fast_only_field = schema_builder.add_text_field(
+            "fast_only",
+            TextOptions::from(FAST).set_fast_codec(StrColumnCodec::Plain),
+        );
         let index = Index::create_in_ram(schema_builder.build());
         let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
         index_writer
-            .add_document(doc!(text_field => "b", bytes_field => vec![2u8]))
+            .add_document(doc!(text_field => "b", bytes_field => vec![2u8], fast_only_field => "b"))
+            .unwrap();
+        index_writer
+            .add_document(doc!(text_field => "d", bytes_field => vec![4u8], fast_only_field => "d"))
             .unwrap();
         index_writer.commit().unwrap();
         let searcher = index.reader().unwrap().searcher();
@@ -1678,20 +1685,22 @@ mod tests {
             Bound::Included(Term::from_field_text(text_field, "a")),
             Bound::Included(Term::from_field_text(text_field, "c")),
         );
-        let text_error = searcher.search(&text_range_query, &Count).unwrap_err();
-        assert!(
-            text_error.to_string().contains("plain codec"),
-            "{text_error}"
-        );
+        assert_eq!(searcher.search(&text_range_query, &Count).unwrap(), 1);
 
         let bytes_range_query = RangeQuery::new(
             Bound::Included(Term::from_field_bytes(bytes_field, &[1u8])),
             Bound::Included(Term::from_field_bytes(bytes_field, &[3u8])),
         );
-        let bytes_error = searcher.search(&bytes_range_query, &Count).unwrap_err();
+        assert_eq!(searcher.search(&bytes_range_query, &Count).unwrap(), 1);
+
+        let fast_only_range_query = RangeQuery::new(
+            Bound::Included(Term::from_field_text(fast_only_field, "a")),
+            Bound::Included(Term::from_field_text(fast_only_field, "c")),
+        );
+        let fast_only_error = searcher.search(&fast_only_range_query, &Count).unwrap_err();
         assert!(
-            bytes_error.to_string().contains("plain codec"),
-            "{bytes_error}"
+            fast_only_error.to_string().contains("plain codec"),
+            "{fast_only_error}"
         );
     }
 }

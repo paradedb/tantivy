@@ -140,6 +140,8 @@ fn classify_substrates(
     for_explicit_terms: bool,
 ) -> (FastSubstrate, ExactPostings) {
     let fast_substrate = match field_type {
+        // The dictionary path needs the term ordinals that a plain column does not have.
+        _ if field_type.has_plain_fast_column() => FastSubstrate::None,
         FieldType::IpAddr(opts) if opts.is_fast() && for_explicit_terms => FastSubstrate::Ipv6,
         FieldType::U64(opts)
         | FieldType::I64(opts)

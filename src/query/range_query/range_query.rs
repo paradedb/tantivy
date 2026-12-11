@@ -106,7 +106,12 @@ impl Query for RangeQuery {
         let schema = enable_scoring.schema();
         let field_type = schema.get_field_entry(self.field()).field_type();
 
-        if field_type.is_fast() && is_type_valid_for_fastfield_range_query(self.value_type()) {
+        // `FastFieldRangeWeight` needs a term dictionary, so a plain field reads its postings.
+        let plain_but_indexed = field_type.has_plain_fast_column() && field_type.is_indexed();
+        if field_type.is_fast()
+            && !plain_but_indexed
+            && is_type_valid_for_fastfield_range_query(self.value_type())
+        {
             Ok(Box::new(FastFieldRangeWeight::new(self.bounds.clone())))
         } else {
             if field_type.is_json() {
