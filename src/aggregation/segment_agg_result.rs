@@ -121,6 +121,18 @@ pub trait SegmentAggregationCollector: Debug {
         Ok(())
     }
 
+    /// Appends what each count below `parent_bucket_id` has collected so far: a filter's
+    /// documents followed by the counts of its sub-aggregations, and a `value_count`'s
+    /// values. Returns `false` when the collector holds anything but those, in which case
+    /// `counts` is unspecified. See [`crate::aggregation::SharedCounts`].
+    ///
+    /// Sub-aggregations are fed through a buffer, so their counts can trail the documents
+    /// submitted so far. They never exceed them.
+    #[must_use]
+    fn collected_counts(&self, _parent_bucket_id: BucketId, _counts: &mut Vec<u64>) -> bool {
+        false
+    }
+
     /// Compute the segment-level metric value of the named direct-child metric for `bucket_id`.
     ///
     /// Used by parent term aggs that order by a sub-aggregation: the parent sorts on
@@ -207,6 +219,12 @@ impl SegmentAggregationCollector for GenericSegmentAggregationResultsCollector {
             collector.flush(agg_data)?;
         }
         Ok(())
+    }
+
+    fn collected_counts(&self, parent_bucket_id: BucketId, counts: &mut Vec<u64>) -> bool {
+        self.aggs
+            .iter()
+            .all(|agg| agg.collected_counts(parent_bucket_id, counts))
     }
 
     fn prepare_max_bucket(

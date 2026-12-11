@@ -205,6 +205,22 @@ pub type DocVisibilityFilter = Box<dyn Fn(crate::DocId) -> bool>;
 pub type DocVisibilityFilterFactory =
     Arc<dyn Fn(&crate::SegmentReader) -> Option<DocVisibilityFilter> + Send + Sync>;
 
+/// Totals of the counts of a request, which the collectors of its segments add to.
+///
+/// A caller that only needs each count up to a bound hands one to the collectors through
+/// [`AggContextParams::with_shared_counts`], and stops collecting once its totals have what
+/// it needs. An implementation may share its totals across threads or processes, so that
+/// all of them stop together.
+///
+/// The collectors number the counts of a request by walking it in name order: a filter's
+/// documents followed by the counts of its sub-aggregations, and a `value_count`'s values.
+/// A request that holds anything else is not reported on at all. Reports are made every
+/// few blocks and at the end of a segment, so the totals can trail what was collected.
+pub trait SharedCounts: Send + Sync {
+    /// Adds `collected` to the total of the request's `count`th count.
+    fn add(&self, count: usize, collected: u64);
+}
+
 /// Context parameters for aggregation execution
 ///
 /// This struct holds shared resources needed during aggregation execution:
@@ -212,6 +228,7 @@ pub type DocVisibilityFilterFactory =
 /// - `tokenizers`: TokenizerManager for parsing query strings in filter aggregations
 /// - `value_sources`: Named computed columns that aggregations may read instead of a fast field
 /// - `doc_visibility_factory`: optional per-segment doc filter, see [`DocVisibilityFilterFactory`]
+/// - `shared_counts`: optional totals the collectors add their counts to, see [`SharedCounts`]
 #[derive(Clone, Default)]
 pub struct AggContextParams {
     /// Aggregation limits (memory and bucket count)
@@ -222,6 +239,8 @@ pub struct AggContextParams {
     pub value_sources: Arc<ValueSourceRegistry>,
     /// Optional per-segment doc visibility filter factory.
     pub doc_visibility_factory: Option<DocVisibilityFilterFactory>,
+    /// Optional totals the collectors add their counts to, see [`SharedCounts`].
+    pub shared_counts: Option<Arc<dyn SharedCounts>>,
 }
 
 impl AggContextParams {
@@ -232,6 +251,7 @@ impl AggContextParams {
             tokenizers,
             value_sources: Arc::new(ValueSourceRegistry::default()),
             doc_visibility_factory: None,
+            shared_counts: None,
         }
     }
 
@@ -244,6 +264,12 @@ impl AggContextParams {
     /// Attach a per-segment doc visibility filter factory.
     pub fn with_doc_visibility_factory(mut self, factory: DocVisibilityFilterFactory) -> Self {
         self.doc_visibility_factory = Some(factory);
+        self
+    }
+
+    /// Attaches the totals the collectors add their counts to, see [`SharedCounts`].
+    pub fn with_shared_counts(mut self, shared_counts: Arc<dyn SharedCounts>) -> Self {
+        self.shared_counts = Some(shared_counts);
         self
     }
 }

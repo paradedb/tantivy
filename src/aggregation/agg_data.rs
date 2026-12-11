@@ -285,11 +285,20 @@ pub(crate) fn build_aggregations_data_from_req(
     context: &AggContextParams,
 ) -> crate::Result<Vec<AggNode>> {
     let mut agg_tree = Vec::with_capacity(aggs.len());
-    for (name, agg) in aggs.iter() {
+    for (name, agg) in in_name_order(aggs) {
         let nodes = build_nodes(name, agg, reader, segment_ordinal, context, true)?;
         agg_tree.extend(nodes);
     }
     Ok(agg_tree)
+}
+
+/// The aggregations of one level of a request by name. A request is a hash map, so this is
+/// what gives its collectors the same order in every segment and every process, which
+/// [`crate::aggregation::SharedCounts`] numbers the counts of a request by.
+fn in_name_order(aggs: &Aggregations) -> impl Iterator<Item = (&String, &Aggregation)> {
+    let mut aggs: Vec<_> = aggs.iter().collect();
+    aggs.sort_unstable_by_key(|(name, _)| *name);
+    aggs.into_iter()
 }
 
 /// Validates that `agg_tree` only contains top-level `cardinality` aggregations over `Str`
@@ -894,7 +903,7 @@ fn build_children(
     context: &AggContextParams,
 ) -> crate::Result<Vec<AggNode>> {
     let mut children = Vec::new();
-    for (name, agg) in aggs.iter() {
+    for (name, agg) in in_name_order(aggs) {
         children.extend(build_nodes(
             name,
             agg,

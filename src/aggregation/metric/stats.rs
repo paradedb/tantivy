@@ -373,6 +373,19 @@ impl<const COLUMN_TYPE_ID: u8> SegmentAggregationCollector
         Ok(())
     }
 
+    fn collected_counts(&self, parent_bucket_id: BucketId, counts: &mut Vec<u64>) -> bool {
+        if !matches!(self.collecting_for, StatsType::Count) {
+            return false;
+        }
+        // A bucket no document has reached yet has no entry.
+        counts.push(
+            self.buckets
+                .get(parent_bucket_id as usize)
+                .map_or(0, |stats| stats.count),
+        );
+        true
+    }
+
     fn compute_metric_value(
         &self,
         bucket_id: BucketId,
