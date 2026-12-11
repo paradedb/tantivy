@@ -29,7 +29,9 @@ use crate::vector::search::scan::bound::{
     raise, ByGroup, Candidate as ScanCandidate, ExactMerge, GroupKey, PruningBound, TopK,
 };
 use crate::vector::search::scan::heap::TieBreakHits;
-use crate::vector::search::scan::keys::{check_key_field, DistinctKey, GroupKeys, NoKeys, RowKeys};
+use crate::vector::search::scan::keys::{
+    check_key_field, uses_local_keys, GroupKeys, NoKeys, RowKeys,
+};
 use crate::vector::search::scan::{
     best_estimates, best_estimates_first, RateApsState, ScanConfig, SegmentScan,
 };
@@ -104,7 +106,7 @@ pub struct TopDocsByVectorSimilarityBuilder<T: VectorElement, S = NoTieBreak> {
     /// Optional slot shared with other collectors searching the same query.
     shared_threshold: Option<SharedThresholdArc<Score>>,
     /// The key column of a distinct search.
-    distinct: Option<DistinctKey>,
+    distinct: Option<Field>,
     tie_break: S,
 }
 
@@ -158,26 +160,13 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarityBuilder<T, S> {
 
     /// Returns at most one hit per value of `key`: the best-scoring document holding it.
     ///
-    /// `limit` and `offset` count keys, and documents without a value share one key. `key` must
-    /// be a text, bytes, integer, float, bool or date fast field: any other field fails
+    /// `limit` and `offset` count keys. Documents without a key are skipped.
+    /// `key` must be a text, bytes, integer, float, bool or date fast field: any other field fails
     /// [`Self::prepare`] and [`Collector::check_schema`] with a schema error naming it, and a
     /// segment whose key column holds several values for a document fails its search the same
     /// way. Every participant sharing a threshold slot must search with the same key.
     pub fn distinct_by(mut self, key: Field) -> Self {
-        self.distinct = Some(DistinctKey {
-            field: key,
-            skip_nulls: false,
-        });
-        self
-    }
-
-    /// Returns one hit per present key, excluding documents without a key before they can
-    /// contribute to the pruning cutoff.
-    pub fn distinct_by_non_null(mut self, key: Field) -> Self {
-        self.distinct = Some(DistinctKey {
-            field: key,
-            skip_nulls: true,
-        });
+        self.distinct = Some(key);
         self
     }
 
@@ -212,7 +201,7 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarityBuilder<T, S> {
         on_segment: impl FnMut(SegmentOrdinal),
     ) -> Result<PreparedVectorSearch> {
         if let (Some(key), Some(segment)) = (self.distinct, segments.first()) {
-            check_key_field(segment.reader.schema(), key.field)?;
+            check_key_field(segment.reader.schema(), key)?;
         }
         if self.max_scan_levels == 0
             && matches!(
@@ -343,7 +332,7 @@ pub struct TopDocsByVectorSimilarity<T: VectorElement, S = NoTieBreak> {
     /// segments seed their pruning-bound TopK from these for partial-k accounting.
     collector_topk: Arc<Mutex<TopK>>,
     /// The key column of a distinct search: results hold one hit per value.
-    distinct: Option<DistinctKey>,
+    distinct: Option<Field>,
     /// The best exact score per key from segments a distinct search has finished; what
     /// `collector_topk` is to a search without a key.
     collector_keys: Arc<Mutex<TopK<ByGroup>>>,
@@ -410,7 +399,7 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarity<T, S> {
                 .lock()
                 .unwrap()
                 .merge_exact(exact_hits::<NoKeys, X>(hits, keys)),
-            Some(key) if key.uses_local_keys(reader.schema()) => {
+            Some(key) if uses_local_keys(reader.schema(), key) => {
                 if let Some(((score, _), _)) = hits.last().filter(|_| {
                     matches!(report, SegmentReport::Ivf { .. })
                         && hits.len() == self.segment_top_n()
@@ -438,7 +427,7 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarity<T, S> {
             return Ok(Vec::new());
         }
         let key = self.distinct.expect("only distinct hits carry keys");
-        if !key.uses_local_keys(reader.schema()) {
+        if !uses_local_keys(reader.schema(), key) {
             return Ok(keys.into_iter().map(ResultGroupKey::Packed).collect());
         }
         let mut column = GroupKeys::open(reader, key)?;
@@ -517,7 +506,7 @@ pub struct VectorSimilarityFruit {
 #[derive(Eq, Hash, PartialEq)]
 enum ResultGroupKey {
     Packed(GroupKey),
-    Text(Option<Vec<u8>>),
+    Text(Vec<u8>),
 }
 
 /// One segment's results with their tie-break keys, before [`Collector::merge_fruits`].
@@ -565,7 +554,7 @@ where
     fn check_schema(&self, schema: &Schema) -> Result<()> {
         VectorQuery::check_schema(self.field, &self.query, schema)?;
         if let Some(key) = self.distinct {
-            check_key_field(schema, key.field)?;
+            check_key_field(schema, key)?;
         }
         if self.tie_break.requires_scoring() {
             // No score is computed (`requires_scoring` is false), so every doc would tie.
@@ -776,7 +765,7 @@ where
                 &mut tie_breaks,
                 &mut totals,
                 &mut on_scan,
-                (!key.uses_local_keys(segments[0].reader.schema()))
+                (!uses_local_keys(segments[0].reader.schema(), key))
                     .then_some(self.collector_keys.as_ref()),
                 &|i: usize| GroupKeys::open(&segments[i].reader, key),
             ),
@@ -1607,16 +1596,11 @@ mod ivf_e2e_tests {
                                 estimated_selectivity: 0.05,
                             },
                         ];
-                        for (batch_size, strategy, key_field, skip_nulls) in [1, 2, readers.len()]
+                        for (batch_size, strategy, key_field) in [1, 2, readers.len()]
                             .into_iter()
                             .flat_map(|size| strategies.map(|strategy| (size, strategy)))
                             .flat_map(|(size, strategy)| {
-                                key_fields.iter().flat_map(move |key| {
-                                    [false, true]
-                                        .into_iter()
-                                        .filter(move |skip| key.is_some() || !skip)
-                                        .map(move |skip| (size, strategy, *key, skip))
-                                })
+                                key_fields.iter().map(move |key| (size, strategy, *key))
                             })
                         {
                             let threshold: SharedThresholdArc<Score> =
@@ -1631,11 +1615,7 @@ mod ivf_e2e_tests {
                                 });
                             if let Some(name) = key_field {
                                 let field = fixture.index.schema().get_field(name)?;
-                                builder = if skip_nulls {
-                                    builder.distinct_by_non_null(field)
-                                } else {
-                                    builder.distinct_by(field)
-                                };
+                                builder = builder.distinct_by(field);
                             }
                             let collector = builder.build_for_searcher(&searcher, filter)?;
                             let weight = fixture.weight(filter)?;
@@ -1654,8 +1634,7 @@ mod ivf_e2e_tests {
                                 .iter()
                                 .filter(|(_, address)| {
                                     let key = key(ordinals[address]);
-                                    key_field.is_none()
-                                        || ((!skip_nulls || key.is_some()) && seen.insert(key))
+                                    key_field.is_none() || key.is_some_and(|key| seen.insert(key))
                                 })
                                 .take(10)
                                 .skip(3)
@@ -1663,8 +1642,7 @@ mod ivf_e2e_tests {
                                 .collect();
                             let context = format!(
                                 "{metric:?} {layout} {located:?} exact_plan={exact_plan} \
-                                 batch={batch_size} {strategy:?} key={key_field:?} \
-                                 skip_nulls={skip_nulls}"
+                                 batch={batch_size} {strategy:?} key={key_field:?}"
                             );
                             assert_eq!(fruit.results, expected, "{context}");
                             assert_eq!(fruit.stats.len(), readers.len());
@@ -1683,11 +1661,7 @@ mod ivf_e2e_tests {
                                 };
                                 assert!(distinct.term_decodes <= distinct.key_reads, "{context}");
                                 if key_field == Some("group_name") {
-                                    assert!(distinct.term_decodes <= distinct.groups, "{context}");
-                                    assert!(
-                                        distinct.term_decodes.saturating_add(1) >= distinct.groups,
-                                        "{context}"
-                                    );
+                                    assert_eq!(distinct.term_decodes, distinct.groups, "{context}");
                                 } else {
                                     assert_eq!(distinct.term_decodes, 0, "{context}");
                                 }
@@ -1720,7 +1694,7 @@ mod ivf_e2e_tests {
             .oracle(filter, query, usize::MAX)?
             .into_iter()
             .map(|(score, address)| (score, address, ordinals[&address]))
-            .filter(|(.., ordinal)| seen.insert(key(*ordinal)))
+            .filter(|(.., ordinal)| key(*ordinal).is_some_and(|key| seen.insert(key)))
             .collect())
     }
 
