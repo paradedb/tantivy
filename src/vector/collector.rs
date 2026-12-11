@@ -160,8 +160,9 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarityBuilder<T, S> {
     ///
     /// `limit` and `offset` count keys, and documents without a value share one key. `key` must
     /// be a text, bytes, integer, float, bool or date fast field: any other field fails
-    /// [`Self::prepare`] and [`Collector::check_schema`] with a schema error naming it. Every
-    /// participant sharing a threshold slot must search with the same key.
+    /// [`Self::prepare`] and [`Collector::check_schema`] with a schema error naming it, and a
+    /// segment whose key column holds several values for a document fails its search the same
+    /// way. Every participant sharing a threshold slot must search with the same key.
     pub fn distinct_by(mut self, key: Field) -> Self {
         self.distinct = Some(key);
         self
@@ -1847,6 +1848,50 @@ mod ivf_e2e_tests {
         for name in ["group", "group_name", "ordinal"] {
             let field = fixture.index.schema().get_field(name)?;
             builder(field).build_for_searcher(&searcher, &AllQuery)?;
+        }
+        Ok(())
+    }
+
+    /// A key column holding several values for a document is refused when its segment is
+    /// searched, with a schema error naming the field.
+    #[test]
+    fn distinct_rejects_a_multi_valued_key_column() -> Result<()> {
+        let mut schema = Schema::builder();
+        let embedding = schema.add_vector_field(
+            "embedding",
+            VectorOptions::new(4, Metric::L2).with_dtype(VectorDType::F32),
+        );
+        let group = schema.add_u64_field("group", FAST);
+        let group_name = schema.add_text_field("group_name", STRING | FAST);
+        let index = Index::builder().schema(schema.build()).create_in_ram()?;
+        let mut writer: IndexWriter = index.writer_with_num_threads(1, 30_000_000)?;
+        for (row, keys) in [&[1u64][..], &[2, 3], &[4]].into_iter().enumerate() {
+            let mut doc = TantivyDocument::new();
+            doc.add_vector(embedding, [row as f32; 4].as_slice());
+            for key in keys {
+                doc.add_u64(group, *key);
+                doc.add_text(group_name, format!("g{key}"));
+            }
+            writer.add_document(doc)?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let search = |key: Option<Field>| {
+            let mut builder =
+                TopDocs::with_limit(3).order_by_similarity(embedding, vec![0.0f32; 4]);
+            if let Some(key) = key {
+                builder = builder.distinct_by(key);
+            }
+            let collector = builder.build_for_searcher(&searcher, &AllQuery)?;
+            searcher.search(&AllQuery, &collector)
+        };
+        assert_eq!(search(None)?.results.len(), 3);
+        for (name, field) in [("group", group), ("group_name", group_name)] {
+            let refusal = search(Some(field)).err();
+            let Some(TantivyError::SchemaError(message)) = refusal else {
+                panic!("{name}: expected a schema error, got {refusal:?}");
+            };
+            assert!(message.contains(&format!("`{name}`")), "{message}");
         }
         Ok(())
     }

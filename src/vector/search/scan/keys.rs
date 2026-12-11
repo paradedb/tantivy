@@ -5,7 +5,7 @@ use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
 #[cfg(feature = "plain_codec")]
 use columnar::PlainValueReader;
-use columnar::{BytesColumn, Column, ColumnType, DynamicColumn};
+use columnar::{BytesColumn, Cardinality, Column, ColumnType, DynamicColumn};
 use rustc_hash::FxHashMap;
 
 use crate::collector::sort_key::Comparator;
@@ -177,8 +177,20 @@ fn term_key(term: &[u8]) -> GroupKey {
     ))
 }
 
+/// Fails with a schema error naming the field unless its column holds at most one value per
+/// document.
+fn check_single_valued(name: &str, cardinality: Cardinality) -> crate::Result<()> {
+    if cardinality != Cardinality::Multivalued {
+        return Ok(());
+    }
+    Err(TantivyError::SchemaError(format!(
+        "distinct vector search needs `{name}` to hold at most one value per document"
+    )))
+}
+
 impl GroupKeys {
-    /// Opens `field`'s column in `segment`.
+    /// Opens `field`'s column in `segment`. Fails with a schema error naming the field when the
+    /// column holds several values per document.
     pub(crate) fn open(segment: &SegmentReader, field: Field) -> crate::Result<Self> {
         let schema = segment.schema();
         check_key_field(schema, field)?;
@@ -187,17 +199,24 @@ impl GroupKeys {
         let column = match handles.first() {
             None => KeyColumn::Absent,
             Some(handle) => match handle.column_type() {
-                ColumnType::Str | ColumnType::Bytes => match handle.open()? {
-                    DynamicColumn::Str(column) => KeyColumn::Terms(BytesColumn::clone(&column)),
-                    DynamicColumn::Bytes(column) => KeyColumn::Terms(column),
-                    #[cfg(feature = "plain_codec")]
-                    DynamicColumn::PlainStr(column) => KeyColumn::Plain(column.reader()),
-                    #[cfg(feature = "plain_codec")]
-                    DynamicColumn::PlainBytes(column) => KeyColumn::Plain(column.reader()),
-                    _ => unreachable!("a term column opens as bytes or str"),
-                },
+                ColumnType::Str | ColumnType::Bytes => {
+                    let column = handle.open()?;
+                    check_single_valued(name, column.get_cardinality())?;
+                    match column {
+                        DynamicColumn::Str(column) => KeyColumn::Terms(BytesColumn::clone(&column)),
+                        DynamicColumn::Bytes(column) => KeyColumn::Terms(column),
+                        #[cfg(feature = "plain_codec")]
+                        DynamicColumn::PlainStr(column) => KeyColumn::Plain(column.reader()),
+                        #[cfg(feature = "plain_codec")]
+                        DynamicColumn::PlainBytes(column) => KeyColumn::Plain(column.reader()),
+                        _ => unreachable!("a term column opens as bytes or str"),
+                    }
+                }
                 _ => match handle.open_u64_lenient()? {
-                    Some(column) => KeyColumn::Values(column),
+                    Some(column) => {
+                        check_single_valued(name, column.get_cardinality())?;
+                        KeyColumn::Values(column)
+                    }
                     None => KeyColumn::Absent,
                 },
             },
@@ -212,7 +231,7 @@ impl GroupKeys {
         })
     }
 
-    /// The key of the row of `doc`: the first value its document holds.
+    /// The key of the row of `doc`: the value its document holds.
     fn key(&mut self, doc: DocId) -> crate::Result<GroupKey> {
         self.report.key_reads += 1;
         Ok(match &mut self.column {

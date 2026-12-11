@@ -1022,12 +1022,12 @@ impl ProbeSummary {
     /// The group holding rows scored per layer, where a display shows the quantization schedule.
     pub const ROWS_SCORED: &'static str = ROWS_SCORED;
 
-    /// The group holding a distinct search's key counters, listed after [`ProbeSummary::GROUPS`]
-    /// and only for a search with a key.
+    /// The group holding a distinct search's key counters, the last of [`ProbeSummary::GROUPS`].
     pub const DISTINCT: &'static str = DISTINCT;
 
-    /// Every group [`ProbeSummary::fields`] uses for a search without a key, in display order.
-    pub const GROUPS: [&'static str; 8] = [
+    /// Every group [`ProbeSummary::fields`] uses, in display order. A search without a key lists
+    /// no field of the last one.
+    pub const GROUPS: [&'static str; 9] = [
         SEGMENTS,
         CLUSTERS,
         STOP,
@@ -1036,6 +1036,7 @@ impl ProbeSummary {
         ACCESS,
         WORK,
         TIME,
+        DISTINCT,
     ];
 
     /// Adds one segment's final stats. A segment is added once.
@@ -1854,7 +1855,7 @@ mod tests {
         let groups: Vec<_> = names.iter().map(|(group, ..)| *group).collect();
         assert!(ProbeSummary::GROUPS
             .iter()
-            .all(|group| groups.contains(group)));
+            .all(|group| *group == ProbeSummary::DISTINCT || groups.contains(group)));
     }
 
     /// The key counters are listed after the other groups, and only once a segment of a distinct
@@ -1896,6 +1897,10 @@ mod tests {
                 ("Distinct", "term_decodes", ProbeValue::Count(3), true),
             ]
         );
+        assert_eq!(ProbeSummary::GROUPS.last(), Some(&ProbeSummary::DISTINCT));
+        let mut groups: Vec<_> = fields.iter().map(|field| field.group).collect();
+        groups.dedup();
+        assert_eq!(groups, ProbeSummary::GROUPS);
         assert_eq!(ProbeSummary::from_fields(fields), summary);
         let json = serde_json::to_string(&summary).unwrap();
         assert_eq!(
