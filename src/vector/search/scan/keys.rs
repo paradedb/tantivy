@@ -29,19 +29,11 @@ pub(crate) struct DistinctReport {
     pub(crate) term_decodes: usize,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct DistinctKey {
-    pub field: Field,
-    pub skip_nulls: bool,
-}
-
-impl DistinctKey {
-    pub(crate) fn uses_local_keys(self, schema: &Schema) -> bool {
-        matches!(
-            schema.get_field_entry(self.field).field_type(),
-            FieldType::Str(_)
-        )
-    }
+pub(crate) fn uses_local_keys(schema: &Schema, field: Field) -> bool {
+    matches!(
+        schema.get_field_entry(field).field_type(),
+        FieldType::Str(_)
+    )
 }
 
 /// How a scan finds the slot identity of its rows.
@@ -183,7 +175,6 @@ pub(crate) fn check_key_field(schema: &Schema, field: Field) -> crate::Result<()
 /// once per dictionary ordinal so it can be compared across segments.
 pub(crate) struct GroupKeys {
     column: KeyColumn,
-    skip_nulls: bool,
     /// The key of each term ordinal decoded so far.
     by_ordinal: FxHashMap<u64, GroupKey>,
     term: Vec<u8>,
@@ -215,10 +206,10 @@ fn check_single_valued(name: &str, cardinality: Cardinality) -> crate::Result<()
 impl GroupKeys {
     /// Opens `field`'s column in `segment`. Fails with a schema error naming the field when the
     /// column holds several values per document.
-    pub(crate) fn open(segment: &SegmentReader, key: DistinctKey) -> crate::Result<Self> {
+    pub(crate) fn open(segment: &SegmentReader, field: Field) -> crate::Result<Self> {
         let schema = segment.schema();
-        check_key_field(schema, key.field)?;
-        let name = schema.get_field_name(key.field);
+        check_key_field(schema, field)?;
+        let name = schema.get_field_name(field);
         let handles = segment.fast_fields().dynamic_column_handles(name)?;
         let column = match handles.first() {
             None => KeyColumn::Absent,
@@ -251,7 +242,6 @@ impl GroupKeys {
         };
         Ok(Self {
             column,
-            skip_nulls: key.skip_nulls,
             by_ordinal: FxHashMap::default(),
             term: Vec::new(),
             row_ordinals: Vec::new(),
@@ -260,14 +250,8 @@ impl GroupKeys {
         })
     }
 
-    pub(crate) fn resolve_text(
-        &mut self,
-        key: GroupKey,
-        _doc: DocId,
-    ) -> crate::Result<Option<Vec<u8>>> {
-        let Some(ordinal) = key.0 else {
-            return Ok(None);
-        };
+    pub(crate) fn resolve_text(&mut self, key: GroupKey, _doc: DocId) -> crate::Result<Vec<u8>> {
+        let ordinal = key.0.expect("distinct winners have a key");
         let mut value = Vec::new();
         let found = match &mut self.column {
             KeyColumn::Ordinals(column) => column.ord_to_bytes(ordinal, &mut value)?,
@@ -279,7 +263,7 @@ impl GroupKeys {
             return Err(DataCorruption::comment_only("missing distinct text key").into());
         }
         self.report.term_decodes += 1;
-        Ok(Some(value))
+        Ok(value)
     }
 
     /// The key of the row of `doc`: the value its document holds.
@@ -422,8 +406,8 @@ impl RowKeys for GroupKeys {
         ByGroup(key.expect("a distinct search's hits carry their keys"))
     }
 
-    fn accepts(&self, key: ByGroup) -> bool {
-        !self.skip_nulls || key.0 .0.is_some()
+    fn accepts(&self, ByGroup(GroupKey(key)): ByGroup) -> bool {
+        key.is_some()
     }
 
     fn report(&self) -> Option<DistinctReport> {

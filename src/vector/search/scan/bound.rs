@@ -76,7 +76,7 @@ impl Unique for ByRow {
 }
 
 /// The key of a grouped candidate. Text keys are local to their segment until the merge.
-/// `None` is the key of rows without a value.
+/// `None` marks a missing field value before admission.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct GroupKey(pub(crate) Option<u64>);
 
