@@ -9,6 +9,8 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use rustc_hash::FxHashSet;
+
 use crate::collector::sort_key::{Comparator, NaturalComparator};
 use crate::collector::{
     compare_for_top_k, AtomicSharedThreshold, Collector, ComparableDoc, SegmentCollector,
@@ -586,16 +588,10 @@ where
             let comparator = (NaturalComparator, self.tie_break.comparator());
             let mut stats = Vec::with_capacity(segment_fruits.len());
             let mut all: Vec<ComparableDoc<(Score, S::SortKey), DocAddress>> = Vec::new();
-            let mut keys: HashMap<DocAddress, GroupKey> = HashMap::new();
+            let mut keys: Vec<GroupKey> = Vec::new();
             for fruit in segment_fruits {
                 stats.push(fruit.stats);
-                keys.extend(
-                    fruit
-                        .results
-                        .iter()
-                        .zip(fruit.keys)
-                        .map(|((_, doc), key)| (*doc, key)),
-                );
+                keys.extend(fruit.keys);
                 all.extend(
                     fruit
                         .results
@@ -604,19 +600,30 @@ where
                 );
             }
             // A total order (ascending `DocAddress` last), so the unstable sort is deterministic.
-            all.sort_unstable_by(|lhs, rhs| compare_for_top_k(&comparator, lhs, rhs));
-            // Under a distinct search each fruit holds its segment's best hit per key: the best
-            // of them is the first of its key in this order. Offset and limit then count keys.
-            if self.distinct.is_some() {
-                let mut seen = HashSet::new();
-                all.retain(|hit| seen.insert(keys[&hit.doc]));
-            }
-            let results = all
-                .into_iter()
-                .skip(self.offset)
-                .take(self.limit)
-                .map(|cd| (cd.sort_key.0, cd.doc))
-                .collect();
+            let results = if self.distinct.is_some() {
+                // Each fruit holds its segment's best hit per key, its key at the same position:
+                // the best of a key is the first of that key in this order. Offset and limit
+                // then count keys.
+                let mut order: Vec<usize> = (0..all.len()).collect();
+                order.sort_unstable_by(|&lhs, &rhs| {
+                    compare_for_top_k(&comparator, &all[lhs], &all[rhs])
+                });
+                let mut seen = FxHashSet::default();
+                order
+                    .into_iter()
+                    .filter(|&hit| seen.insert(keys[hit]))
+                    .skip(self.offset)
+                    .take(self.limit)
+                    .map(|hit| (all[hit].sort_key.0, all[hit].doc))
+                    .collect()
+            } else {
+                all.sort_unstable_by(|lhs, rhs| compare_for_top_k(&comparator, lhs, rhs));
+                all.into_iter()
+                    .skip(self.offset)
+                    .take(self.limit)
+                    .map(|cd| (cd.sort_key.0, cd.doc))
+                    .collect()
+            };
             VectorSimilarityFruit { results, stats }
         });
         if let Some(first) = merged.stats.first_mut() {
