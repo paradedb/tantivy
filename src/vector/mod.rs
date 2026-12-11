@@ -113,6 +113,8 @@ pub(crate) mod storage;
 pub(crate) mod write;
 
 #[cfg(test)]
+mod distinct_measure;
+#[cfg(test)]
 mod exhaustive_metric_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
