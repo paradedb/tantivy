@@ -1040,7 +1040,7 @@ where
                 let offset = row.row - group.rows.start as u32;
                 if let Ok(at) = group_offsets.binary_search(&offset) {
                     offsets.push(offset);
-                    held.push(group_held[at]);
+                    held.push(group_held.map_or(G::UNREAD, |held| held[at]));
                     if let Some(group_docs) = group.docs {
                         docs.push(group_docs[at]);
                     }
@@ -1404,7 +1404,7 @@ where
                 Read::Exact => {
                     self.report.exact_rows += self.exact.score(
                         &group,
-                        Some(state.candidates.held(b)),
+                        state.candidates.held(b),
                         &mut self.scratch,
                         &mut self.bound,
                         &mut self.keys,

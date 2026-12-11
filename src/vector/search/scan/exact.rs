@@ -197,7 +197,7 @@ where
     pub(super) fn score_survivors(
         &mut self,
         selected: &ClusterRows<'_>,
-        held: &[G::Held],
+        held: Option<&[G::Held]>,
         scratch: &mut ReadScratch,
         bound: &mut PruningBound<G::By>,
         keys: &mut G,
@@ -208,7 +208,7 @@ where
                 .local_rows()
                 .map(|row| BlockAddress::new(selected.cluster as u32, row as u32)),
         );
-        self.score(selected, Some(held), scratch, bound, keys, None)
+        self.score(selected, held, scratch, bound, keys, None)
     }
 
     /// Reads `selected`'s rows in `ExactFetch` and scores them in `ExactScore`.
