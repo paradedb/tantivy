@@ -7,6 +7,7 @@ pub(crate) mod estimate;
 mod exact;
 pub(crate) mod heap;
 pub(crate) mod histogram;
+pub(crate) mod keys;
 pub(crate) mod layer_read;
 pub(crate) mod plan;
 pub(crate) mod rate;
@@ -19,12 +20,13 @@ use std::ops::Range;
 
 use common::BitSet;
 
-use self::bound::{ByRow, Candidate, PruningBound, TopK};
+use self::bound::{Candidate, GroupKey, PruningBound, TopK};
 use self::columns::{Columns, QuantizedCandidates};
 use self::estimate::{combine_initial, combine_refine, CombineCtx};
 use self::exact::ExactScorer;
 use self::heap::TieBreakHits;
 use self::histogram::Fold;
+use self::keys::{DistinctReport, NoKeys, RowKeys};
 use self::layer_read::{decode_layer, Decoded, LayerRead, LayerSpec};
 #[cfg(test)]
 use self::plan::{forced_plan, PlanOverride};
@@ -77,14 +79,15 @@ pub(crate) fn best_estimates_first() -> bool {
 }
 
 /// The `limit` candidates with the best estimates across `scans`, ties broken by address.
-pub(crate) fn best_estimates<'s, 'a: 's, T, K, C>(
-    scans: impl IntoIterator<Item = &'s SegmentScan<'a, T, K, C>>,
+pub(crate) fn best_estimates<'s, 'a: 's, T, K, C, G>(
+    scans: impl IntoIterator<Item = &'s SegmentScan<'a, T, K, C, G>>,
     limit: usize,
 ) -> Vec<Candidate>
 where
     T: VectorElement,
     K: SegmentSortKeyComputer + 's,
     C: Comparator<K::SegmentSortKey> + 's,
+    G: RowKeys + 's,
 {
     let mut candidates: Vec<_> = scans
         .into_iter()
@@ -176,6 +179,8 @@ pub(crate) struct ScanReport {
     pub(crate) cross_bound_publishes: usize,
     /// Centroid rows read for shortlisted clusters without a centroid score.
     pub(crate) centroid_reads: usize,
+    /// The keys among the hits and what reading keys cost; `None` without a key.
+    pub(crate) distinct: Option<DistinctReport>,
     #[cfg(test)]
     pub(crate) trace: Box<ScanTrace>,
 }
@@ -207,14 +212,14 @@ pub(crate) struct ScanTrace {
 // --- Quantized state ---
 
 /// The quantized cascade's state: the candidate blocks and what reading and combining them needs.
-struct QuantizedState<'a> {
+struct QuantizedState<'a, G: RowKeys> {
     /// The active layers, in scan order.
     layers: Vec<LayerSpec<'a>>,
     /// The widened query: what the router scores centroids with.
     widened: &'a [f32],
     metric: Metric,
     dimension: usize,
-    candidates: QuantizedCandidates,
+    candidates: QuantizedCandidates<G>,
     decoded: Decoded,
     /// Scratch for one cluster's combined columns while admission filters them.
     admission_columns: Columns,
@@ -243,7 +248,7 @@ struct QuantizedState<'a> {
     admission_pruning_disabled: bool,
 }
 
-impl<'a> QuantizedState<'a> {
+impl<'a, G: RowKeys> QuantizedState<'a, G> {
     fn new(
         query: &'a QuantizedQueryCtx,
         widened: &'a [f32],
@@ -358,7 +363,8 @@ impl<'a> QuantizedState<'a> {
         handed: &ClusterRows<'_>,
         read: LayerRead,
         cluster: &QuantizedClusterReader<'_>,
-        bound: &mut PruningBound,
+        bound: &mut PruningBound<G::By>,
+        keys: &mut G,
         scratch: &mut ReadScratch,
         fold: Option<Fold<'_>>,
     ) -> crate::Result<()> {
@@ -374,7 +380,7 @@ impl<'a> QuantizedState<'a> {
                 unseen: rows,
             };
             return self.admit_unseen_from_band(
-                unseen, cluster, centroid, threshold, bound, scratch, fold,
+                unseen, cluster, centroid, threshold, bound, keys, scratch, fold,
             );
         }
         let spec = self.layers[0];
@@ -405,9 +411,7 @@ impl<'a> QuantizedState<'a> {
                     &self.admission_keep,
                 );
                 self.layer0_admission_pruned += rows.len() - at.len();
-                if !self.late_filter {
-                    bound.offer(self.candidates.entries(at, self.segment_ord));
-                }
+                self.offer_admitted(at, bound, keys)?;
             }
             None => {
                 let at = self.candidates.push_block(rows, centroid);
@@ -425,11 +429,27 @@ impl<'a> QuantizedState<'a> {
                         self.candidates.kappa(),
                     );
                 }
-                if !self.late_filter {
-                    bound.offer(self.candidates.entries(at, self.segment_ord));
-                }
+                self.offer_admitted(at, bound, keys)?;
             }
         }
+        Ok(())
+    }
+
+    /// Offers the block just admitted at `at` to `bound`, after reading the keys of its rows the
+    /// bound would not turn away. Under a late filter nothing is offered and no key is read: only
+    /// rows matching the filter may take a slot.
+    fn offer_admitted(
+        &mut self,
+        at: Range<usize>,
+        bound: &mut PruningBound<G::By>,
+        keys: &mut G,
+    ) -> crate::Result<()> {
+        if self.late_filter {
+            return Ok(());
+        }
+        self.candidates
+            .read_keys(self.candidates.blocks() - 1, bound, keys)?;
+        bound.offer(self.candidates.entries(at, self.segment_ord));
         Ok(())
     }
 
@@ -445,7 +465,8 @@ impl<'a> QuantizedState<'a> {
         cluster: &QuantizedClusterReader<'_>,
         centroid: Similarity,
         threshold: Threshold,
-        bound: &mut PruningBound,
+        bound: &mut PruningBound<G::By>,
+        keys: &mut G,
         scratch: &mut ReadScratch,
         fold: Option<Fold<'_>>,
     ) -> crate::Result<()> {
@@ -505,9 +526,7 @@ impl<'a> QuantizedState<'a> {
             &self.admission_keep,
         );
         self.layer0_admission_pruned += unseen.len() - at.len();
-        if !self.late_filter {
-            bound.offer(self.candidates.entries(at, self.segment_ord));
-        }
+        self.offer_admitted(at, bound, keys)?;
         #[cfg(test)]
         {
             self.whole_band_admissions += 1;
@@ -538,7 +557,7 @@ impl<'a> QuantizedState<'a> {
     }
 
     /// The threshold admission prunes at: the shared slot, or `None` when unset / pruning is off.
-    fn admission_threshold(&mut self, bound: &mut PruningBound) -> Option<Threshold> {
+    fn admission_threshold(&mut self, bound: &mut PruningBound<G::By>) -> Option<Threshold> {
         #[cfg(test)]
         if self.admission_pruning_disabled {
             return None;
@@ -575,13 +594,13 @@ impl<'a> QuantizedState<'a> {
 
     /// Drops block `b`'s candidates whose upper endpoint fell below the shared slot since the last
     /// boundary, before the block is read; returns the rows dropped.
-    fn recheck(&mut self, b: usize, bound: &mut PruningBound) -> usize {
+    fn recheck(&mut self, b: usize, bound: &mut PruningBound<G::By>) -> usize {
         let segment_ord = self.segment_ord;
         match bound.shared_threshold() {
             Some(kth) => self.candidates.recheck(
                 b,
                 Threshold(crate::vector::search::interval::LowerEndpoint(kth)),
-                |row| bound.counts(row_address(segment_ord, row), ByRow, kth),
+                |row, by| bound.counts(row_address(segment_ord, row), by, kth),
             ),
             None => 0,
         }
@@ -596,8 +615,15 @@ impl<'a> QuantizedState<'a> {
         Ok(self.metric.similarity_bytes::<f32>(self.widened, &row))
     }
 
-    /// Records the candidates `layer` scored and prunes them at its boundary.
-    fn prune(&mut self, layer: usize, bound: &mut PruningBound, report: &mut ScanReport) {
+    /// Records the candidates `layer` scored and prunes them at its boundary. The candidates the
+    /// bound would not turn away are offered first, their keys read where unread.
+    fn prune(
+        &mut self,
+        layer: usize,
+        bound: &mut PruningBound<G::By>,
+        keys: &mut G,
+        report: &mut ScanReport,
+    ) -> crate::Result<()> {
         // Layer 0's kernel scores every admitted row; admission pruning drops rows before they
         // become candidates, so the scored count keeps its own counter.
         if layer == 0 {
@@ -621,22 +647,27 @@ impl<'a> QuantizedState<'a> {
         }
         let _boundary = enter_vector_stage(VectorStage::Boundary(layer as u8));
         if !self.late_filter {
-            bound.offer(self.candidates.live_candidates(self.segment_ord));
+            if G::KEYED {
+                for b in 0..self.candidates.blocks() {
+                    self.candidates.read_keys(b, bound, keys)?;
+                }
+            }
+            bound.offer(self.candidates.live_offers(self.segment_ord));
         }
         let kth = bound.shared_threshold();
         let segment_ord = self.segment_ord;
         let counted =
-            |row| kth.is_some_and(|kth| bound.counts(row_address(segment_ord, row), ByRow, kth));
-        self.candidates.band(
+            |row, by| kth.is_some_and(|kth| bound.counts(row_address(segment_ord, row), by, kth));
+        self.candidates.band_by(
             kth.map(|score| Threshold(crate::vector::search::interval::LowerEndpoint(score))),
-            |row| {
+            |row, by| {
                 // At layer 0 the bound holds each row at the lower endpoint of the interval
                 // tested here, so a counted row always reaches the threshold.
                 debug_assert!(
-                    layer > 0 || !counted(row),
+                    layer > 0 || !counted(row, by),
                     "layer 0 dropped counted {row:?}"
                 );
-                layer > 0 && counted(row)
+                layer > 0 && counted(row, by)
             },
         );
         report.layers[layer].survivors = self.candidates.len();
@@ -645,6 +676,7 @@ impl<'a> QuantizedState<'a> {
             .trace
             .boundary_rows
             .push(self.candidates.row_addresses());
+        Ok(())
     }
 }
 
@@ -764,17 +796,20 @@ fn unseen_rows<'s>(
 
 /// One segment's IVF scan. A cluster source supplies each cluster's rows; the scan shortlists them
 /// under the segment's quantization, keeps the pruning bound, and scores what is left exactly.
-pub(crate) struct SegmentScan<'a, T, K, C>
+pub(crate) struct SegmentScan<'a, T, K, C, G = NoKeys>
 where
     T: VectorElement,
     K: SegmentSortKeyComputer,
     C: Comparator<K::SegmentSortKey>,
+    G: RowKeys,
 {
-    exact: ExactScorer<'a, T, K, C>,
+    exact: ExactScorer<'a, T, K, C, G>,
     /// The segment's pruning bound.
-    bound: PruningBound,
+    bound: PruningBound<G::By>,
+    /// Reads the slot identity of the rows offered to the bound.
+    keys: G,
     /// The quantized cascade; `None` scores every shortlisted row exactly.
-    quantized: Option<QuantizedState<'a>>,
+    quantized: Option<QuantizedState<'a, G>>,
     scratch: ReadScratch,
     /// The documents held by the clusters opened so far, on a routed scan of a replicated segment:
     /// a document's second copy is dropped before scoring, so each document is decided by the
@@ -798,11 +833,12 @@ where
     reader: &'a VectorIndexReader,
 }
 
-impl<'a, T, K, C> SegmentScan<'a, T, K, C>
+impl<'a, T, K, C, G> SegmentScan<'a, T, K, C, G>
 where
     T: VectorElement,
     K: SegmentSortKeyComputer,
     C: Comparator<K::SegmentSortKey>,
+    G: RowKeys,
 {
     /// Fails with `DataCorruption` when a quantized query meets a segment without quantized slots.
     pub(crate) fn new(
@@ -810,10 +846,10 @@ where
         index: &'a ClusterIndex,
         query: ScoringQuery<'a, T>,
         config: ScanConfig,
-        bound: PruningBound,
+        bound: PruningBound<G::By>,
+        keys: G,
         segment_ord: SegmentOrdinal,
-        tie_break: &'a mut K,
-        tie_comparator: C,
+        (tie_break, tie_comparator): (&'a mut K, C),
     ) -> crate::Result<Self> {
         let quantized = if let Some(quantized) = query.quantized {
             let field = reader.quantization()?.ok_or_else(|| {
@@ -848,6 +884,7 @@ where
                 tie_comparator,
             ),
             bound,
+            keys,
             quantized,
             scratch: ReadScratch::default(),
             seen: (reader.replicated() && config.source_may_repeat_docs)
@@ -888,7 +925,7 @@ where
         self.late_filter.is_some() && self.bound.shared_threshold().is_none()
     }
 
-    pub(crate) fn swap_topk(&mut self, top: &mut TopK) {
+    pub(crate) fn swap_topk(&mut self, top: &mut TopK<G::By>) {
         self.bound.swap_topk(top);
     }
 
@@ -937,7 +974,7 @@ where
     /// Prunes the shortlist at layer 0's boundary, then refines and prunes it with each later
     /// quantized layer. What survives is scored by [`Self::score_shortlist`].
     pub(crate) fn narrow_shortlist(&mut self) -> crate::Result<()> {
-        self.close_shortlist();
+        self.close_shortlist()?;
         if self.late_filter.is_some() {
             return self.filter_shortlist();
         }
@@ -986,20 +1023,24 @@ where
         state.candidates.order_by_cluster(&mut self.by_cluster);
         let mut offsets = Vec::new();
         let mut docs = Vec::new();
+        let mut held = Vec::new();
         // The rest of a refined cluster is scored later; its DocIds column is kept for that pass.
         self.exact.keep_doc_ids(true);
         for &b in &self.by_cluster {
             let group = state.candidates.rows(b);
+            let group_held = state.candidates.held(b);
             let group_offsets = group.offsets.unwrap();
             // The selected rows' doc ids come with them when the block holds its candidates'.
             offsets.clear();
             docs.clear();
+            held.clear();
             for row in rows.iter().filter(|row| {
                 row.block as usize == group.cluster && group.rows.contains(&(row.row as usize))
             }) {
                 let offset = row.row - group.rows.start as u32;
                 if let Ok(at) = group_offsets.binary_search(&offset) {
                     offsets.push(offset);
+                    held.push(group_held[at]);
                     if let Some(group_docs) = group.docs {
                         docs.push(group_docs[at]);
                     }
@@ -1013,9 +1054,14 @@ where
                 docs: group.docs.map(|_| docs.as_slice()),
                 ..group
             };
-            let scored = self
-                .exact
-                .score(&selected, &mut self.scratch, &mut self.bound, None)?;
+            let scored = self.exact.score(
+                &selected,
+                Some(&held),
+                &mut self.scratch,
+                &mut self.bound,
+                &mut self.keys,
+                None,
+            )?;
             self.report.exact_rows += scored;
             #[cfg(test)]
             self.report.trace.refined_topk_rows.extend(
@@ -1186,9 +1232,12 @@ where
                     break;
                 }
                 strategy.filter_shortlist(weight, reader, &mut indexed)?;
-                self.report.exact_rows +=
-                    self.exact
-                        .score_candidates(&indexed, &mut self.scratch, &mut self.bound)?;
+                self.report.exact_rows += self.exact.score_candidates(
+                    &indexed,
+                    &mut self.scratch,
+                    &mut self.bound,
+                    &mut self.keys,
+                )?;
                 #[cfg(test)]
                 self.report
                     .trace
@@ -1211,12 +1260,12 @@ where
     }
 
     /// Orders the candidate blocks by cluster and prunes the shortlist at layer 0's boundary.
-    fn close_shortlist(&mut self) {
+    fn close_shortlist(&mut self) -> crate::Result<()> {
         let Some(state) = &mut self.quantized else {
-            return;
+            return Ok(());
         };
         state.candidates.order_by_cluster(&mut self.by_cluster);
-        state.prune(0, &mut self.bound, &mut self.report);
+        state.prune(0, &mut self.bound, &mut self.keys, &mut self.report)
     }
 
     /// The quantized layers after layer 0; none at full precision.
@@ -1277,9 +1326,14 @@ where
                 });
             match read {
                 Read::Exact => {
-                    self.report.exact_rows +=
-                        self.exact
-                            .score(selected, &mut self.scratch, &mut self.bound, fold)?;
+                    self.report.exact_rows += self.exact.score(
+                        selected,
+                        None,
+                        &mut self.scratch,
+                        &mut self.bound,
+                        &mut self.keys,
+                        fold,
+                    )?;
                 }
                 Read::Layer(read) => {
                     if let (Some(state), Some(cluster)) = (&mut self.quantized, &cluster) {
@@ -1289,6 +1343,7 @@ where
                             read,
                             cluster,
                             &mut self.bound,
+                            &mut self.keys,
                             &mut self.scratch,
                             fold,
                         )?;
@@ -1347,17 +1402,21 @@ where
             self.report.layers[layer].count(read, group.len());
             match read {
                 Read::Exact => {
-                    self.report.exact_rows +=
-                        self.exact
-                            .score(&group, &mut self.scratch, &mut self.bound, None)?;
+                    self.report.exact_rows += self.exact.score(
+                        &group,
+                        Some(state.candidates.held(b)),
+                        &mut self.scratch,
+                        &mut self.bound,
+                        &mut self.keys,
+                        None,
+                    )?;
                     state.candidates.retire(b);
                 }
                 Read::Layer(read) => state.refine(layer, b, read, &cluster, &mut self.scratch)?,
             }
         }
         drop(stage);
-        state.prune(layer, &mut self.bound, &mut self.report);
-        Ok(())
+        state.prune(layer, &mut self.bound, &mut self.keys, &mut self.report)
     }
 
     /// Scores the last boundary's survivors exactly, one block at a time in cluster order, after
@@ -1370,19 +1429,23 @@ where
             self.report.exact_recheck_dropped += state.recheck(b, &mut self.bound);
             let group = state.candidates.rows(b);
             if group.len() > 0 {
-                self.report.exact_rows +=
-                    self.exact
-                        .score_survivors(&group, &mut self.scratch, &mut self.bound)?;
+                self.report.exact_rows += self.exact.score_survivors(
+                    &group,
+                    state.candidates.held(b),
+                    &mut self.scratch,
+                    &mut self.bound,
+                    &mut self.keys,
+                )?;
             }
         }
         Ok(())
     }
 
-    /// Returns the hits and the scan's report.
+    /// Returns the hits, each hit's key under a keyed search, and the scan's report.
     pub(crate) fn finish(
         self,
         segment_ord: SegmentOrdinal,
-    ) -> crate::Result<(TieBreakHits<K>, ScanReport)> {
+    ) -> crate::Result<(TieBreakHits<K>, Vec<GroupKey>, ScanReport)> {
         let _assembly = enter_vector_stage(VectorStage::ResultAssembly);
         let mut report = self.report;
         report.cross_bound_publishes = self.bound.publishes;
@@ -1400,7 +1463,12 @@ where
             report.trace.exact_phase_rows = self.exact.exact_phase_rows.clone();
             report.trace.exact_scores = self.exact.exact_scores.clone();
         }
-        Ok((self.exact.into_hits(segment_ord), report))
+        let (hits, hit_keys) = self.exact.into_hits(segment_ord);
+        report.distinct = self.keys.report().map(|reads| DistinctReport {
+            groups: hit_keys.len(),
+            ..reads
+        });
+        Ok((hits, hit_keys, report))
     }
 }
 
