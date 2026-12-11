@@ -10,6 +10,7 @@ use rustc_hash::FxHashMap;
 
 use crate::collector::sort_key::Comparator;
 use crate::collector::SegmentSortKeyComputer;
+use crate::error::DataCorruption;
 use crate::schema::{Field, FieldType, Schema};
 use crate::vector::search::scan::bound::{ByGroup, ByRow, GroupKey, Unique};
 use crate::vector::search::scan::heap::{BestPerKey, ResultHeap, TieBreakHeap};
@@ -26,6 +27,13 @@ pub(crate) struct DistinctReport {
     pub(crate) key_reads: usize,
     /// Terms decoded from the dictionary and hashed into a key.
     pub(crate) term_decodes: usize,
+}
+
+pub(crate) fn uses_local_keys(schema: &Schema, field: Field) -> bool {
+    matches!(
+        schema.get_field_entry(field).field_type(),
+        FieldType::Str(_)
+    )
 }
 
 /// How a scan finds the slot identity of its rows.
@@ -64,6 +72,10 @@ pub(crate) trait RowKeys {
 
     /// The identity of a segment's hit from the key it returned with.
     fn of_hit(key: Option<GroupKey>) -> Self::By;
+
+    fn accepts(&self, _key: Self::By) -> bool {
+        true
+    }
 
     /// What the reads cost so far; `None` when nothing is read.
     fn report(&self) -> Option<DistinctReport>;
@@ -125,9 +137,12 @@ enum KeyColumn {
     Values(Column<u64>),
     /// A dictionary column: term ordinals, decoded through the dictionary.
     Terms(BytesColumn),
+    Ordinals(BytesColumn),
     /// A term column stored without ordinals: each value is read in full.
     #[cfg(feature = "plain_codec")]
     Plain(PlainValueReader),
+    #[cfg(feature = "plain_codec")]
+    PlainText(PlainValueReader, FxHashMap<Vec<u8>, u64>),
 }
 
 /// Fails with a schema error naming `field` unless it is a text, bytes, integer, float, bool or
@@ -156,8 +171,8 @@ pub(crate) fn check_key_field(schema: &Schema, field: Field) -> crate::Result<()
 
 /// A row's key from the value its document holds in the segment's key column.
 ///
-/// A numeric value is its stored bits. A term is hashed to 64 bits, once per ordinal for the
-/// segment, so equal terms of different segments make one key.
+/// A numeric value uses its stored bits. Text uses segment-local IDs. A bytes term is hashed
+/// once per dictionary ordinal so it can be compared across segments.
 pub(crate) struct GroupKeys {
     column: KeyColumn,
     /// The key of each term ordinal decoded so far.
@@ -203,10 +218,14 @@ impl GroupKeys {
                     let column = handle.open()?;
                     check_single_valued(name, column.get_cardinality())?;
                     match column {
-                        DynamicColumn::Str(column) => KeyColumn::Terms(BytesColumn::clone(&column)),
+                        DynamicColumn::Str(column) => {
+                            KeyColumn::Ordinals(BytesColumn::clone(&column))
+                        }
                         DynamicColumn::Bytes(column) => KeyColumn::Terms(column),
                         #[cfg(feature = "plain_codec")]
-                        DynamicColumn::PlainStr(column) => KeyColumn::Plain(column.reader()),
+                        DynamicColumn::PlainStr(column) => {
+                            KeyColumn::PlainText(column.reader(), FxHashMap::default())
+                        }
                         #[cfg(feature = "plain_codec")]
                         DynamicColumn::PlainBytes(column) => KeyColumn::Plain(column.reader()),
                         _ => unreachable!("a term column opens as bytes or str"),
@@ -231,12 +250,29 @@ impl GroupKeys {
         })
     }
 
+    pub(crate) fn resolve_text(&mut self, key: GroupKey, _doc: DocId) -> crate::Result<Vec<u8>> {
+        let ordinal = key.0.expect("distinct winners have a key");
+        let mut value = Vec::new();
+        let found = match &mut self.column {
+            KeyColumn::Ordinals(column) => column.ord_to_bytes(ordinal, &mut value)?,
+            #[cfg(feature = "plain_codec")]
+            KeyColumn::PlainText(reader, _) => reader.append_first_value(_doc, &mut value)?,
+            _ => unreachable!("a text key requires a text column"),
+        };
+        if !found {
+            return Err(DataCorruption::comment_only("missing distinct text key").into());
+        }
+        self.report.term_decodes += 1;
+        Ok(value)
+    }
+
     /// The key of the row of `doc`: the value its document holds.
     fn key(&mut self, doc: DocId) -> crate::Result<GroupKey> {
         self.report.key_reads += 1;
         Ok(match &mut self.column {
             KeyColumn::Absent => GroupKey(None),
             KeyColumn::Values(column) => GroupKey(column.first(doc)),
+            KeyColumn::Ordinals(column) => GroupKey(column.ords().first(doc)),
             KeyColumn::Terms(column) => match column.ords().first(doc) {
                 None => GroupKey(None),
                 Some(ordinal) => {
@@ -251,6 +287,19 @@ impl GroupKeys {
                     key
                 }
             },
+            #[cfg(feature = "plain_codec")]
+            KeyColumn::PlainText(reader, ids) => {
+                self.term.clear();
+                if !reader.append_first_value(doc, &mut self.term)? {
+                    GroupKey(None)
+                } else if let Some(&id) = ids.get(&self.term) {
+                    GroupKey(Some(id))
+                } else {
+                    let id = ids.len() as u64;
+                    ids.insert(self.term.clone(), id);
+                    GroupKey(Some(id))
+                }
+            }
             #[cfg(feature = "plain_codec")]
             KeyColumn::Plain(reader) => {
                 self.term.clear();
@@ -297,7 +346,7 @@ impl GroupKeys {
             decoded += 1;
         })?;
         if !found || decoded != unread.len() {
-            return Err(crate::error::DataCorruption::comment_only(
+            return Err(DataCorruption::comment_only(
                 "a key column's term ordinal is missing from its dictionary",
             )
             .into());
@@ -355,6 +404,10 @@ impl RowKeys for GroupKeys {
     #[inline]
     fn of_hit(key: Option<GroupKey>) -> ByGroup {
         ByGroup(key.expect("a distinct search's hits carry their keys"))
+    }
+
+    fn accepts(&self, ByGroup(GroupKey(key)): ByGroup) -> bool {
+        key.is_some()
     }
 
     fn report(&self) -> Option<DistinctReport> {
