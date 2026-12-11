@@ -40,6 +40,8 @@ pub enum VectorStage {
     Locate,
     /// Reading centroid rows for clusters whose centroid score is unknown.
     Centroid,
+    /// Reading rows' keys for a distinct search.
+    KeyRead,
     /// Result assembly.
     ResultAssembly,
 }
@@ -60,6 +62,7 @@ impl VectorStage {
             Self::ExactScore => Some(Cow::Borrowed("exact_score")),
             Self::Locate => Some(Cow::Borrowed("locate")),
             Self::Centroid => Some(Cow::Borrowed("centroid")),
+            Self::KeyRead => Some(Cow::Borrowed("key_read")),
             Self::ResultAssembly => Some(Cow::Borrowed("result_assembly")),
         }
     }
@@ -67,7 +70,7 @@ impl VectorStage {
 
 // --- Totals ---
 
-const FIXED_SLOTS: usize = 11;
+const FIXED_SLOTS: usize = 12;
 const STAGE_SLOTS: usize = FIXED_SLOTS + 2 * MAX_QUANTIZATION_LAYERS;
 
 /// Accounting slot of `stage`; layers past the schedule limit fold into `Other`.
@@ -92,6 +95,7 @@ fn slot(stage: VectorStage) -> usize {
         VectorStage::ResultAssembly => 8,
         VectorStage::Locate => 9,
         VectorStage::Centroid => 10,
+        VectorStage::KeyRead => 11,
         VectorStage::LayerScan(l) => layer(FIXED_SLOTS, l),
         VectorStage::Boundary(l) => layer(FIXED_SLOTS + MAX_QUANTIZATION_LAYERS, l),
     }
