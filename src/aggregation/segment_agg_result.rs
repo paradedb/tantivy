@@ -122,14 +122,19 @@ pub trait SegmentAggregationCollector: Debug {
     }
 
     /// Appends what each count below `parent_bucket_id` has collected so far: a filter's
-    /// documents followed by the counts of its sub-aggregations. Returns `false` when the
-    /// collector holds anything but filters, in which case `counts` is unspecified. See
-    /// [`crate::aggregation::SharedCounts`].
+    /// documents followed by the counts of its sub-aggregations. A parent bucket that is
+    /// `None`, or that this collector has not seen a document of, has collected nothing:
+    /// its counts are zero. Returns `false` when the collector holds anything but filters,
+    /// in which case `counts` is unspecified. See [`crate::aggregation::SharedCounts`].
     ///
     /// Sub-aggregations are fed through a buffer, so their counts can trail the documents
     /// submitted so far. They never exceed them.
     #[must_use]
-    fn collected_counts(&self, _parent_bucket_id: BucketId, _counts: &mut Vec<u64>) -> bool {
+    fn collected_counts(
+        &self,
+        _parent_bucket_id: Option<BucketId>,
+        _counts: &mut Vec<u64>,
+    ) -> bool {
         false
     }
 
@@ -221,7 +226,7 @@ impl SegmentAggregationCollector for GenericSegmentAggregationResultsCollector {
         Ok(())
     }
 
-    fn collected_counts(&self, parent_bucket_id: BucketId, counts: &mut Vec<u64>) -> bool {
+    fn collected_counts(&self, parent_bucket_id: Option<BucketId>, counts: &mut Vec<u64>) -> bool {
         self.aggs
             .iter()
             .all(|agg| agg.collected_counts(parent_bucket_id, counts))

@@ -79,16 +79,18 @@ impl<Backend: SubAggBuffer + Debug> BufferedSubAggs<Backend> {
 
     /// Check if we need to flush based on the number of documents cached.
     /// If so, flushes the cache to the provided aggregation collector.
+    /// Returns whether it flushed.
     pub fn check_flush_local(
         &mut self,
         agg_data: &mut AggregationsSegmentCtx,
-    ) -> crate::Result<()> {
-        if self.num_docs >= FLUSH_THRESHOLD {
-            self.buffer
-                .flush_local(&mut self.sub_agg_collector, agg_data)?;
-            self.num_docs = 0;
+    ) -> crate::Result<bool> {
+        if self.num_docs < FLUSH_THRESHOLD {
+            return Ok(false);
         }
-        Ok(())
+        self.buffer
+            .flush_local(&mut self.sub_agg_collector, agg_data)?;
+        self.num_docs = 0;
+        Ok(true)
     }
 
     /// Note: this _does_ flush the sub aggregations.

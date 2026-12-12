@@ -667,15 +667,13 @@ impl<B: SubAggBuffer> SegmentAggregationCollector for SegmentFilterCollector<B> 
         Ok(())
     }
 
-    fn collected_counts(&self, parent_bucket_id: BucketId, counts: &mut Vec<u64>) -> bool {
-        let Some(bucket) = self.parent_buckets.get(parent_bucket_id as usize) else {
-            return false;
-        };
-        counts.push(bucket.doc_count);
+    fn collected_counts(&self, parent_bucket_id: Option<BucketId>, counts: &mut Vec<u64>) -> bool {
+        let bucket = parent_bucket_id.and_then(|id| self.parent_buckets.get(id as usize));
+        counts.push(bucket.map_or(0, |bucket| bucket.doc_count));
         self.sub_aggregations.as_ref().is_none_or(|sub_aggs| {
             sub_aggs
                 .sub_agg_collector()
-                .collected_counts(bucket.bucket_id, counts)
+                .collected_counts(bucket.map(|bucket| bucket.bucket_id), counts)
         })
     }
 
@@ -1003,7 +1001,7 @@ mod tests {
 
     #[test]
     fn test_shared_counts_add_up_over_segments() -> crate::Result<()> {
-        let (result, mut totals) = search_with_shared_counts(json!({
+        let (result, totals) = search_with_shared_counts(json!({
             "all": { "filter": "*" },
             "electronics": {
                 "filter": "category:electronics",
@@ -1020,10 +1018,73 @@ mod tests {
                 "in_stock": { "doc_count": 3 }
             })
         );
-        // One total per filter, each the sum over both segments. Their order follows
-        // the request, a hash map.
-        totals.sort_unstable();
-        assert_eq!(totals, vec![2, 2, 3, 4]);
+        // One total per filter, each the sum over both segments, in name order:
+        // `all`, `electronics`, its `in_stock`, then the outer `in_stock`.
+        assert_eq!(totals, vec![4, 2, 2, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_shared_counts_report_an_empty_filter_as_zero() -> crate::Result<()> {
+        // The first segment holds one electronics document, so `clothing` and the
+        // filter under it are empty there. `all` still has to report that segment.
+        let (result, totals) = search_with_shared_counts(json!({
+            "all": { "filter": "*" },
+            "clothing": {
+                "filter": "category:clothing",
+                "aggs": { "out_of_stock": { "filter": "in_stock:false" } }
+            }
+        }))?;
+
+        assert_agg_results!(
+            &result,
+            json!({
+                "all": { "doc_count": 4 },
+                "clothing": { "doc_count": 1, "out_of_stock": { "doc_count": 1 } }
+            })
+        );
+        assert_eq!(totals, vec![4, 1, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_shared_counts_report_documents_collected_one_by_one() -> crate::Result<()> {
+        use crate::collector::{Collector, SegmentCollector};
+
+        #[derive(Default)]
+        struct Reports(std::sync::Mutex<Vec<u64>>);
+
+        impl crate::aggregation::SharedCounts for Reports {
+            fn add(&self, _count: usize, collected: u64) {
+                self.0.lock().unwrap().push(collected);
+            }
+        }
+
+        let mut schema_builder = Schema::builder();
+        let price = schema_builder.add_u64_field("price", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        for value in 0..5000u64 {
+            writer.add_document(doc!(price => value))?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+
+        let reports = std::sync::Arc::new(Reports::default());
+        let collector = AggregationCollector::from_aggs(
+            serde_json::from_value(json!({ "all": { "filter": "*" } }))?,
+            AggContextParams::new(Default::default(), index.tokenizers().clone())
+                .with_shared_counts(reports.clone()),
+        );
+        // A collector that takes scores beside this one feeds it a document at a time.
+        let mut segment_collector = collector.for_segment(0, searcher.segment_reader(0))?;
+        for doc in 0..5000 {
+            segment_collector.collect(doc, 1.0);
+        }
+        assert_eq!(*reports.0.lock().unwrap(), vec![2048, 2048]);
+        segment_collector.harvest()?;
+        assert_eq!(*reports.0.lock().unwrap(), vec![2048, 2048, 904]);
         Ok(())
     }
 
