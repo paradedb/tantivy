@@ -221,7 +221,7 @@ impl AggregationSegmentCollector {
         if !self
             .agg_collector
             .sub_agg_collector()
-            .collected_counts(0, &mut self.counts)
+            .collected_counts(Some(0), &mut self.counts)
         {
             return;
         }
@@ -249,7 +249,9 @@ impl SegmentCollector for AggregationSegmentCollector {
             .agg_collector
             .check_flush_local(&mut self.aggs_with_accessor)
         {
-            Ok(_) => {}
+            // The counts only see a document once it is flushed.
+            Ok(true) => self.report_counts(),
+            Ok(false) => {}
             Err(e) => {
                 self.error = Some(e);
             }
