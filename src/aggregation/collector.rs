@@ -62,8 +62,13 @@ impl DistributedAggregationCollector {
 fn supports_bitmap_collection(agg: &Aggregations) -> bool {
     let count_filter = super::bucket::FilterAggregation::new("*".to_string());
     agg.values().all(|agg| {
-        matches!(&agg.agg, super::agg_req::AggregationVariants::Filter(filter) if filter == &count_filter)
-            && agg.sub_aggregation.is_empty()
+        use super::agg_req::AggregationVariants;
+        let counts_every_document = match &agg.agg {
+            AggregationVariants::Filter(filter) => filter == &count_filter,
+            AggregationVariants::RowCount(_) => true,
+            _ => false,
+        };
+        counts_every_document && agg.sub_aggregation.is_empty()
     })
 }
 
@@ -160,9 +165,9 @@ pub struct AggregationSegmentCollector {
     agg_collector: LowCardBufferedSubAggs,
     error: Option<TantivyError>,
     supports_bitmap_collection: bool,
-    /// The counts of the request as of the last report to the shared totals, and room
-    /// for the next.
+    /// Each count of the request as of the last report to the shared totals.
     reported: Vec<u64>,
+    /// Scratch space for the counts of a report.
     counts: Vec<u64>,
     /// Documents collected since the last report.
     unreported_docs: usize,

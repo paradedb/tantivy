@@ -211,12 +211,12 @@ pub type DocVisibilityFilterFactory =
 /// [`AggContextParams::with_shared_counts`], and stops collecting once its totals have what
 /// it needs.
 ///
-/// A request made of filters has one count per filter: its documents. The counts are
-/// numbered from zero in the order of the filters' names, each filter followed by its
-/// sub-aggregations, which are numbered the same way. A request that holds anything else
-/// is not reported on at all. Reports are made every few blocks, or every few thousand
-/// documents when they are collected one by one, and at the end of a segment, so
-/// the totals can trail what was collected.
+/// A request made of filters and row counts has one count for each of them: its documents.
+/// The counts are numbered from zero in the order of the aggregations' names, each
+/// followed by its sub-aggregations, which are numbered the same way. A request that holds
+/// anything else is not reported on at all. Reports are made every few blocks, or every
+/// few thousand documents when they are collected one by one, and at the end of a
+/// segment, so the totals can trail what was collected.
 pub trait SharedCounts: Send + Sync {
     /// Adds `collected` to the total of the request's `count`th count.
     fn add(&self, count: usize, collected: u64);

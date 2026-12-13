@@ -973,6 +973,130 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_row_count_is_exact_up_to_its_limit() -> crate::Result<()> {
+        // Four documents in two segments. A count compared with its limit per segment
+        // would call the first two "eq".
+        let index = create_standard_test_index()?;
+        let searcher = index.reader()?.searcher();
+        let agg = json!({
+            "below": { "count": { "up_to": 2 } },
+            "one_over": { "count": { "up_to": 3 } },
+            "at": { "count": { "up_to": 4 } },
+            "above": { "count": { "up_to": 10 } }
+        });
+        let collector = create_collector(&index, serde_json::from_value(agg)?)?;
+        let result = searcher.search(&AllQuery, &collector)?;
+        assert_agg_results!(
+            &result,
+            json!({
+                "below": { "value": 2, "relation": "gte" },
+                "one_over": { "value": 3, "relation": "gte" },
+                "at": { "value": 4, "relation": "eq" },
+                "above": { "value": 4, "relation": "eq" }
+            })
+        );
+
+        let written = serde_json::to_value(&result)?;
+        let read_back: AggregationResults = serde_json::from_value(written.clone())?;
+        assert_eq!(serde_json::to_value(&read_back)?, written);
+        Ok(())
+    }
+
+    #[test]
+    fn test_row_count_of_no_documents_is_an_exact_zero() -> crate::Result<()> {
+        let index = create_standard_test_index()?;
+        let category = index.schema().get_field("category").unwrap();
+        let no_match = TermQuery::new(
+            Term::from_field_text(category, "furniture"),
+            IndexRecordOption::Basic,
+        );
+        let agg = json!({ "n": { "count": { "up_to": 10 } } });
+        let collector = create_collector(&index, serde_json::from_value(agg)?)?;
+        let result = index.reader()?.searcher().search(&no_match, &collector)?;
+        assert_agg_results!(&result, json!({ "n": { "value": 0, "relation": "eq" } }));
+        Ok(())
+    }
+
+    #[test]
+    fn test_row_count_under_a_bucket_counts_the_bucket() -> crate::Result<()> {
+        let index = create_standard_test_index()?;
+        let agg = json!({
+            "electronics": {
+                "filter": "category:electronics",
+                "aggs": { "n": { "count": { "up_to": 1 } } }
+            }
+        });
+        let collector = create_collector(&index, serde_json::from_value(agg)?)?;
+        let result = index.reader()?.searcher().search(&AllQuery, &collector)?;
+        assert_agg_results!(
+            &result,
+            json!({ "electronics": { "doc_count": 2, "n": { "value": 1, "relation": "gte" } } })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_row_count_rejects_what_it_cannot_honor() -> crate::Result<()> {
+        for (count, reason) in [
+            (json!({}), "`count` needs `up_to`"),
+            (json!({ "up_to": 0 }), "at least 1, not 0"),
+            (json!({ "up_to": -1 }), "at least 1, not -1"),
+            (json!({ "up_to": 1.5 }), "at least 1, not 1.5"),
+            (json!({ "up_to": "many" }), "at least 1, not \"many\""),
+            (
+                json!({ "up_to": 10, "field": "price" }),
+                "does not take \"field\"",
+            ),
+        ] {
+            let error = serde_json::from_value::<Aggregations>(json!({ "n": { "count": count } }))
+                .unwrap_err();
+            assert!(error.to_string().contains(reason), "{count}: {error}");
+        }
+
+        let with_sub_aggregation = serde_json::from_value::<Aggregations>(json!({
+            "n": { "count": { "up_to": 10 }, "aggs": { "avg": { "avg": { "field": "price" } } } }
+        }));
+        assert!(with_sub_aggregation.is_err());
+
+        // Buckets are trimmed before a count has a value to order them by.
+        for terms in [
+            json!({ "terms": { "field": "category", "order": { "n": "desc" } } }),
+            json!({ "multi_terms": {
+                "terms": [{ "field": "category" }, { "field": "brand" }],
+                "order": { "n": "asc" }
+            } }),
+        ] {
+            let mut ordered_by_count = terms.clone();
+            ordered_by_count["aggs"] = json!({ "n": { "count": { "up_to": 10 } } });
+            let error = serde_json::from_value::<Aggregations>(json!({ "t": ordered_by_count }))
+                .unwrap_err();
+            assert!(error.to_string().contains("order by `_count`"), "{error}");
+
+            let mut ordered_by_avg = terms;
+            ordered_by_avg["aggs"] = json!({ "n": { "avg": { "field": "price" } } });
+            assert!(serde_json::from_value::<Aggregations>(json!({ "t": ordered_by_avg })).is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_shared_counts_cover_a_row_count() -> crate::Result<()> {
+        let (result, totals) = search_with_shared_counts(json!({
+            "capped": { "count": { "up_to": 2 } },
+            "electronics": { "filter": "category:electronics" }
+        }))?;
+        assert_agg_results!(
+            &result,
+            json!({
+                "capped": { "value": 2, "relation": "gte" },
+                "electronics": { "doc_count": 2 }
+            })
+        );
+        assert_eq!(totals, vec![4, 2]);
+        Ok(())
+    }
+
     #[derive(Default)]
     struct Totals(std::sync::Mutex<Vec<u64>>);
 

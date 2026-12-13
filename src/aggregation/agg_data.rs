@@ -14,10 +14,10 @@ use crate::aggregation::agg_req::{Aggregation, AggregationVariants, Aggregations
 use crate::aggregation::bucket::{
     build_segment_filter_collector, build_segment_histogram_collector,
     build_segment_multi_terms_collector, build_segment_range_collector, CompositeAggReqData,
-    CompositeAggregation, CompositeSourceAccessors, FilterAggReqData, HistogramAggReqData,
-    IncludeExcludeParam, MissingTermAggReqData, MultiTermsAggReqData, MultiTermsAggregation,
-    MultiTermsFieldAccessor, MultiTermsMissingAccessor, OrderTarget, RangeAggReqData,
-    TermMissingAgg, TermsAggReqData, TermsAggregation, TermsAggregationInternal,
+    CompositeAggregation, CompositeSourceAccessors, FilterAggReqData, FilterAggregation,
+    HistogramAggReqData, IncludeExcludeParam, MissingTermAggReqData, MultiTermsAggReqData,
+    MultiTermsAggregation, MultiTermsFieldAccessor, MultiTermsMissingAccessor, OrderTarget,
+    RangeAggReqData, TermMissingAgg, TermsAggReqData, TermsAggregation, TermsAggregationInternal,
 };
 use crate::aggregation::metric::{
     build_segment_stats_collector, AverageAggregation, CardinalityAggReqData,
@@ -624,27 +624,54 @@ fn build_nodes(
             multi_terms_req,
             is_top_level,
         ),
-        AggregationVariants::Filter(filter_req) => {
-            // Build the query and evaluator upfront
-            let schema = reader.schema();
-            let tokenizers = &context.tokenizers;
-            let query = filter_req.parse_query(schema, tokenizers)?;
-            let evaluator = crate::aggregation::bucket::DocumentQueryEvaluator::new(
-                query,
-                schema.clone(),
+        AggregationVariants::Filter(filter_req) => build_filter_node(
+            agg_name,
+            filter_req,
+            req,
+            reader,
+            segment_ordinal,
+            context,
+            is_top_level,
+        ),
+        AggregationVariants::RowCount(_) => {
+            let every_document = FilterAggregation::new("*".to_string());
+            build_filter_node(
+                agg_name,
+                &every_document,
+                req,
                 reader,
-            )?;
-
-            let node_data = AggNodeData::Filter(Box::new(FilterAggReqData {
-                name: agg_name.to_string(),
-                segment_reader: reader.clone(),
-                evaluator,
+                segment_ordinal,
+                context,
                 is_top_level,
-            }));
-            let children = build_children(&req.sub_aggregation, reader, segment_ordinal, context)?;
-            Ok(vec![AggNode::new(node_data, children)])
+            )
         }
     }
+}
+
+fn build_filter_node(
+    agg_name: &str,
+    filter_req: &FilterAggregation,
+    req: &Aggregation,
+    reader: &SegmentReader,
+    segment_ordinal: SegmentOrdinal,
+    context: &AggContextParams,
+    is_top_level: bool,
+) -> crate::Result<Vec<AggNode>> {
+    // Build the query and evaluator upfront
+    let schema = reader.schema();
+    let tokenizers = &context.tokenizers;
+    let query = filter_req.parse_query(schema, tokenizers)?;
+    let evaluator =
+        crate::aggregation::bucket::DocumentQueryEvaluator::new(query, schema.clone(), reader)?;
+
+    let node_data = AggNodeData::Filter(Box::new(FilterAggReqData {
+        name: agg_name.to_string(),
+        segment_reader: reader.clone(),
+        evaluator,
+        is_top_level,
+    }));
+    let children = build_children(&req.sub_aggregation, reader, segment_ordinal, context)?;
+    Ok(vec![AggNode::new(node_data, children)])
 }
 
 fn build_composite_node(
