@@ -19,7 +19,7 @@ use std::ops::Range;
 
 use common::BitSet;
 
-use self::bound::{Candidate, PruningBound, TopK};
+use self::bound::{ByRow, Candidate, PruningBound, TopK};
 use self::columns::{Columns, QuantizedCandidates};
 use self::estimate::{combine_initial, combine_refine, CombineCtx};
 use self::exact::ExactScorer;
@@ -49,6 +49,7 @@ use crate::vector::storage::quantized::{
 };
 use crate::vector::storage::reader::VectorIndexReader;
 use crate::vector::telemetry::enter_vector_stage;
+use crate::vector::write::RowAddress;
 use crate::vector::{BlockAddress, VectorElement, VectorFilterStrategy, VectorStage};
 use crate::{DocId, Result, SegmentOrdinal, SegmentReader};
 
@@ -580,7 +581,7 @@ impl<'a> QuantizedState<'a> {
             Some(kth) => self.candidates.recheck(
                 b,
                 Threshold(crate::vector::search::interval::LowerEndpoint(kth)),
-                |row| bound.counts(segment_ord, row, kth),
+                |row| bound.counts(row_address(segment_ord, row), ByRow, kth),
             ),
             None => 0,
         }
@@ -624,7 +625,8 @@ impl<'a> QuantizedState<'a> {
         }
         let kth = bound.shared_threshold();
         let segment_ord = self.segment_ord;
-        let counted = |row| kth.is_some_and(|kth| bound.counts(segment_ord, row, kth));
+        let counted =
+            |row| kth.is_some_and(|kth| bound.counts(row_address(segment_ord, row), ByRow, kth));
         self.candidates.band(
             kth.map(|score| Threshold(crate::vector::search::interval::LowerEndpoint(score))),
             |row| {
@@ -643,6 +645,15 @@ impl<'a> QuantizedState<'a> {
             .trace
             .boundary_rows
             .push(self.candidates.row_addresses());
+    }
+}
+
+/// The address of `row` in segment `segment_ord`.
+#[inline]
+fn row_address(segment_ord: SegmentOrdinal, row: BlockAddress) -> RowAddress {
+    RowAddress {
+        segment_ord,
+        block_address: row,
     }
 }
 

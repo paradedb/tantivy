@@ -7,7 +7,7 @@ use crate::collector::sort_key::{Comparator, NaturalComparator};
 use crate::collector::{SegmentSortKeyComputer, TopNComputer};
 use crate::vector::search::cluster_source::ClusterRows;
 use crate::vector::search::prepared::VectorQuery;
-use crate::vector::search::scan::bound::{Candidate, PruningBound};
+use crate::vector::search::scan::bound::{ByRow, Candidate, PruningBound};
 use crate::vector::search::scan::heap::{tie_break_key, TieBreakHeap, TieBreakHits};
 use crate::vector::search::scan::histogram::Fold;
 use crate::vector::storage::quantized::ReadScratch;
@@ -300,7 +300,7 @@ where
         }
         // Rows that cannot enter the top k skip the tie-break and the doc id lookup. A row the
         // shared threshold counts is kept, even when it scores below that threshold.
-        if bound.excludes_exact(address, score)
+        if bound.excludes_exact(address, ByRow, score)
             || self
                 .topn
                 .threshold
