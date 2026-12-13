@@ -364,10 +364,12 @@ pub(crate) fn empty_from_req(req: &Aggregation) -> IntermediateAggregationResult
         Cardinality(_) => IntermediateAggregationResult::Metric(
             IntermediateMetricResult::Cardinality(CardinalityCollector::default()),
         ),
-        Filter(_) => IntermediateAggregationResult::Bucket(IntermediateBucketResult::Filter {
-            doc_count: 0,
-            sub_aggregations: IntermediateAggregationResults::default(),
-        }),
+        Filter(_) | RowCount(_) => {
+            IntermediateAggregationResult::Bucket(IntermediateBucketResult::Filter {
+                doc_count: 0,
+                sub_aggregations: IntermediateAggregationResults::default(),
+            })
+        }
         Composite(_) => {
             IntermediateAggregationResult::Bucket(IntermediateBucketResult::Composite {
                 buckets: IntermediateCompositeBucketResult::default(),
@@ -397,11 +399,20 @@ impl IntermediateAggregationResult {
         req: &Aggregation,
         limits: &mut AggregationLimitsGuard,
     ) -> crate::Result<AggregationResult> {
-        let res = match self {
-            IntermediateAggregationResult::Bucket(bucket) => {
+        let res = match (self, &req.agg) {
+            // Collected as a filter over every document. Segments and partial results add
+            // their counts up before the sum is compared with the limit.
+            (
+                IntermediateAggregationResult::Bucket(IntermediateBucketResult::Filter {
+                    doc_count,
+                    ..
+                }),
+                AggregationVariants::RowCount(count),
+            ) => AggregationResult::MetricResult(MetricResult::RowCount(count.result(doc_count))),
+            (IntermediateAggregationResult::Bucket(bucket), _) => {
                 AggregationResult::BucketResult(bucket.into_final_bucket_result(req, limits)?)
             }
-            IntermediateAggregationResult::Metric(metric) => {
+            (IntermediateAggregationResult::Metric(metric), _) => {
                 AggregationResult::MetricResult(metric.into_final_metric_result(req))
             }
         };

@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use super::bucket::GetDocCount;
 use super::intermediate_agg_result::CompositeIntermediateKey;
 use super::metric::{
-    ExtendedStats, PercentilesMetricResult, SingleMetricResult, Stats, TopHitsMetricResult,
+    ExtendedStats, PercentilesMetricResult, RowCountResult, SingleMetricResult, Stats,
+    TopHitsMetricResult,
 };
 use super::{AggregationError, Key};
 use crate::aggregation::bucket::AfterKey;
@@ -83,6 +84,9 @@ impl AggregationResult {
 #[serde(untagged)]
 /// MetricResult
 pub enum MetricResult {
+    /// Row count result. Placed first: read back from JSON, the single-value results
+    /// below would accept one and drop its `relation`.
+    RowCount(RowCountResult),
     /// Average metric result.
     Average(SingleMetricResult),
     /// Count metric result.
@@ -108,6 +112,7 @@ pub enum MetricResult {
 impl MetricResult {
     fn get_value(&self, agg_property: &str) -> crate::Result<Option<f64>> {
         match self {
+            MetricResult::RowCount(count) => Ok(Some(count.value as f64)),
             MetricResult::Average(avg) => Ok(avg.value),
             MetricResult::Count(count) => Ok(count.value),
             MetricResult::Max(max) => Ok(max.value),
