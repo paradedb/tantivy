@@ -57,10 +57,10 @@ pub struct JsonObjectOptions {
     // Store all field as fast fields with an optional tokenizer for text.
     #[serde(default)]
     #[serde(with = "super::text_options::fast_field_text_options_serde")]
-    pub(crate) fast: Option<FastFieldTextOptions>,
+    fast: Option<FastFieldTextOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(with = "super::text_options::fast_field_text_options_serde")]
-    pub(crate) fast_inferred_strings: Option<FastFieldTextOptions>,
+    fast_inferred_strings: Option<FastFieldTextOptions>,
     /// tantivy will generate paths to the different nodes of the json object
     /// both in:
     /// - the inverted index (for the terms)
@@ -218,6 +218,10 @@ impl JsonObjectOptions {
             codec: StrColumnCodec::Dictionary,
         });
         self
+    }
+
+    pub(crate) fn has_inferred_string_fast_field(&self) -> bool {
+        self.fast_inferred_strings.is_some()
     }
 
     pub(crate) fn inferred_fast_field_tokenizer_name(&self) -> Option<&str> {

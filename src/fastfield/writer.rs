@@ -621,7 +621,7 @@ impl JsonDynamicFastFields {
         options: &JsonObjectOptions,
         tokenizer_manager: &TokenizerManager,
     ) -> crate::Result<Option<Self>> {
-        let inferred_strings_fast = options.fast_inferred_strings.is_some();
+        let inferred_strings_fast = options.has_inferred_string_fast_field();
         let mapping = options.get_dynamic_mapping();
         if mapping.is_none() && !inferred_strings_fast {
             return Ok(None);
@@ -640,7 +640,7 @@ impl JsonDynamicFastFields {
             .collect::<crate::Result<Vec<_>>>()?;
         Ok(Some(JsonDynamicFastFields {
             mapping,
-            all_leaves_fast: options.fast.is_some(),
+            all_leaves_fast: options.is_fast_for_all_paths(),
             inferred_strings_fast,
             analyzers,
             trie: JsonPathTrie::new(),
