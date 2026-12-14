@@ -678,6 +678,7 @@ impl<'a, G: RowKeys> QuantizedState<'a, G> {
                 );
                 layer > 0 && counted(row, by)
             },
+            |by| keys.accepts(by),
         );
         report.layers[layer].survivors = self.candidates.len();
         #[cfg(test)]

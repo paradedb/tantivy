@@ -11,7 +11,7 @@ use rustc_hash::FxHashMap;
 use crate::collector::sort_key::Comparator;
 use crate::collector::SegmentSortKeyComputer;
 use crate::error::DataCorruption;
-use crate::schema::{Field, FieldType, Schema};
+use crate::schema::{Field, FieldType, Schema, StrColumnCodec};
 use crate::vector::search::scan::bound::{ByGroup, ByRow, GroupKey, Unique};
 use crate::vector::search::scan::heap::{BestPerKey, ResultHeap, TieBreakHeap};
 use crate::vector::telemetry::enter_vector_stage;
@@ -36,10 +36,12 @@ pub(crate) struct DistinctKey {
 }
 
 impl DistinctKey {
+    /// Dictionary-encoded text keys use segment-local ordinals until the global merge.
     pub(crate) fn uses_local_keys(self, schema: &Schema) -> bool {
         matches!(
             schema.get_field_entry(self.field).field_type(),
-            FieldType::Str(_)
+            FieldType::Str(options)
+                if options.get_fast_field_codec() == Some(StrColumnCodec::Dictionary)
         )
     }
 }
@@ -81,6 +83,7 @@ pub(crate) trait RowKeys {
     /// The identity of a segment's hit from the key it returned with.
     fn of_hit(key: Option<GroupKey>) -> Self::By;
 
+    /// Whether this key may enter the result heap or contribute to pruning.
     fn accepts(&self, _key: Self::By) -> bool {
         true
     }
@@ -145,12 +148,11 @@ enum KeyColumn {
     Values(Column<u64>),
     /// A dictionary column: term ordinals, decoded through the dictionary.
     Terms(BytesColumn),
+    /// Text whose dictionary ordinals can be used directly within the segment.
     Ordinals(BytesColumn),
     /// A term column stored without ordinals: each value is read in full.
     #[cfg(feature = "plain_codec")]
     Plain(PlainValueReader),
-    #[cfg(feature = "plain_codec")]
-    PlainText(PlainValueReader, FxHashMap<Vec<u8>, u64>),
 }
 
 /// Fails with a schema error naming `field` unless it is a text, bytes, integer, float, bool or
@@ -227,14 +229,13 @@ impl GroupKeys {
                     let column = handle.open()?;
                     check_single_valued(name, column.get_cardinality())?;
                     match column {
-                        DynamicColumn::Str(column) => {
-                            KeyColumn::Ordinals(BytesColumn::clone(&column))
+                        DynamicColumn::Str(column) if key.uses_local_keys(schema) => {
+                            KeyColumn::Ordinals(column.into())
                         }
+                        DynamicColumn::Str(column) => KeyColumn::Terms(column.into()),
                         DynamicColumn::Bytes(column) => KeyColumn::Terms(column),
                         #[cfg(feature = "plain_codec")]
-                        DynamicColumn::PlainStr(column) => {
-                            KeyColumn::PlainText(column.reader(), FxHashMap::default())
-                        }
+                        DynamicColumn::PlainStr(column) => KeyColumn::Plain(column.reader()),
                         #[cfg(feature = "plain_codec")]
                         DynamicColumn::PlainBytes(column) => KeyColumn::Plain(column.reader()),
                         _ => unreachable!("a term column opens as bytes or str"),
@@ -260,28 +261,6 @@ impl GroupKeys {
         })
     }
 
-    pub(crate) fn resolve_text(
-        &mut self,
-        key: GroupKey,
-        _doc: DocId,
-    ) -> crate::Result<Option<Vec<u8>>> {
-        let Some(ordinal) = key.0 else {
-            return Ok(None);
-        };
-        let mut value = Vec::new();
-        let found = match &mut self.column {
-            KeyColumn::Ordinals(column) => column.ord_to_bytes(ordinal, &mut value)?,
-            #[cfg(feature = "plain_codec")]
-            KeyColumn::PlainText(reader, _) => reader.append_first_value(_doc, &mut value)?,
-            _ => unreachable!("a text key requires a text column"),
-        };
-        if !found {
-            return Err(DataCorruption::comment_only("missing distinct text key").into());
-        }
-        self.report.term_decodes += 1;
-        Ok(Some(value))
-    }
-
     /// The key of the row of `doc`: the value its document holds.
     fn key(&mut self, doc: DocId) -> crate::Result<GroupKey> {
         self.report.key_reads += 1;
@@ -303,19 +282,6 @@ impl GroupKeys {
                     key
                 }
             },
-            #[cfg(feature = "plain_codec")]
-            KeyColumn::PlainText(reader, ids) => {
-                self.term.clear();
-                if !reader.append_first_value(doc, &mut self.term)? {
-                    GroupKey(None)
-                } else if let Some(&id) = ids.get(&self.term) {
-                    GroupKey(Some(id))
-                } else {
-                    let id = ids.len() as u64;
-                    ids.insert(self.term.clone(), id);
-                    GroupKey(Some(id))
-                }
-            }
             #[cfg(feature = "plain_codec")]
             KeyColumn::Plain(reader) => {
                 self.term.clear();

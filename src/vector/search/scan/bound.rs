@@ -475,7 +475,6 @@ impl<U: Unique> TopK<U> {
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct PruningBound<U: Unique = ByRow> {
     top: TopK<U>,
-    local_keys: bool,
     shared_topk_threshold: Arc<dyn SharedThreshold<Score>>,
     /// Highest threshold offered to `shared_topk_threshold`.
     last_published: f32,
@@ -488,16 +487,10 @@ impl<U: Unique> PruningBound<U> {
     pub(crate) fn new(k: usize, shared_topk_threshold: Arc<dyn SharedThreshold<Score>>) -> Self {
         Self {
             top: TopK::new(k),
-            local_keys: false,
             shared_topk_threshold,
             last_published: f32::NEG_INFINITY,
             publishes: 0,
         }
-    }
-
-    pub(crate) fn with_local_keys(mut self, local_keys: bool) -> Self {
-        self.local_keys = local_keys;
-        self
     }
 
     /// Seeds from the collector's exact top-k (partial fill when prior segments returned fewer than
@@ -514,19 +507,10 @@ impl<U: Unique> PruningBound<U> {
 
     /// Finite score currently in the shared slot, if any.
     pub(crate) fn shared_threshold(&self) -> Option<f32> {
-        let shared = self
-            .shared_topk_threshold
+        self.shared_topk_threshold
             .load()
             .map(|(score, _)| score)
-            .filter(|score| score.is_finite());
-        if self.local_keys {
-            shared
-                .into_iter()
-                .chain(self.top.kth_lower())
-                .reduce(f32::max)
-        } else {
-            shared
-        }
+            .filter(|score| score.is_finite())
     }
 
     /// Whether the slot the row at `address` competes for under `by` stores that row at or above
@@ -599,9 +583,6 @@ impl<U: Unique> PruningBound<U> {
 
     /// Offers the local k-th to the shared slot when it is finite and above the last offer.
     fn publish(&mut self) {
-        if self.local_keys {
-            return;
-        }
         let Some(kth) = self.top.kth_lower() else {
             return;
         };

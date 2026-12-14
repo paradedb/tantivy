@@ -356,12 +356,7 @@ impl<T: VectorElement> SegmentSearcher<T> {
             #[cfg(test)]
             admission_pruning_disabled: self.admission_pruning_disabled,
         };
-        let local_keys = self
-            .distinct
-            .as_ref()
-            .is_some_and(|(key, _)| key.uses_local_keys(self.segment.reader.schema()));
-        let mut bound = PruningBound::new(top_n, Arc::clone(&self.shared_topk_threshold))
-            .with_local_keys(local_keys);
+        let mut bound = PruningBound::new(top_n, Arc::clone(&self.shared_topk_threshold));
         if let Some(seed) = seed {
             bound.seed(&seed.lock().unwrap());
         }
