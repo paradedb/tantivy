@@ -276,9 +276,9 @@ pub(crate) fn build_segment_agg_collector(
 }
 
 /// The aggregations of a request by name. The request is a hash map, and
-/// [`super::SharedCounts`] numbers the counts of a request in the order its collectors are
-/// built, so that order has to be one a caller can know.
-fn in_name_order(aggs: &Aggregations) -> Vec<(&String, &Aggregation)> {
+/// [`super::CountProgress`] numbers the counts of a request in the order its collectors are
+/// built, so that order has to be the same for every segment.
+pub(super) fn in_name_order(aggs: &Aggregations) -> Vec<(&String, &Aggregation)> {
     let mut named: Vec<_> = aggs.iter().collect();
     named.sort_unstable_by_key(|(name, _)| *name);
     named

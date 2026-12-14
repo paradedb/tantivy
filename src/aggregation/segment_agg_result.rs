@@ -125,7 +125,7 @@ pub trait SegmentAggregationCollector: Debug {
     /// documents followed by the counts of its sub-aggregations. A parent bucket that is
     /// `None`, or that this collector has not seen a document of, has collected nothing:
     /// its counts are zero. Returns `false` when the collector holds anything but filters,
-    /// in which case `counts` is unspecified. See [`crate::aggregation::SharedCounts`].
+    /// in which case `counts` is unspecified. See [`crate::aggregation::CountProgress`].
     ///
     /// Sub-aggregations are fed through a buffer, so their counts can trail the documents
     /// submitted so far. They never exceed them.
