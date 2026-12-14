@@ -7,8 +7,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 ///
 /// Counting past the limit is of no use to a caller that only shows "1000+ results". The
 /// count is collected like a [`crate::aggregation::bucket::FilterAggregation`] that matches
-/// every document, so it is reported to [`crate::aggregation::SharedCounts`], and a caller
-/// can stop collecting once it has one document more than the limit.
+/// every document, so it is reported to [`crate::aggregation::CountProgress`], and a caller
+/// can stop collecting once the count is above the limit.
 /// See [`RowCountResult`] for the return value.
 ///
 /// # JSON Format
@@ -48,12 +48,6 @@ impl<'de> Deserialize<'de> for RowCountAggregation {
 }
 
 impl RowCountAggregation {
-    /// How many documents have to be counted before the result can only be
-    /// [`RowCountRelation::Gte`].
-    pub fn documents_needed(&self) -> u64 {
-        self.up_to.get().saturating_add(1)
-    }
-
     /// The result for `doc_count` counted documents. A caller that stopped early has
     /// counted more than the limit, and one that did not has counted them all.
     pub fn result(&self, doc_count: u64) -> RowCountResult {

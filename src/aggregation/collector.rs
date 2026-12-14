@@ -1,8 +1,10 @@
+use std::sync::Arc;
+
 use super::agg_req::Aggregations;
 use super::agg_result::AggregationResults;
 use super::buffered_sub_aggs::LowCardBufferedSubAggs;
 use super::intermediate_agg_result::IntermediateAggregationResults;
-use super::AggContextParams;
+use super::{AggContextParams, CountProgress};
 // group buffering strategy is chosen explicitly by callers; no need to hash-group on the fly.
 use crate::aggregation::agg_data::{
     build_aggregations_data_from_req, build_segment_agg_collectors,
@@ -32,7 +34,14 @@ impl AggregationCollector {
     /// Aggregation fails when the limits in `AggregationLimits` is exceeded. (memory limit and
     /// bucket limit)
     pub fn from_aggs(agg: Aggregations, context: AggContextParams) -> Self {
+        let context = context.tracking_counts_of(&agg);
         Self { agg, context }
+    }
+
+    /// What the row counts of the request have collected. `None` for a request the
+    /// collector does not track, see [`CountProgress`].
+    pub fn count_progress(&self) -> Option<&Arc<CountProgress>> {
+        self.context.count_progress.as_ref()
     }
 }
 
@@ -55,7 +64,14 @@ impl DistributedAggregationCollector {
     /// Aggregation fails when the limits in `AggregationLimits` is exceeded. (memory limit and
     /// bucket limit)
     pub fn from_aggs(agg: Aggregations, context: AggContextParams) -> Self {
+        let context = context.tracking_counts_of(&agg);
         Self { agg, context }
+    }
+
+    /// What the row counts of the request have collected. `None` for a request the
+    /// collector does not track, see [`CountProgress`].
+    pub fn count_progress(&self) -> Option<&Arc<CountProgress>> {
+        self.context.count_progress.as_ref()
     }
 }
 
@@ -156,7 +172,7 @@ fn merge_fruits(
 }
 
 /// Documents an [`AggregationSegmentCollector`] collects between two reports to
-/// [`super::SharedCounts`].
+/// [`super::CountProgress`].
 const REPORT_COUNTS_EVERY: usize = 1024;
 
 /// `AggregationSegmentCollector` does the aggregation collection on a segment.
@@ -165,11 +181,10 @@ pub struct AggregationSegmentCollector {
     agg_collector: LowCardBufferedSubAggs,
     error: Option<TantivyError>,
     supports_bitmap_collection: bool,
-    /// Each count of the request as of the last report to the shared totals.
+    /// Each count of the request as of the last report to the count progress.
     reported: Vec<u64>,
     /// Scratch space for the counts of a report.
     counts: Vec<u64>,
-    /// Documents collected since the last report.
     unreported_docs: usize,
 }
 
@@ -216,9 +231,9 @@ impl AggregationSegmentCollector {
 
 impl AggregationSegmentCollector {
     /// Adds what the counts of the request have collected since the last report to the
-    /// shared totals, if the caller attached any.
+    /// count progress, if the request has one.
     fn report_counts(&mut self) {
-        let Some(shared_counts) = &self.aggs_with_accessor.context.shared_counts else {
+        let Some(count_progress) = &self.aggs_with_accessor.context.count_progress else {
             return;
         };
         self.unreported_docs = 0;
@@ -234,7 +249,7 @@ impl AggregationSegmentCollector {
         for (count, (collected, reported)) in self.counts.iter().zip(&mut self.reported).enumerate()
         {
             if collected > reported {
-                shared_counts.add(count, collected - *reported);
+                count_progress.add(count, collected - *reported);
                 *reported = *collected;
             }
         }

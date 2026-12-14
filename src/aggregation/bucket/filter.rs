@@ -720,7 +720,7 @@ mod tests {
     use super::*;
     use crate::aggregation::agg_req::Aggregations;
     use crate::aggregation::agg_result::AggregationResults;
-    use crate::aggregation::{AggContextParams, AggregationCollector};
+    use crate::aggregation::{AggContextParams, AggregationCollector, CountProgress};
     use crate::query::{AllQuery, TermQuery};
     use crate::schema::{IndexRecordOption, Schema, Term, FAST, INDEXED, TEXT};
     use crate::{doc, Index, IndexWriter};
@@ -1081,8 +1081,8 @@ mod tests {
     }
 
     #[test]
-    fn test_shared_counts_cover_a_row_count() -> crate::Result<()> {
-        let (result, totals) = search_with_shared_counts(json!({
+    fn test_count_progress_cover_a_row_count() -> crate::Result<()> {
+        let (result, totals) = search_with_count_progress(json!({
             "capped": { "count": { "up_to": 2 } },
             "electronics": { "filter": "category:electronics" }
         }))?;
@@ -1097,41 +1097,43 @@ mod tests {
         Ok(())
     }
 
-    #[derive(Default)]
-    struct Totals(std::sync::Mutex<Vec<u64>>);
-
-    impl crate::aggregation::SharedCounts for Totals {
-        fn add(&self, count: usize, collected: u64) {
-            let mut totals = self.0.lock().unwrap();
-            if totals.len() <= count {
-                totals.resize(count + 1, 0);
-            }
-            totals[count] += collected;
-        }
+    #[test]
+    fn test_count_progress_is_reached_once_every_row_count_is_above_its_limit() {
+        let progress =
+            |request: Value| CountProgress::of(&serde_json::from_value(request).unwrap()).unwrap();
+        // A filter has no limit: its count under it has.
+        let both = progress(json!({
+            "a": { "count": { "up_to": 2 } },
+            "b": { "filter": "*", "aggs": { "n": { "count": { "up_to": 4 } } } }
+        }));
+        both.add(0, 3);
+        both.add(1, 5);
+        both.add(2, 4);
+        assert!(!both.all_reached());
+        both.add(2, 1);
+        assert!(both.all_reached());
     }
 
-    fn search_with_shared_counts(agg: Value) -> crate::Result<(AggregationResults, Vec<u64>)> {
+    fn search_with_count_progress(agg: Value) -> crate::Result<(AggregationResults, Vec<u64>)> {
         let index = create_standard_test_index()?;
-        let totals = std::sync::Arc::new(Totals::default());
         let collector = AggregationCollector::from_aggs(
             serde_json::from_value(agg)?,
-            AggContextParams::new(Default::default(), index.tokenizers().clone())
-                .with_shared_counts(totals.clone()),
+            AggContextParams::new(Default::default(), index.tokenizers().clone()),
         );
         let result = index.reader()?.searcher().search(&AllQuery, &collector)?;
-        let totals = totals.0.lock().unwrap().clone();
-        Ok((result, totals))
+        Ok((result, collector.count_progress().unwrap().collected()))
     }
 
     #[test]
-    fn test_shared_counts_add_up_over_segments() -> crate::Result<()> {
-        let (result, totals) = search_with_shared_counts(json!({
+    fn test_count_progress_add_up_over_segments() -> crate::Result<()> {
+        let (result, totals) = search_with_count_progress(json!({
             "all": { "filter": "*" },
             "electronics": {
                 "filter": "category:electronics",
                 "aggs": { "in_stock": { "filter": "in_stock:true" } }
             },
-            "in_stock": { "filter": "in_stock:true" }
+            "in_stock": { "filter": "in_stock:true" },
+            "rows": { "count": { "up_to": 10 } }
         }))?;
 
         assert_agg_results!(
@@ -1139,24 +1141,25 @@ mod tests {
             json!({
                 "all": { "doc_count": 4 },
                 "electronics": { "doc_count": 2, "in_stock": { "doc_count": 2 } },
-                "in_stock": { "doc_count": 3 }
+                "in_stock": { "doc_count": 3 },
+                "rows": { "value": 4, "relation": "eq" }
             })
         );
-        // One total per filter, each the sum over both segments, in name order:
-        // `all`, `electronics`, its `in_stock`, then the outer `in_stock`.
-        assert_eq!(totals, vec![4, 2, 2, 3]);
+        // One total per filter and row count, each the sum over both segments, in name
+        // order: `all`, `electronics`, its `in_stock`, the outer `in_stock`, then `rows`.
+        assert_eq!(totals, vec![4, 2, 2, 3, 4]);
         Ok(())
     }
 
     #[test]
-    fn test_shared_counts_report_an_empty_filter_as_zero() -> crate::Result<()> {
+    fn test_count_progress_report_an_empty_filter_as_zero() -> crate::Result<()> {
         // The first segment holds one electronics document, so `clothing` and the
         // filter under it are empty there. `all` still has to report that segment.
-        let (result, totals) = search_with_shared_counts(json!({
+        let (result, totals) = search_with_count_progress(json!({
             "all": { "filter": "*" },
             "clothing": {
                 "filter": "category:clothing",
-                "aggs": { "out_of_stock": { "filter": "in_stock:false" } }
+                "aggs": { "out_of_stock": { "count": { "up_to": 10 } } }
             }
         }))?;
 
@@ -1164,7 +1167,10 @@ mod tests {
             &result,
             json!({
                 "all": { "doc_count": 4 },
-                "clothing": { "doc_count": 1, "out_of_stock": { "doc_count": 1 } }
+                "clothing": {
+                    "doc_count": 1,
+                    "out_of_stock": { "value": 1, "relation": "eq" }
+                }
             })
         );
         assert_eq!(totals, vec![4, 1, 1]);
@@ -1172,17 +1178,8 @@ mod tests {
     }
 
     #[test]
-    fn test_shared_counts_report_documents_collected_one_by_one() -> crate::Result<()> {
+    fn test_count_progress_report_documents_collected_one_by_one() -> crate::Result<()> {
         use crate::collector::{Collector, SegmentCollector};
-
-        #[derive(Default)]
-        struct Reports(std::sync::Mutex<Vec<u64>>);
-
-        impl crate::aggregation::SharedCounts for Reports {
-            fn add(&self, _count: usize, collected: u64) {
-                self.0.lock().unwrap().push(collected);
-            }
-        }
 
         let mut schema_builder = Schema::builder();
         let price = schema_builder.add_u64_field("price", FAST);
@@ -1195,38 +1192,33 @@ mod tests {
         let searcher = index.reader()?.searcher();
         assert_eq!(searcher.segment_readers().len(), 1);
 
-        let reports = std::sync::Arc::new(Reports::default());
         let collector = AggregationCollector::from_aggs(
-            serde_json::from_value(json!({ "all": { "filter": "*" } }))?,
-            AggContextParams::new(Default::default(), index.tokenizers().clone())
-                .with_shared_counts(reports.clone()),
+            serde_json::from_value(json!({ "all": { "count": { "up_to": 10 } } }))?,
+            AggContextParams::new(Default::default(), index.tokenizers().clone()),
         );
+        let progress = collector.count_progress().unwrap().clone();
         // A collector that takes scores beside this one feeds it a document at a time.
         let mut segment_collector = collector.for_segment(0, searcher.segment_reader(0))?;
         for doc in 0..5000 {
             segment_collector.collect(doc, 1.0);
         }
-        assert_eq!(*reports.0.lock().unwrap(), vec![2048, 2048]);
+        assert_eq!(progress.collected(), vec![4096]);
         segment_collector.harvest()?;
-        assert_eq!(*reports.0.lock().unwrap(), vec![2048, 2048, 904]);
+        assert_eq!(progress.collected(), vec![5000]);
         Ok(())
     }
 
     #[test]
-    fn test_shared_counts_ignore_other_aggregations() -> crate::Result<()> {
-        let (result, totals) = search_with_shared_counts(json!({
+    fn test_count_progress_needs_a_row_count_among_filters_alone() {
+        let request = json!({
             "electronics": {
                 "filter": "category:electronics",
                 "aggs": { "avg_price": { "avg": { "field": "price" } } }
             }
-        }))?;
-
-        assert!(totals.is_empty());
-        assert_agg_results!(
-            &result,
-            json!({ "electronics": { "doc_count": 2, "avg_price": { "value": 899.0 } } })
-        );
-        Ok(())
+        });
+        assert!(CountProgress::of(&serde_json::from_value(request).unwrap()).is_none());
+        let filters = json!({ "all": { "filter": "*" } });
+        assert!(CountProgress::of(&serde_json::from_value(filters).unwrap()).is_none());
     }
 
     #[test]
