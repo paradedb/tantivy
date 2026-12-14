@@ -165,18 +165,13 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarityBuilder<T, S> {
         self
     }
 
-    /// Returns the best-scoring document per key, with missing values sharing one key.
+    /// Returns the best-scoring document per key. With `include_nulls` set to true,
+    /// missing keys form one group. With false, they are excluded before pruning.
     ///
     /// `limit` and `offset` count keys. The key must be a single-valued text, bytes, integer,
-    /// float, bool or date fast field.
-    pub fn distinct_by(self, key: Field) -> Self {
-        self.distinct_by_with_nulls(key, true)
-    }
-
-    /// Configures distinct search and whether missing keys form a group. With
-    /// `include_nulls` set to false, missing keys are excluded before pruning.
-    /// Collectors sharing a threshold must use the same key and null policy.
-    pub fn distinct_by_with_nulls(mut self, key: Field, include_nulls: bool) -> Self {
+    /// float, bool or date fast field. Collectors sharing a threshold must use the same key
+    /// and null policy.
+    pub fn distinct_by(mut self, key: Field, include_nulls: bool) -> Self {
         self.distinct = Some(DistinctKey {
             field: key,
             include_nulls,
@@ -1758,11 +1753,7 @@ mod ivf_e2e_tests {
                                 });
                             if let Some(name) = key_field {
                                 let field = fixture.index.schema().get_field(name)?;
-                                builder = if include_nulls {
-                                    builder.distinct_by(field)
-                                } else {
-                                    builder.distinct_by_with_nulls(field, false)
-                                };
+                                builder = builder.distinct_by(field, include_nulls);
                             }
                             let collector = builder.build_for_searcher(&searcher, filter)?;
                             let weight = fixture.weight(filter)?;
@@ -1850,7 +1841,7 @@ mod ivf_e2e_tests {
         let collector = TopDocs::with_limit(LIMIT)
             .and_offset(1)
             .order_by_similarity(fixture.field, vec![0.0])
-            .distinct_by(key)
+            .distinct_by(key, true)
             .build_for_searcher(&searcher, &AllQuery)?;
         let fruit = searcher.search(&AllQuery, &collector)?;
         let ordinals = fixture.ordinals()?;
@@ -1887,7 +1878,7 @@ mod ivf_e2e_tests {
         for (include_nulls, expected) in [(true, &[0, 1, 2, 5][..]), (false, &[1, 2, 5][..])] {
             let collector = TopDocs::with_limit(keys.len())
                 .order_by_similarity(fixture.field, vec![0.0])
-                .distinct_by_with_nulls(key, include_nulls)
+                .distinct_by(key, include_nulls)
                 .build_for_searcher(&searcher, &AllQuery)?;
             let fruit = searcher.search(&AllQuery, &collector)?;
             let actual: Vec<_> = fruit
@@ -1986,7 +1977,7 @@ mod ivf_e2e_tests {
                                 filter_strategy: Some(strategy),
                                 ..exhaustive_params(8)
                             })
-                            .distinct_by(fixture.index.schema().get_field(name)?)
+                            .distinct_by(fixture.index.schema().get_field(name)?, true)
                             .build_for_searcher(&searcher, filter)?;
                         let fruit = searcher.search(filter, &collector)?;
                         let removal = match std::ptr::eq(fixture, &deleted) {
@@ -2044,7 +2035,7 @@ mod ivf_e2e_tests {
                         located: LocatedPath::Off,
                         ..exhaustive_params(16)
                     })
-                    .distinct_by(fixture.index.schema().get_field(name)?)
+                    .distinct_by(fixture.index.schema().get_field(name)?, true)
                     .build_for_searcher(&searcher, &filter)?;
                 let fruit = searcher.search(&filter, &collector)?;
                 assert_eq!(
@@ -2087,7 +2078,7 @@ mod ivf_e2e_tests {
             let collector = TopDocs::with_limit(10)
                 .order_by_similarity(fixture.field, query.clone())
                 .with_probe_params(routed_exhaustive_params(16))
-                .distinct_by(fixture.index.schema().get_field(name)?)
+                .distinct_by(fixture.index.schema().get_field(name)?, true)
                 .build_for_searcher(&searcher, &AllQuery)?;
             let fruit = searcher.search(&AllQuery, &collector)?;
             assert_eq!(
@@ -2128,7 +2119,7 @@ mod ivf_e2e_tests {
         let builder = |field| {
             TopDocs::with_limit(3)
                 .order_by_similarity(fixture.field, vec![0.0f32; 64])
-                .distinct_by(field)
+                .distinct_by(field, true)
         };
         for name in ["label", "embedding"] {
             let field = fixture.index.schema().get_field(name)?;
@@ -2175,7 +2166,7 @@ mod ivf_e2e_tests {
             let mut builder =
                 TopDocs::with_limit(3).order_by_similarity(embedding, vec![0.0f32; 4]);
             if let Some(key) = key {
-                builder = builder.distinct_by(key);
+                builder = builder.distinct_by(key, true);
             }
             let collector = builder.build_for_searcher(&searcher, &AllQuery)?;
             searcher.search(&AllQuery, &collector)
