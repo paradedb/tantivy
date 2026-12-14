@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use columnar::BytesColumn;
 use rustc_hash::FxHashSet;
+use serde::{Deserialize, Serialize};
 
 use crate::collector::sort_key::{Comparator, NaturalComparator};
 use crate::collector::{
@@ -94,6 +95,16 @@ type PreparedCell = Arc<OnceLock<Arc<QuantizedQueryCtx>>>;
 
 // --- Builder ---
 
+/// How distinct vector search handles documents with a missing key.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub enum Nulls {
+    /// Keep one group for all missing keys.
+    #[default]
+    Group,
+    /// Exclude documents with missing keys before pruning.
+    Exclude,
+}
+
 /// Builds a [`TopDocsByVectorSimilarity`] collector.
 #[derive(Clone)]
 pub struct TopDocsByVectorSimilarityBuilder<T: VectorElement, S = NoTieBreak> {
@@ -165,17 +176,13 @@ impl<T: VectorElement, S> TopDocsByVectorSimilarityBuilder<T, S> {
         self
     }
 
-    /// Returns the best-scoring document per key. With `include_nulls` set to true,
-    /// missing keys form one group. With false, they are excluded before pruning.
+    /// Returns the best-scoring document per key, with missing keys handled by `nulls`.
     ///
     /// `limit` and `offset` count keys. The key must be a single-valued text, bytes, integer,
     /// float, bool or date fast field. Collectors sharing a threshold must use the same key
     /// and null policy.
-    pub fn distinct_by(mut self, key: Field, include_nulls: bool) -> Self {
-        self.distinct = Some(DistinctKey {
-            field: key,
-            include_nulls,
-        });
+    pub fn distinct_by(mut self, key: Field, nulls: Nulls) -> Self {
+        self.distinct = Some(DistinctKey { field: key, nulls });
         self
     }
 
@@ -1490,7 +1497,7 @@ mod ivf_e2e_tests {
     use std::ops::{Bound, Range};
     use std::sync::Arc;
 
-    use super::{ScanInput, VectorSegment, VectorSimilarityFruit};
+    use super::{Nulls, ScanInput, VectorSegment, VectorSimilarityFruit};
     use crate::collector::sort_key::{SortBySimilarityScore, SortByStaticFastValue, SortByString};
     use crate::collector::{AtomicSharedThreshold, Collector, SharedThresholdArc, TopDocs};
     use crate::index::IndexSettings;
@@ -1728,18 +1735,19 @@ mod ivf_e2e_tests {
                                 estimated_selectivity: 0.05,
                             },
                         ];
-                        for (batch_size, strategy, key_field, include_nulls) in
-                            [1, 2, readers.len()]
-                                .into_iter()
-                                .flat_map(|size| strategies.map(|strategy| (size, strategy)))
-                                .flat_map(|(size, strategy)| {
-                                    key_fields.iter().flat_map(move |key| {
-                                        [true, false]
-                                            .into_iter()
-                                            .filter(move |include| key.is_some() || *include)
-                                            .map(move |include| (size, strategy, *key, include))
-                                    })
+                        for (batch_size, strategy, key_field, nulls) in [1, 2, readers.len()]
+                            .into_iter()
+                            .flat_map(|size| strategies.map(|strategy| (size, strategy)))
+                            .flat_map(|(size, strategy)| {
+                                key_fields.iter().flat_map(move |key| {
+                                    [Nulls::Group, Nulls::Exclude]
+                                        .into_iter()
+                                        .filter(move |nulls| {
+                                            key.is_some() || *nulls == Nulls::Group
+                                        })
+                                        .map(move |nulls| (size, strategy, *key, nulls))
                                 })
+                            })
                         {
                             let threshold: SharedThresholdArc<Score> =
                                 Arc::new(AtomicSharedThreshold::default());
@@ -1753,7 +1761,7 @@ mod ivf_e2e_tests {
                                 });
                             if let Some(name) = key_field {
                                 let field = fixture.index.schema().get_field(name)?;
-                                builder = builder.distinct_by(field, include_nulls);
+                                builder = builder.distinct_by(field, nulls);
                             }
                             let collector = builder.build_for_searcher(&searcher, filter)?;
                             let weight = fixture.weight(filter)?;
@@ -1773,7 +1781,8 @@ mod ivf_e2e_tests {
                                 .filter(|(_, address)| {
                                     let key = key(ordinals[address]);
                                     key_field.is_none()
-                                        || ((include_nulls || key.is_some()) && seen.insert(key))
+                                        || ((nulls == Nulls::Group || key.is_some())
+                                            && seen.insert(key))
                                 })
                                 .take(10)
                                 .skip(3)
@@ -1781,8 +1790,7 @@ mod ivf_e2e_tests {
                                 .collect();
                             let context = format!(
                                 "{metric:?} {layout} {located:?} exact_plan={exact_plan} \
-                                 batch={batch_size} {strategy:?} key={key_field:?} \
-                                 include_nulls={include_nulls}"
+                                 batch={batch_size} {strategy:?} key={key_field:?} nulls={nulls:?}"
                             );
                             assert_eq!(fruit.results, expected, "{context}");
                             assert_eq!(fruit.stats.len(), readers.len());
@@ -1841,7 +1849,7 @@ mod ivf_e2e_tests {
         let collector = TopDocs::with_limit(LIMIT)
             .and_offset(1)
             .order_by_similarity(fixture.field, vec![0.0])
-            .distinct_by(key, true)
+            .distinct_by(key, Nulls::Group)
             .build_for_searcher(&searcher, &AllQuery)?;
         let fruit = searcher.search(&AllQuery, &collector)?;
         let ordinals = fixture.ordinals()?;
@@ -1875,10 +1883,13 @@ mod ivf_e2e_tests {
         let key = fixture.index.schema().get_field("group_name")?;
         let searcher = fixture.index.reader()?.searcher();
         let ordinals = fixture.ordinals()?;
-        for (include_nulls, expected) in [(true, &[0, 1, 2, 5][..]), (false, &[1, 2, 5][..])] {
+        for (nulls, expected) in [
+            (Nulls::Group, &[0, 1, 2, 5][..]),
+            (Nulls::Exclude, &[1, 2, 5][..]),
+        ] {
             let collector = TopDocs::with_limit(keys.len())
                 .order_by_similarity(fixture.field, vec![0.0])
-                .distinct_by(key, include_nulls)
+                .distinct_by(key, nulls)
                 .build_for_searcher(&searcher, &AllQuery)?;
             let fruit = searcher.search(&AllQuery, &collector)?;
             let actual: Vec<_> = fruit
@@ -1977,7 +1988,7 @@ mod ivf_e2e_tests {
                                 filter_strategy: Some(strategy),
                                 ..exhaustive_params(8)
                             })
-                            .distinct_by(fixture.index.schema().get_field(name)?, true)
+                            .distinct_by(fixture.index.schema().get_field(name)?, Nulls::Group)
                             .build_for_searcher(&searcher, filter)?;
                         let fruit = searcher.search(filter, &collector)?;
                         let removal = match std::ptr::eq(fixture, &deleted) {
@@ -2035,7 +2046,7 @@ mod ivf_e2e_tests {
                         located: LocatedPath::Off,
                         ..exhaustive_params(16)
                     })
-                    .distinct_by(fixture.index.schema().get_field(name)?, true)
+                    .distinct_by(fixture.index.schema().get_field(name)?, Nulls::Group)
                     .build_for_searcher(&searcher, &filter)?;
                 let fruit = searcher.search(&filter, &collector)?;
                 assert_eq!(
@@ -2078,7 +2089,7 @@ mod ivf_e2e_tests {
             let collector = TopDocs::with_limit(10)
                 .order_by_similarity(fixture.field, query.clone())
                 .with_probe_params(routed_exhaustive_params(16))
-                .distinct_by(fixture.index.schema().get_field(name)?, true)
+                .distinct_by(fixture.index.schema().get_field(name)?, Nulls::Group)
                 .build_for_searcher(&searcher, &AllQuery)?;
             let fruit = searcher.search(&AllQuery, &collector)?;
             assert_eq!(
@@ -2119,7 +2130,7 @@ mod ivf_e2e_tests {
         let builder = |field| {
             TopDocs::with_limit(3)
                 .order_by_similarity(fixture.field, vec![0.0f32; 64])
-                .distinct_by(field, true)
+                .distinct_by(field, Nulls::Group)
         };
         for name in ["label", "embedding"] {
             let field = fixture.index.schema().get_field(name)?;
@@ -2166,7 +2177,7 @@ mod ivf_e2e_tests {
             let mut builder =
                 TopDocs::with_limit(3).order_by_similarity(embedding, vec![0.0f32; 4]);
             if let Some(key) = key {
-                builder = builder.distinct_by(key, true);
+                builder = builder.distinct_by(key, Nulls::Group);
             }
             let collector = builder.build_for_searcher(&searcher, &AllQuery)?;
             searcher.search(&AllQuery, &collector)

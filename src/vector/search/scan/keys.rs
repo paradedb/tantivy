@@ -15,7 +15,7 @@ use crate::schema::{Field, FieldType, Schema, StrColumnCodec};
 use crate::vector::search::scan::bound::{ByGroup, ByRow, GroupKey, Unique};
 use crate::vector::search::scan::heap::{BestPerKey, ResultHeap, TieBreakHeap};
 use crate::vector::telemetry::enter_vector_stage;
-use crate::vector::VectorStage;
+use crate::vector::{Nulls, VectorStage};
 use crate::{DocId, SegmentReader, TantivyError};
 
 /// What a distinct search held and what its key reads cost; zero without a key.
@@ -32,7 +32,7 @@ pub(crate) struct DistinctReport {
 #[derive(Clone, Copy)]
 pub(crate) struct DistinctKey {
     pub field: Field,
-    pub include_nulls: bool,
+    pub nulls: Nulls,
 }
 
 impl DistinctKey {
@@ -185,7 +185,7 @@ pub(crate) fn check_key_field(schema: &Schema, field: Field) -> crate::Result<()
 /// once per dictionary ordinal so it can be compared across segments.
 pub(crate) struct GroupKeys {
     column: KeyColumn,
-    include_nulls: bool,
+    nulls: Nulls,
     /// The key of each term ordinal decoded so far.
     by_ordinal: FxHashMap<u64, GroupKey>,
     term: Vec<u8>,
@@ -252,7 +252,7 @@ impl GroupKeys {
         };
         Ok(Self {
             column,
-            include_nulls: key.include_nulls,
+            nulls: key.nulls,
             by_ordinal: FxHashMap::default(),
             term: Vec::new(),
             row_ordinals: Vec::new(),
@@ -389,7 +389,7 @@ impl RowKeys for GroupKeys {
     }
 
     fn accepts(&self, ByGroup(GroupKey(key)): ByGroup) -> bool {
-        self.include_nulls || key.is_some()
+        self.nulls == Nulls::Group || key.is_some()
     }
 
     fn report(&self) -> Option<DistinctReport> {
