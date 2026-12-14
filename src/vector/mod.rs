@@ -120,7 +120,7 @@ pub(crate) mod test_support;
 pub(crate) mod tests;
 
 pub use collector::{
-    SegmentVectorFruit, TopDocsByVectorSimilarity, TopDocsByVectorSimilarityBuilder,
+    Nulls, SegmentVectorFruit, TopDocsByVectorSimilarity, TopDocsByVectorSimilarityBuilder,
     VectorSimilarityFruit,
 };
 pub use element::{Accumulator, VectorElement, ENTRY_ALIGN};

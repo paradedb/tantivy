@@ -449,18 +449,21 @@ impl<G: RowKeys> QuantizedCandidates<G> {
     /// boundary's; selecting by lower endpoint, not estimate, keeps every true top-k row whose
     /// interval encloses its score. A row for which `counted` is true stays too, because the
     /// threshold counts it. Blocks keep their row order and a retired block keeps nothing.
-    /// Blocks are walked in admission order, which is storage order, so writes never pass reads.
+    /// Known keys rejected by `accepts` are dropped. Blocks are walked in storage order.
     pub(crate) fn band_by(
         &mut self,
         threshold: Option<Threshold>,
         counted: impl Fn(BlockAddress, G::By) -> bool,
+        accepts: impl Fn(G::By) -> bool,
     ) {
         let (mut write, mut docs_write) = (0, 0);
         for b in 0..self.blocks.len() {
             let (at, docs) = (self.blocks[b].at.clone(), self.blocks[b].docs);
             let (start, docs_start) = (write, docs_write);
             for read in at.clone() {
-                if threshold.is_none_or(|kth| self.stays(b, read, kth, &counted)) {
+                if G::known(self.held_at(b, read)).is_none_or(&accepts)
+                    && threshold.is_none_or(|kth| self.stays(b, read, kth, &counted))
+                {
                     // A row with nothing dropped before it is already in place.
                     if write != read {
                         self.offsets[write] = self.offsets[read];
@@ -494,7 +497,7 @@ impl<G: RowKeys> QuantizedCandidates<G> {
         threshold: Option<Threshold>,
         counted: impl Fn(BlockAddress) -> bool,
     ) {
-        self.band_by(threshold, |row, _| counted(row));
+        self.band_by(threshold, |row, _| counted(row), |_| true);
     }
 
     /// One interval per live candidate whose identity is known, in admission order.
@@ -769,6 +772,7 @@ impl BoundaryHarness {
         self.candidates.band_by(
             kth.map(|score| Threshold(LowerEndpoint(score))),
             |row, by| kth.is_some_and(|kth| bound.counts(test_row(row), by, kth)),
+            |_| true,
         );
     }
 

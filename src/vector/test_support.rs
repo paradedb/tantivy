@@ -15,8 +15,8 @@ use crate::query::{
     Weight,
 };
 use crate::schema::{
-    Field, IndexRecordOption, Metric, Schema, Term, Value, VectorDType, VectorOptions, FAST,
-    INDEXED, STORED, STRING,
+    Field, IndexRecordOption, Metric, Schema, StrColumnCodec, Term, TextOptions, Value,
+    VectorDType, VectorOptions, FAST, INDEXED, STORED, STRING,
 };
 use crate::vector::clustering::{
     for_each_batch, IvfCentroids, IvfClusterer, IvfMatrix, IvfTrainingVectors, VectorSource,
@@ -439,7 +439,14 @@ impl FixtureSpec {
 
     /// Builds the index.
     pub(crate) fn build(&self) -> crate::Result<Fixture> {
-        let (index, field, label, directory) = self.create()?;
+        self.build_with_group_name_codec(StrColumnCodec::Dictionary)
+    }
+
+    pub(crate) fn build_with_group_name_codec(
+        &self,
+        codec: StrColumnCodec,
+    ) -> crate::Result<Fixture> {
+        let (index, field, label, directory) = self.create(codec)?;
         self.write(&index, field, label)?;
         Ok(Fixture {
             index,
@@ -451,7 +458,10 @@ impl FixtureSpec {
     }
 
     /// Creates the empty index with the layout's clusterer and router.
-    fn create(&self) -> crate::Result<(Index, Field, Field, Option<PagedDirectory>)> {
+    fn create(
+        &self,
+        group_name_codec: StrColumnCodec,
+    ) -> crate::Result<(Index, Field, Field, Option<PagedDirectory>)> {
         let mut schema = Schema::builder();
         let field = schema.add_vector_field(
             "embedding",
@@ -461,7 +471,8 @@ impl FixtureSpec {
         schema.add_u64_field("ordinal", FAST | INDEXED);
         if !self.keys.is_empty() {
             schema.add_u64_field("group", FAST);
-            schema.add_text_field("group_name", STRING | FAST);
+            let options = TextOptions::from(STRING | FAST).set_fast_codec(group_name_codec);
+            schema.add_text_field("group_name", options);
         }
         let ivf = matches!(self.layout, Layout::Ivf(_));
         let settings = IndexSettings {

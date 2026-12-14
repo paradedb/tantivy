@@ -75,9 +75,8 @@ impl Unique for ByRow {
     }
 }
 
-/// The value a keyed search keeps one hit per: the stored bits of a numeric column value or a
-/// 64-bit hash of a term, equal across segments. `None` is the one key of every row without a
-/// value.
+/// The key of a grouped candidate. Text keys are local to their segment until the merge.
+/// `None` is the key of rows without a value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct GroupKey(pub(crate) Option<u64>);
 
@@ -147,7 +146,7 @@ impl From<(RowAddress, f32)> for Candidate {
 
 /// Raises `shared_topk_threshold` to `score` when `score` is finite and strictly above the value
 /// loaded. Returns whether this call stored it.
-fn raise(shared_topk_threshold: &dyn SharedThreshold<Score>, score: f32) -> bool {
+pub(crate) fn raise(shared_topk_threshold: &dyn SharedThreshold<Score>, score: f32) -> bool {
     if !score.is_finite() {
         return false;
     }

@@ -409,7 +409,7 @@ where
             scored[position as usize].by = Some(by)
         })?;
         for row in self.scored.drain(..) {
-            let Some(by) = row.by else {
+            let Some(by) = row.by.filter(|&by| keys.accepts(by)) else {
                 continue;
             };
             bound.offer([Candidate::exact_by(row.address, row.score, by)]);
