@@ -497,21 +497,30 @@ impl IndexMerger {
     /// Creates a mapping if the segments are stacked. this is helpful to merge codelines between
     /// index sorting and the others
     pub(crate) fn get_doc_id_from_concatenated_data(&self) -> crate::Result<SegmentDocIdMapping> {
-        let total_num_new_docs = self.total_num_new_docs();
+        let mut doc_address_iter = self
+            .readers
+            .iter()
+            .enumerate()
+            .flat_map(|(segment_ord, reader)| {
+                reader.doc_ids_alive().map(move |doc_id| DocAddress {
+                    segment_ord: segment_ord as u32,
+                    doc_id,
+                })
+            })
+            .peekable();
 
-        let mut mapping: Vec<DocAddress> = Vec::with_capacity(total_num_new_docs);
+        // chunks of roughly 2MB
+        let chunk_size = 2048 * 1024 / size_of::<DocAddress>();
 
-        mapping.extend(
-            self.readers
-                .iter()
-                .enumerate()
-                .flat_map(|(segment_ord, reader)| {
-                    reader.doc_ids_alive().map(move |doc_id| DocAddress {
-                        segment_ord: segment_ord as u32,
-                        doc_id,
-                    })
-                }),
-        );
+        // scales to total doc count, so allocate in increments and check for cancellation along the
+        // way
+        let mut mapping = Vec::new();
+        while doc_address_iter.peek().is_some() {
+            mapping.extend(doc_address_iter.by_ref().take(chunk_size));
+            if self.cancel.wants_cancel() {
+                return Err(crate::TantivyError::Cancelled);
+            }
+        }
 
         let has_deletes = self.readers.iter().any(SegmentReader::has_deletes);
         let mapping_type = if has_deletes {
@@ -520,6 +529,9 @@ impl IndexMerger {
             MappingType::Stacked
         };
         let alive_bitsets = self.collect_alive_bitsets();
+        if self.cancel.wants_cancel() {
+            return Err(crate::TantivyError::Cancelled);
+        }
         Ok(SegmentDocIdMapping::new(
             mapping,
             mapping_type,
