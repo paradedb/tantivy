@@ -34,6 +34,7 @@ pub(super) fn train(
         target.clamp(1, vector_count)
     };
     let training_sample_interval = (vector_count / training_sample_size).max(1);
+    let sample_period = training_sample_period(training_sample_interval);
 
     // The sample is picked in target-doc order, then scanned in source storage order so every
     // training pass reads sequentially.
@@ -45,7 +46,7 @@ pub(super) fn train(
         .filter_map(|(doc_id, row)| row.map(|row| (doc_id as DocId, row)))
     {
         if training_rows.len() < training_sample_size
-            && present_vector_ord % training_sample_interval == 0
+            && in_training_run(present_vector_ord, sample_period)
         {
             training_rows.push((source, target_doc_id));
         }
@@ -124,4 +125,47 @@ pub(super) fn build_router(
         ));
     }
     Ok(router)
+}
+
+/// Rows kept together in one training run. An isolated 4 KB vector straddles two 8 KB
+/// pages, so taking every Nth row reads almost the whole file on every training pass.
+const TRAINING_SAMPLE_RUN: usize = 32;
+
+/// The repeat length of a sample whose rows come one per `interval` on average, grouped
+/// into runs of [`TRAINING_SAMPLE_RUN`].
+fn training_sample_period(interval: usize) -> usize {
+    interval
+        .saturating_mul(TRAINING_SAMPLE_RUN)
+        .max(TRAINING_SAMPLE_RUN)
+}
+
+fn in_training_run(ord: usize, period: usize) -> bool {
+    ord % period < TRAINING_SAMPLE_RUN
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_sample_keeps_every_row() {
+        let period = training_sample_period(1);
+        assert!((0..1_000).all(|ord| in_training_run(ord, period)));
+    }
+
+    #[test]
+    fn a_strided_ratio_keeps_the_same_fraction_in_runs() {
+        let interval = 3;
+        let period = training_sample_period(interval);
+        assert_eq!(period, 96);
+        let kept: Vec<_> = (0..period)
+            .filter(|&ord| in_training_run(ord, period))
+            .collect();
+        assert_eq!(kept, (0..32).collect::<Vec<_>>());
+        let over = 96 * 50;
+        let count = (0..over)
+            .filter(|&ord| in_training_run(ord, period))
+            .count();
+        assert_eq!(count, over / interval);
+    }
 }
