@@ -13,7 +13,9 @@ use crate::plugin::{MergePhase, PluginMergeContext, SegmentPlugin};
 use crate::schema::{Schema, Type};
 use crate::termdict::TermOrdinal;
 use crate::vector::{VectorBuildReport, VectorRowsWriter};
-use crate::{DocAddress, DocId, IndexSettings, IndexSortByField, Order, SegmentOrdinal};
+use crate::{
+    DocAddress, DocId, IndexSettings, IndexSortByField, Order, SegmentOrdinal, TantivyError,
+};
 
 /// Per-segment accessor for Str/Bytes sort fields during index merging.
 ///
@@ -53,6 +55,10 @@ enum ReaderSortFieldAccessors {
 ///
 /// We do not allow segments with more than
 pub const MAX_DOC_LIMIT: u32 = 1 << 31;
+
+/// The number of doc address to procress before checking for cancellation.
+/// Chunks of roughly 2MB
+const DOC_ID_MAPPING_CHUNK_SIZE: usize = 2048 * 1024 / size_of::<DocAddress>();
 
 pub struct IndexMerger {
     index_settings: IndexSettings,
@@ -406,7 +412,8 @@ impl IndexMerger {
         reader_ordinal_and_field_accessors: &[(SegmentOrdinal, T)],
         mut is_less: F,
         sorted_doc_ids: &mut Vec<DocAddress>,
-    ) where
+    ) -> crate::Result<()>
+    where
         F: FnMut(&(DocId, &SegmentOrdinal, &T), &(DocId, &SegmentOrdinal, &T)) -> bool,
     {
         let doc_id_reader_pair =
@@ -418,15 +425,24 @@ impl IndexMerger {
                         .doc_ids_alive()
                         .map(move |doc_id| (doc_id, reader_ord, ff_reader))
                 });
-        sorted_doc_ids.extend(
-            doc_id_reader_pair
-                .into_iter()
-                .kmerge_by(|a, b| is_less(a, b))
-                .map(|(doc_id, &segment_ord, _)| DocAddress {
-                    doc_id,
-                    segment_ord,
-                }),
-        );
+        let mut doc_address_iter = doc_id_reader_pair
+            .into_iter()
+            .kmerge_by(|a, b| is_less(a, b))
+            .map(|(doc_id, &segment_ord, _)| DocAddress {
+                doc_id,
+                segment_ord,
+            })
+            .peekable();
+
+        // scales to total doc count, so allocate in increments and check for cancellation along the
+        // way
+        while doc_address_iter.peek().is_some() {
+            sorted_doc_ids.extend(doc_address_iter.by_ref().take(DOC_ID_MAPPING_CHUNK_SIZE));
+            if self.cancel.wants_cancel() {
+                return Err(TantivyError::Cancelled);
+            }
+        }
+        Ok(())
     }
 
     /// Generates the doc_id mapping where position in the vec=new
@@ -467,7 +483,7 @@ impl IndexMerger {
                         }
                     },
                     &mut sorted_doc_ids,
-                );
+                )?;
             }
             ReaderSortFieldAccessors::StrBytes(reader_ordinal_and_field_accessors) => {
                 self.extend_sorted_doc_ids(
@@ -482,11 +498,14 @@ impl IndexMerger {
                         }
                     },
                     &mut sorted_doc_ids,
-                );
+                )?;
             }
         }
 
         let alive_bitsets = self.collect_alive_bitsets();
+        if self.cancel.wants_cancel() {
+            return Err(crate::TantivyError::Cancelled);
+        }
         Ok(SegmentDocIdMapping::new(
             sorted_doc_ids,
             MappingType::Shuffled,
@@ -509,14 +528,11 @@ impl IndexMerger {
             })
             .peekable();
 
-        // chunks of roughly 2MB
-        let chunk_size = 2048 * 1024 / size_of::<DocAddress>();
-
         // scales to total doc count, so allocate in increments and check for cancellation along the
         // way
         let mut mapping = Vec::new();
         while doc_address_iter.peek().is_some() {
-            mapping.extend(doc_address_iter.by_ref().take(chunk_size));
+            mapping.extend(doc_address_iter.by_ref().take(DOC_ID_MAPPING_CHUNK_SIZE));
             if self.cancel.wants_cancel() {
                 return Err(crate::TantivyError::Cancelled);
             }
