@@ -7,15 +7,14 @@ use itertools::Itertools;
 
 use crate::fastfield::{AliveBitSet, FastFieldNotAvailableError};
 use crate::index::{builtin_plugins, Segment, SegmentReader};
+use crate::indexer::cancel::extend_cancellable;
 use crate::indexer::doc_id_mapping::{MappingType, SegmentDocIdMapping};
 use crate::indexer::segment_updater::CancelSentinel;
 use crate::plugin::{MergePhase, PluginMergeContext, SegmentPlugin};
 use crate::schema::{Schema, Type};
 use crate::termdict::TermOrdinal;
 use crate::vector::{VectorBuildReport, VectorRowsWriter};
-use crate::{
-    DocAddress, DocId, IndexSettings, IndexSortByField, Order, SegmentOrdinal, TantivyError,
-};
+use crate::{DocAddress, DocId, IndexSettings, IndexSortByField, Order, SegmentOrdinal};
 
 /// Per-segment accessor for Str/Bytes sort fields during index merging.
 ///
@@ -55,10 +54,6 @@ enum ReaderSortFieldAccessors {
 ///
 /// We do not allow segments with more than
 pub const MAX_DOC_LIMIT: u32 = 1 << 31;
-
-/// Roughly how much memory we want to allocate before checking for cancellation.
-/// Chunks of roughly 16MB
-const MEMORY_GROWTH_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 
 pub struct IndexMerger {
     index_settings: IndexSettings,
@@ -334,7 +329,8 @@ impl IndexMerger {
             .iter()
             .map(|reader| Self::get_str_bytes_column(reader, sort_by_field, field_type))
             .collect::<crate::Result<Vec<_>>>()?;
-        let merged_term_ord_mappings = compute_merged_term_ord_mapping(&bytes_columns)?;
+        let merged_term_ord_mappings =
+            compute_merged_term_ord_mapping(&bytes_columns, &|| self.cancel.wants_cancel())?;
         debug_assert_eq!(bytes_columns.len(), merged_term_ord_mappings.len());
         let accessors = bytes_columns
             .into_iter()
@@ -425,28 +421,16 @@ impl IndexMerger {
                         .doc_ids_alive()
                         .map(move |doc_id| (doc_id, reader_ord, ff_reader))
                 });
-        let mut doc_address_iter = doc_id_reader_pair
+        let doc_addresses = doc_id_reader_pair
             .into_iter()
             .kmerge_by(|a, b| is_less(a, b))
             .map(|(doc_id, &segment_ord, _)| DocAddress {
                 doc_id,
                 segment_ord,
-            })
-            .peekable();
-
-        // scales to total doc count, so allocate in increments and check for cancellation along the
-        // way
-        while doc_address_iter.peek().is_some() {
-            sorted_doc_ids.extend(
-                doc_address_iter
-                    .by_ref()
-                    .take(MEMORY_GROWTH_CHUNK_SIZE / size_of::<DocAddress>()),
-            );
-            if self.cancel.wants_cancel() {
-                return Err(TantivyError::Cancelled);
-            }
-        }
-        Ok(())
+            });
+        // `sorted_doc_ids` scales by doc count. Extend it in chunks, checking for cancellation
+        // along the way
+        extend_cancellable(sorted_doc_ids, doc_addresses, &*self.cancel)
     }
 
     /// Generates the doc_id mapping where position in the vec=new
@@ -520,7 +504,7 @@ impl IndexMerger {
     /// Creates a mapping if the segments are stacked. this is helpful to merge codelines between
     /// index sorting and the others
     pub(crate) fn get_doc_id_from_concatenated_data(&self) -> crate::Result<SegmentDocIdMapping> {
-        let mut doc_address_iter = self
+        let doc_addresses = self
             .readers
             .iter()
             .enumerate()
@@ -529,22 +513,11 @@ impl IndexMerger {
                     segment_ord: segment_ord as u32,
                     doc_id,
                 })
-            })
-            .peekable();
-
-        // scales to total doc count, so allocate in increments and check for cancellation along the
+            });
+        // `mapping` scales with doc count, so grow in chunks and check for cancellation along the
         // way
         let mut mapping = Vec::new();
-        while doc_address_iter.peek().is_some() {
-            mapping.extend(
-                doc_address_iter
-                    .by_ref()
-                    .take(MEMORY_GROWTH_CHUNK_SIZE / size_of::<DocAddress>()),
-            );
-            if self.cancel.wants_cancel() {
-                return Err(crate::TantivyError::Cancelled);
-            }
-        }
+        extend_cancellable(&mut mapping, doc_addresses, &*self.cancel)?;
 
         let has_deletes = self.readers.iter().any(SegmentReader::has_deletes);
         let mapping_type = if has_deletes {

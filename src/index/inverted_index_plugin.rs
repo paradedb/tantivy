@@ -20,6 +20,7 @@ use crate::docset::DocSet;
 use crate::error::DataCorruption;
 use crate::fieldnorm::{FieldNormReader, FieldNormReaders, FieldNormsSerializer, FieldNormsWriter};
 use crate::index::{Segment, SegmentComponent, SegmentReader};
+use crate::indexer::cancel::extend_cancellable;
 use crate::indexer::doc_id_mapping::{DocIdMapping, SegmentDocIdMapping};
 use crate::indexer::indexing_term::IndexingTerm;
 use crate::indexer::segment_updater::CancelSentinel;
@@ -43,10 +44,6 @@ use crate::{DocId, InvertedIndexReader, TantivyError};
 
 /// Built-in segment plugin that stores and merges the inverted index.
 pub struct InvertedIndexPlugin;
-
-/// Roughly how much memory we want to allocate before checking for cancellation.
-/// Chunks of roughly 16MB
-const MEMORY_GROWTH_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 
 /// Computes the initial size of the term hash table.
 ///
@@ -507,16 +504,9 @@ fn merge_fieldnorms(ctx: &PluginMergeContext) -> crate::Result<()> {
 
     let schema = ctx.schema;
     let fields = FieldNormsWriter::fields_with_fieldnorm(schema);
-    let max_doc: usize = ctx
-        .readers
-        .iter()
-        .map(|reader| reader.num_docs() as usize)
-        .sum();
-
-    let init_capacity = max_doc.min(MEMORY_GROWTH_CHUNK_SIZE);
-    // allocate at most MEMORY_GROWTH_CHUNK_SIZE and grow from there. so we can check for
-    // memory-usage-based cancellation after the initial allocation
-    let mut fieldnorms_data = Vec::with_capacity(init_capacity);
+    // Scales to the total doc count, so grow in increments and check for cancellation along the
+    // way. Later fields reuse the capacity of the first.
+    let mut fieldnorms_data = Vec::new();
 
     for field in fields {
         if ctx.cancel.wants_cancel() {
@@ -528,11 +518,10 @@ fn merge_fieldnorms(ctx: &PluginMergeContext) -> crate::Result<()> {
             .iter()
             .map(|reader| reader.get_fieldnorms_reader(field))
             .collect::<Result<_, _>>()?;
-        for old_doc_addr in ctx.doc_id_mapping.iter_old_doc_addrs() {
-            let reader = &fieldnorms_readers[old_doc_addr.segment_ord as usize];
-            let fieldnorm_id = reader.fieldnorm_id(old_doc_addr.doc_id);
-            fieldnorms_data.push(fieldnorm_id);
-        }
+        let fieldnorm_ids = ctx.doc_id_mapping.iter_old_doc_addrs().map(|old_doc_addr| {
+            fieldnorms_readers[old_doc_addr.segment_ord as usize].fieldnorm_id(old_doc_addr.doc_id)
+        });
+        extend_cancellable(&mut fieldnorms_data, fieldnorm_ids, ctx.cancel)?;
         serializer.serialize_field(field, &fieldnorms_data)?;
     }
     serializer.close()?;

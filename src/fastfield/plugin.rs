@@ -18,6 +18,7 @@ use measure_time::debug_time;
 use crate::directory::{Directory, WritePtr};
 use crate::fastfield::{FastFieldReaders, FastFieldsWriter};
 use crate::index::{SegmentComponent, SegmentReader};
+use crate::indexer::cancel::extend_cancellable;
 use crate::indexer::doc_id_mapping::{DocIdMapping, MappingType, SegmentDocIdMapping};
 use crate::indexer::segment_updater::CancelSentinel;
 use crate::plugin::{
@@ -30,10 +31,6 @@ use crate::Segment;
 
 /// Built-in segment plugin that stores and merges fast-field columns.
 pub struct FastFieldsPlugin;
-
-/// Roughly how much memory we want to allocate before checking for cancellation.
-/// Chunks of roughly 16MB
-const MEMORY_GROWTH_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 
 impl SegmentPlugin for FastFieldsPlugin {
     fn extensions(&self) -> &[&str] {
@@ -184,25 +181,15 @@ fn convert_to_merge_order(
     match doc_id_mapping.mapping_type() {
         MappingType::Stacked => Ok(MergeRowOrder::Stack(StackMergeOrder::stack(columnars))),
         MappingType::StackedWithDeletes | MappingType::Shuffled => {
-            let mut mapping_iter = doc_id_mapping
+            let row_addrs = doc_id_mapping
                 .new_doc_id_to_old_doc_addr
                 .iter()
                 .map(|doc_addr| RowAddr {
                     segment_ord: doc_addr.segment_ord,
                     row_id: doc_addr.doc_id,
-                })
-                .peekable();
+                });
             let mut new_row_id_to_old_row_id = Vec::new();
-            while mapping_iter.peek().is_some() {
-                new_row_id_to_old_row_id.extend(
-                    mapping_iter
-                        .by_ref()
-                        .take(MEMORY_GROWTH_CHUNK_SIZE / size_of::<RowAddr>()),
-                );
-                if cancel.wants_cancel() {
-                    return Err(crate::TantivyError::Cancelled);
-                }
-            }
+            extend_cancellable(&mut new_row_id_to_old_row_id, row_addrs, cancel)?;
             Ok(MergeRowOrder::Shuffled(ShuffleMergeOrder {
                 new_row_id_to_old_row_id,
                 alive_bitsets: doc_id_mapping.alive_bitsets.clone(),
