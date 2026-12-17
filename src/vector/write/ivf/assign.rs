@@ -61,7 +61,7 @@ pub(super) fn assign<'a>(
     timings: &mut IvfBuildTimings,
 ) -> crate::Result<Assigned> {
     let opts = merge.opts;
-    let IvfCentroids::F32(centroid_matrix) = centroids;
+    let centroid_matrix = centroids.as_f32();
     let num_centroids = centroid_matrix.rows;
     // Assignment is per vector, so the source follows storage order.
     let assign_sources: Vec<(RowAddress, DocId)> = source_rows
@@ -83,7 +83,8 @@ pub(super) fn assign<'a>(
         merge.ctx.cancel,
     );
     let lambda = (merge.replication >= 2).then_some(SOAR_LAMBDA);
-    let routed = router.kind() == RouterKind::QuantizedStacked
+    let routed = clusterer.uses_router_shortlist()
+        && router.kind() == RouterKind::QuantizedStacked
         && num_centroids >= MIN_ROUTED_ASSIGNMENT_CENTROIDS;
     let candidates = |vector: &[f32]| router.assignment_candidates(vector);
     let candidates: AssignmentShortlist = &candidates;
