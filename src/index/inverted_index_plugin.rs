@@ -22,6 +22,7 @@ use crate::fieldnorm::{FieldNormReader, FieldNormReaders, FieldNormsSerializer, 
 use crate::index::{Segment, SegmentComponent, SegmentReader};
 use crate::indexer::doc_id_mapping::{DocIdMapping, SegmentDocIdMapping};
 use crate::indexer::indexing_term::IndexingTerm;
+use crate::indexer::segment_updater::CancelSentinel;
 use crate::json_utils::{index_json_value, IndexingPositionsPerPath, JsonDynamicIndexing};
 use crate::plugin::{
     MergePhase, PluginMergeContext, PluginWriter, PluginWriterContext, SegmentPlugin,
@@ -42,6 +43,10 @@ use crate::{DocId, InvertedIndexReader, TantivyError};
 
 /// Built-in segment plugin that stores and merges the inverted index.
 pub struct InvertedIndexPlugin;
+
+/// Roughly how much memory we want to allocate before checking for cancellation.
+/// Chunks of roughly 16MB
+const MEMORY_GROWTH_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 
 /// Computes the initial size of the term hash table.
 ///
@@ -92,6 +97,7 @@ impl SegmentPlugin for InvertedIndexPlugin {
             &mut serializer,
             fieldnorm_readers,
             ctx.doc_id_mapping,
+            ctx.cancel,
         )?;
         serializer.close()?;
         Ok(())
@@ -506,7 +512,11 @@ fn merge_fieldnorms(ctx: &PluginMergeContext) -> crate::Result<()> {
         .iter()
         .map(|reader| reader.num_docs() as usize)
         .sum();
-    let mut fieldnorms_data = Vec::with_capacity(max_doc);
+
+    let init_capacity = max_doc.min(MEMORY_GROWTH_CHUNK_SIZE);
+    // allocate at most MEMORY_GROWTH_CHUNK_SIZE and grow from there. so we can check for
+    // memory-usage-based cancellation after the initial allocation
+    let mut fieldnorms_data = Vec::with_capacity(init_capacity);
 
     for field in fields {
         if ctx.cancel.wants_cancel() {
@@ -602,6 +612,7 @@ fn write_postings_for_field(
     serializer: &mut InvertedIndexSerializer,
     fieldnorm_reader: Option<FieldNormReader>,
     doc_id_mapping: &SegmentDocIdMapping,
+    cancel: &dyn CancelSentinel,
 ) -> crate::Result<()> {
     debug_time!("write-postings-for-field");
     let mut positions_buffer: Vec<u32> = Vec::with_capacity(1_000);
@@ -628,9 +639,12 @@ fn write_postings_for_field(
         .map(|reader| {
             let mut segment_local_map = vec![];
             segment_local_map.resize(reader.max_doc() as usize, None);
-            segment_local_map
+            if cancel.wants_cancel() {
+                return Err(crate::TantivyError::Cancelled);
+            }
+            Ok(segment_local_map)
         })
-        .collect();
+        .collect::<crate::Result<_>>()?;
     for (new_doc_id, old_doc_addr) in doc_id_mapping.iter_old_doc_addrs().enumerate() {
         let segment_map = &mut merged_doc_id_map[old_doc_addr.segment_ord as usize];
         segment_map[old_doc_addr.doc_id as usize] = Some(new_doc_id as DocId);
@@ -742,6 +756,7 @@ fn write_postings_merge(
     serializer: &mut InvertedIndexSerializer,
     fieldnorm_readers: FieldNormReaders,
     doc_id_mapping: &SegmentDocIdMapping,
+    cancel: &dyn CancelSentinel,
 ) -> crate::Result<()> {
     for (field, field_entry) in schema.fields() {
         if field_entry.is_indexed() {
@@ -753,6 +768,7 @@ fn write_postings_merge(
                 serializer,
                 fieldnorm_reader,
                 doc_id_mapping,
+                cancel,
             )?;
         }
     }

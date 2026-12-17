@@ -56,9 +56,9 @@ enum ReaderSortFieldAccessors {
 /// We do not allow segments with more than
 pub const MAX_DOC_LIMIT: u32 = 1 << 31;
 
-/// The number of doc address to procress before checking for cancellation.
-/// Chunks of roughly 2MB
-const DOC_ID_MAPPING_CHUNK_SIZE: usize = 2048 * 1024 / size_of::<DocAddress>();
+/// Roughly how much memory we want to allocate before checking for cancellation.
+/// Chunks of roughly 16MB
+const MEMORY_GROWTH_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 
 pub struct IndexMerger {
     index_settings: IndexSettings,
@@ -437,7 +437,11 @@ impl IndexMerger {
         // scales to total doc count, so allocate in increments and check for cancellation along the
         // way
         while doc_address_iter.peek().is_some() {
-            sorted_doc_ids.extend(doc_address_iter.by_ref().take(DOC_ID_MAPPING_CHUNK_SIZE));
+            sorted_doc_ids.extend(
+                doc_address_iter
+                    .by_ref()
+                    .take(MEMORY_GROWTH_CHUNK_SIZE / size_of::<DocAddress>()),
+            );
             if self.cancel.wants_cancel() {
                 return Err(TantivyError::Cancelled);
             }
@@ -532,7 +536,11 @@ impl IndexMerger {
         // way
         let mut mapping = Vec::new();
         while doc_address_iter.peek().is_some() {
-            mapping.extend(doc_address_iter.by_ref().take(DOC_ID_MAPPING_CHUNK_SIZE));
+            mapping.extend(
+                doc_address_iter
+                    .by_ref()
+                    .take(MEMORY_GROWTH_CHUNK_SIZE / size_of::<DocAddress>()),
+            );
             if self.cancel.wants_cancel() {
                 return Err(crate::TantivyError::Cancelled);
             }
