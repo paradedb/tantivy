@@ -11,7 +11,7 @@ pub(crate) mod soar;
 mod superkmeans;
 
 pub use superkmeans::{
-    AssignmentMode, SuperKMeansClusterer, DEFAULT_APPROXIMATE_MESO_PROBES,
+    AssignmentMode, SuperKMeansClusterer, DEFAULT_APPROXIMATE_MESO_PROBE_FRACTION,
     DEFAULT_TARGET_LEAF_SIZE, DESIRED_TRAINING_VECTORS_PER_LIST, MINIMUM_TRAINING_VECTORS_PER_LIST,
 };
 

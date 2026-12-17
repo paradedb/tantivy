@@ -20,8 +20,8 @@ use crate::{Result, TantivyError};
 
 /// Default [`SuperKMeansClusterer::with_target_leaf_size`].
 pub const DEFAULT_TARGET_LEAF_SIZE: usize = 200;
-/// Default meso cluster probe count when using approximate assignment.
-pub const DEFAULT_APPROXIMATE_MESO_PROBES: usize = 4;
+/// Default fraction of meso clusters probed when using approximate assignment.
+pub const DEFAULT_APPROXIMATE_MESO_PROBE_FRACTION: f32 = superkmeans::DEFAULT_MESO_PROBE_FRACTION;
 /// Desired training vectors per list when [`SuperKMeansClusterer::with_training_sample_ratio`] is
 /// `None`.
 pub const DESIRED_TRAINING_VECTORS_PER_LIST: usize = 128;
@@ -1582,11 +1582,11 @@ mod tests {
                 exact_clusterer
                     .clone()
                     .with_assignment_mode(AssignmentMode::Approximate {
-                        meso_probes: meso.rows,
+                        meso_probe_fraction: 1.0,
                     });
             let approx = exact_clusterer
                 .clone()
-                .with_assignment_mode(AssignmentMode::Approximate { meso_probes: 2 });
+                .with_assignment_mode(AssignmentMode::approximate());
 
             let mut src_exact = VecSource::new(values.clone(), dim);
             let mut src_full = VecSource::new(values.clone(), dim);

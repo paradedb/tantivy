@@ -2153,7 +2153,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 [[package]]
 name = "superkmeans-rs"
 version = "0.5.0"
-source = "git+https://github.com/paradedb/superkmeans-rs.git?rev=cbe7fcc6ee8ce6b88cd10ef3192c8f6eba056383#cbe7fcc6ee8ce6b88cd10ef3192c8f6eba056383"
+source = "git+https://github.com/paradedb/superkmeans-rs.git?rev=5e7b6e1c2f12ef1a77494b5de21973ee94a1f4ae#5e7b6e1c2f12ef1a77494b5de21973ee94a1f4ae"
 dependencies = [
  "matrixmultiply",
  "pkg-config",

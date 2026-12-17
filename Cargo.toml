@@ -104,7 +104,7 @@ parking_lot = "0.12.4"
 typetag = "0.2.21"
 unwrap-infallible = "1.0.0"
 serde-tuple-vec-map = "1.0.1"
-superkmeans = { git = "https://github.com/paradedb/superkmeans-rs.git", package = "superkmeans-rs", rev = "cbe7fcc6ee8ce6b88cd10ef3192c8f6eba056383" }
+superkmeans = { git = "https://github.com/paradedb/superkmeans-rs.git", package = "superkmeans-rs", rev = "5e7b6e1c2f12ef1a77494b5de21973ee94a1f4ae" }
 
 [target.'cfg(windows)'.dependencies]
 winapi = "0.3.9"
