@@ -68,13 +68,6 @@ pub struct IndexMerger {
 }
 
 impl IndexMerger {
-    fn total_num_new_docs(&self) -> usize {
-        self.readers
-            .iter()
-            .map(|reader| reader.num_docs() as usize)
-            .sum()
-    }
-
     fn collect_alive_bitsets(&self) -> Vec<Option<ReadOnlyBitSet>> {
         self.readers
             .iter()
@@ -444,9 +437,7 @@ impl IndexMerger {
         let sort_field_accessors = self.get_reader_with_sort_field_accessor(sort_by_field)?;
         // Loading the field accessor on demand causes a 15x regression
 
-        let total_num_new_docs = self.total_num_new_docs();
-
-        let mut sorted_doc_ids: Vec<DocAddress> = Vec::with_capacity(total_num_new_docs);
+        let mut sorted_doc_ids: Vec<DocAddress> = Vec::new();
 
         // K-way merge of alive doc ids across segments, ordered by the sort field.
         //

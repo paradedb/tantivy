@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 
-use common::cancel::extend_cancellable;
+use common::cancel::{Cancelled, extend_cancellable};
 use common::{BitSet, CountingWriter, ReadOnlyBitSet};
 use sstable::{SSTable, Streamer, TermOrdinal, VoidSSTable};
 
@@ -216,6 +216,9 @@ fn serialize_merged_dict(
                 match (alive_bitset_opt, bytes_column_opt) {
                     (Some(alive_bitset), Some(bytes_column)) => {
                         let term_bitset = compute_term_bitset(bytes_column, alive_bitset);
+                        if cancel() {
+                            return Err(io::Error::from(Cancelled));
+                        }
                         term_bitsets.push(Some(term_bitset));
                     }
                     _ => {

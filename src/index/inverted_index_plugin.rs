@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use columnar::MonotonicallyMappableToU64;
 use common::JsonPathWriter;
-use itertools::Itertools;
+use itertools::{repeat_n, Itertools};
 use measure_time::debug_time;
 use tokenizer_api::BoxTokenStream;
 
@@ -627,10 +627,8 @@ fn write_postings_for_field(
         .iter()
         .map(|reader| {
             let mut segment_local_map = vec![];
-            segment_local_map.resize(reader.max_doc() as usize, None);
-            if cancel.wants_cancel() {
-                return Err(crate::TantivyError::Cancelled);
-            }
+            let values = repeat_n(None, reader.max_doc() as usize);
+            extend_cancellable(&mut segment_local_map, values, cancel)?;
             Ok(segment_local_map)
         })
         .collect::<crate::Result<_>>()?;
