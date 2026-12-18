@@ -338,9 +338,11 @@ pub(super) fn block_maxscore_filtered<F: DocSet + ?Sized>(
 mod tests {
     use std::cell::Cell;
 
+    use proptest::prelude::*;
+
     use super::MIN_BOUND_WINDOW;
     use crate::collector::TopDocs;
-    use crate::query::{BooleanQuery, EnableScoring, Query, TermSetQuery};
+    use crate::query::{BooleanQuery, EnableScoring, Occur, Query, QueryClone, TermSetQuery};
     use crate::schema::{Schema, STRING, TEXT};
     use crate::{DocAddress, Index, Term};
 
@@ -350,6 +352,7 @@ mod tests {
 
     #[test]
     fn filtered_union_of_field_disjunctions_uses_block_maxscore() -> crate::Result<()> {
+        const PROPERTY_CASES: u32 = 32;
         const TOP_K: usize = 100;
         const MULTI_FIELD_HITS: usize = TOP_K / 2;
         let mut schema = Schema::builder();
@@ -377,23 +380,15 @@ mod tests {
         let terms = fields.map(|field| {
             ["parent", "enfant", "parent"].map(|token| Term::from_field_text(field, token))
         });
-        let by_field = terms.iter().map(|group| {
-            Box::new(BooleanQuery::new_multiterms_query(group.to_vec())) as Box<dyn Query>
-        });
-        let filtered = |query: BooleanQuery| {
-            let filter = TermSetQuery::new(
-                ["CC", "CA"].map(|court| Term::from_field_text(jurisdiction, court)),
-            );
-            BooleanQuery::intersection(vec![Box::new(query), Box::new(filter)])
-        };
+        let filter =
+            TermSetQuery::new(["CC", "CA"].map(|court| Term::from_field_text(jurisdiction, court)));
 
-        FILTERED_TERM_COUNT.set(0);
-        let nested = filtered(BooleanQuery::union(by_field.collect()));
-        let hits = searcher.search(&nested, &TopDocs::with_limit(TOP_K).order_by_score())?;
-        let flat_terms: Vec<_> = terms.into_iter().flatten().collect();
-        assert_eq!(FILTERED_TERM_COUNT.get(), flat_terms.len());
-        assert_eq!(hits.len(), TOP_K);
-        let flat = filtered(BooleanQuery::new_multiterms_query(flat_terms));
+        let flat_terms: Vec<_> = terms.iter().flatten().cloned().collect();
+        let term_count = flat_terms.len();
+        let flat = BooleanQuery::intersection(vec![
+            Box::new(BooleanQuery::new_multiterms_query(flat_terms)),
+            filter.box_clone(),
+        ]);
         let weight = flat.weight(EnableScoring::enabled_from_searcher(&searcher))?;
         let mut expected = Vec::new();
         let reader = searcher.segment_reader(0);
@@ -406,7 +401,40 @@ mod tests {
             expected[0].1.doc_id,
             reader.max_doc() - MULTI_FIELD_HITS as u32
         );
-        assert_eq!(hits, expected);
+
+        proptest!(ProptestConfig::with_cases(PROPERTY_CASES), |(
+            wrap_fields in prop::collection::vec(any::<bool>(), fields.len()),
+            inline_filter in any::<bool>(),
+            wrap_query in any::<bool>(),
+        )| {
+            let groups = terms.iter().zip(wrap_fields).map(|(terms, wrap)| {
+                let group = BooleanQuery::new_multiterms_query(terms.to_vec());
+                let group = if wrap {
+                    BooleanQuery::intersection(vec![Box::new(group)])
+                } else {
+                    group
+                };
+                Box::new(group) as Box<dyn Query>
+            });
+            let mut query = if inline_filter {
+                let mut clauses = vec![(Occur::Must, filter.box_clone())];
+                clauses.extend(groups.map(|group| (Occur::Should, group)));
+                BooleanQuery::with_minimum_required_clauses(clauses, 1)
+            } else {
+                BooleanQuery::intersection(vec![
+                    Box::new(BooleanQuery::union(groups.collect())),
+                    filter.box_clone(),
+                ])
+            };
+            if wrap_query {
+                query = BooleanQuery::intersection(vec![Box::new(query)]);
+            }
+            FILTERED_TERM_COUNT.set(0);
+            let hits = searcher.search(&query, &TopDocs::with_limit(TOP_K).order_by_score()).unwrap();
+            prop_assert_eq!(FILTERED_TERM_COUNT.get(), term_count);
+            prop_assert_eq!(hits.len(), TOP_K);
+            prop_assert_eq!(&hits, &expected);
+        });
         Ok(())
     }
 }
