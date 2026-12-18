@@ -257,9 +257,32 @@ impl BooleanQuery {
         self.minimum_number_should_match = minimum_number_should_match;
     }
 
+    fn is_disjunction(&self) -> bool {
+        self.minimum_number_should_match <= 1
+            && self
+                .clauses()
+                .iter()
+                .all(|(occur, _)| *occur == Occur::Should)
+    }
+
+    fn collect_disjuncts(&self, clauses: &mut Vec<(Occur, Box<dyn Query>)>) {
+        for (occur, query) in &self.subqueries {
+            match query.downcast_ref::<Self>() {
+                Some(child) if child.is_disjunction() => child.collect_disjuncts(clauses),
+                _ => clauses.push((*occur, query.box_clone())),
+            }
+        }
+    }
+
     /// Flattens nested conjunctions and disjunctions where possible, surfacing constituent
     /// term clauses so they can be combined for block-max optimization.
     pub(crate) fn flattened_clauses(&self) -> (Vec<(Occur, Box<dyn Query>)>, usize) {
+        if self.is_disjunction() {
+            let mut clauses = Vec::with_capacity(self.subqueries.len());
+            self.collect_disjuncts(&mut clauses);
+            return (clauses, self.minimum_number_should_match);
+        }
+
         if self.minimum_number_should_match != 0
             || self
                 .subqueries
@@ -309,8 +332,7 @@ impl BooleanQuery {
                         && !has_outer_should
                         && !flattened_disjunction
                     {
-                        // A standalone disjunction (such as `BooleanQuery::union`, which has
-                        // minimum_number_should_match == 0) or a conjunction already carrying a
+                        // A standalone disjunction or a conjunction already carrying a
                         // single required disjunction (`child_min_should == 1`, e.g. from an inner
                         // `and_query` before an outer range filter) requires at least 1 `Should`
                         // match alongside all `Must` clauses. When the parent has no outer

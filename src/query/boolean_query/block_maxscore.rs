@@ -80,6 +80,11 @@ pub(super) fn block_maxscore_filtered<F: DocSet + ?Sized>(
     min_window: u32,
     callback: &mut dyn FnMut(DocId, Score) -> Score,
 ) {
+    #[cfg(test)]
+    if filter.is_some() {
+        tests::FILTERED_TERM_COUNT.set(scorers.len());
+    }
+
     // Keep bounds conservative relative to rounding in the collector's f32 scores.
     let rounding = 1.0 + (scorers.len() + 1) as f64 * Score::EPSILON as f64;
     let mut inner_threshold = compute_inner_threshold(threshold, filter_boost);
@@ -326,5 +331,59 @@ pub(super) fn block_maxscore_filtered<F: DocSet + ?Sized>(
             }
         }
         start = end;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use crate::collector::TopDocs;
+    use crate::query::{BooleanQuery, Query, TermSetQuery};
+    use crate::schema::{Schema, STRING, TEXT};
+    use crate::{Index, Term};
+
+    thread_local! {
+        pub(super) static FILTERED_TERM_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn filtered_union_of_field_disjunctions_uses_block_maxscore() -> crate::Result<()> {
+        const TOP_K: usize = 100;
+        let mut schema = Schema::builder();
+        let fields = ["title", "summary", "keywords", "full_text"]
+            .map(|name| schema.add_text_field(name, TEXT));
+        let jurisdiction = schema.add_text_field("jurisdiction", STRING);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_for_tests()?;
+        for field in fields.into_iter().cycle().take(TOP_K) {
+            writer.add_document(doc!(field => "parent", jurisdiction => "CC"))?;
+            writer.add_document(doc!(field => "enfant", jurisdiction => "CA"))?;
+            writer.add_document(doc!(field => "parent enfant", jurisdiction => "other"))?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let terms = fields.map(|field| {
+            ["parent", "enfant", "parent"].map(|token| Term::from_field_text(field, token))
+        });
+        let by_field = terms.iter().map(|group| {
+            Box::new(BooleanQuery::new_multiterms_query(group.to_vec())) as Box<dyn Query>
+        });
+        let search = |query: BooleanQuery| {
+            let filter = TermSetQuery::new(
+                ["CC", "CA"].map(|court| Term::from_field_text(jurisdiction, court)),
+            );
+            let query = BooleanQuery::intersection(vec![Box::new(query), Box::new(filter)]);
+            searcher.search(&query, &TopDocs::with_limit(TOP_K).order_by_score())
+        };
+
+        FILTERED_TERM_COUNT.set(0);
+        let hits = search(BooleanQuery::union(by_field.collect()))?;
+        let flat_terms: Vec<_> = terms.into_iter().flatten().collect();
+        assert_eq!(FILTERED_TERM_COUNT.get(), flat_terms.len());
+        assert_eq!(hits.len(), TOP_K);
+        let flat = BooleanQuery::new_multiterms_query(flat_terms);
+        assert_eq!(hits, search(flat)?);
+        Ok(())
     }
 }
