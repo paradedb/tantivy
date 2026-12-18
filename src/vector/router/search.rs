@@ -1,12 +1,13 @@
 //! Level traversal and precision-stage composition over data-only vector sources.
 
-use super::arena::VectorArena;
+use super::arena::{HeldRows, VectorArena};
 use super::candidate::Candidate;
 #[cfg(test)]
 use super::scoring::{score_initial, RouterQueries};
 use super::source::VectorSource;
 use super::stacked::levels::{ClusterId, StackedIvf, StackedSearchStats};
-use crate::vector::distance::Similarity;
+use crate::schema::Metric;
+use crate::vector::distance::{l2_squared_bytes_each, l2_squared_each, Similarity};
 use crate::vector::search::prepared::VectorQuery;
 use crate::vector::VectorElement;
 
@@ -312,8 +313,51 @@ pub(crate) fn rank<S: VectorSource, T: VectorElement>(
     search(level, query, k, policy, OutputPrecision::Exact)
 }
 
-/// Exact reads are grouped into contiguous selected runs. The heap stores
-/// canonical identities, so changing read order does not change tie breaking.
+/// Hands `each` every one of `rows`, ascending, with its exact similarity to `query`. Rows held in
+/// memory are scored several at a time under L2; others are read a run of consecutive rows at a
+/// time.
+pub(crate) fn score_exact<S: VectorArena<Elem = f32>, T: VectorElement>(
+    source: &S,
+    query: &VectorQuery<T>,
+    rows: &[ClusterId],
+    mut each: impl FnMut(ClusterId, Similarity),
+) {
+    let vector = query.widened();
+    let dim = vector.len();
+    if let (Metric::L2, Some(held)) = (query.metric(), source.held()) {
+        let scored = |row, distance: f32| each(row, Similarity::new(-distance));
+        let from = |row: ClusterId| usize::from(row) * dim;
+        match held {
+            HeldRows::Values(held) => {
+                let rows = rows.iter().map(|&row| (row, &held[from(row)..][..dim]));
+                l2_squared_each(vector, rows, scored);
+            }
+            HeldRows::Bytes(held) => {
+                let stride = f32::SIZE_BYTES;
+                let row = |row| &held[from(row) * stride..][..dim * stride];
+                l2_squared_bytes_each(vector, rows.iter().map(|&at| (at, row(at))), scored);
+            }
+        }
+        return;
+    }
+    let mut scores = Vec::new();
+    for run in rows.chunk_by(|a, b| b.0 == a.0 + 1) {
+        let first = usize::from(run[0]);
+        source.batch_similarity(
+            vector,
+            query.metric(),
+            query.routing_norm(),
+            first..first + run.len(),
+            &mut scores,
+        );
+        for (&row, &score) in run.iter().zip(&scores) {
+            each(row, score);
+        }
+    }
+}
+
+/// The `k` of `candidates` that score best exactly, best first.
+#[cfg(test)]
 pub(crate) fn rerank_exact<S: VectorArena<Elem = f32>, T: VectorElement>(
     source: &S,
     query: &VectorQuery<T>,
@@ -323,26 +367,8 @@ pub(crate) fn rerank_exact<S: VectorArena<Elem = f32>, T: VectorElement>(
     let mut rows: Vec<_> = candidates.iter().map(|c| c.node).collect();
     rows.sort_unstable();
     let mut result = TopCandidates::new(k);
-    let mut scores = Vec::new();
-    let mut start = 0;
-    while start < rows.len() {
-        let mut end = start + 1;
-        while end < rows.len() && rows[end].0 == rows[end - 1].0 + 1 {
-            end += 1;
-        }
-        let first = rows[start].0 as usize;
-        source.batch_similarity(
-            query.widened(),
-            query.metric(),
-            query.routing_norm(),
-            first..first + end - start,
-            &mut scores,
-        );
-        for (&node, &sim) in rows[start..end].iter().zip(&scores) {
-            result.offer(Candidate { node, sim });
-        }
-        start = end;
-    }
+    let offer = |node, sim| result.offer(Candidate { node, sim });
+    score_exact(source, query, &rows, offer);
     result.into_sorted()
 }
 

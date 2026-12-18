@@ -5,7 +5,7 @@ use crate::vector::router::arena::VectorArena;
 use crate::vector::router::candidate::Candidate;
 use crate::vector::router::scoring::{score_initial, RouterQueries};
 use crate::vector::router::search::{
-    lists_to_open, rerank_exact, OutputPrecision, ScoreBuffer, SearchPolicy, TopCandidates,
+    lists_to_open, score_exact, OutputPrecision, ScoreBuffer, SearchPolicy, TopCandidates,
 };
 use crate::vector::router::source::VectorSource;
 use crate::vector::search::prepared::VectorQuery;
@@ -242,23 +242,18 @@ impl<'a, S: VectorSource> StackedRouting<'a, S> {
                 .filter(|source| source.compressed().is_some())
                 .and_then(VectorSource::raw)
             {
-                let rows: Vec<_> = selected[start..end]
-                    .iter()
-                    .map(|c| Candidate {
-                        sim: c.sim,
-                        node: ClusterId(c.node.1),
+                let rows = selected[start..end].iter();
+                let rows: Vec<_> = rows.map(|c| ClusterId(c.node.1)).collect();
+                let offer = |row: ClusterId, sim| {
+                    best.offer(Candidate {
+                        sim,
+                        node: (segment, row.0),
                     })
-                    .collect();
-                let exact = self.measure(segment, || rerank_exact(raw, query, &rows, rows.len()));
+                };
+                self.measure(segment, || score_exact(raw, query, &rows, offer));
                 stats[segment].members_scored += rows.len();
                 if leaf {
                     stats[segment].leaf_exact_scored += rows.len();
-                }
-                for candidate in exact {
-                    best.offer(Candidate {
-                        sim: candidate.sim,
-                        node: (segment, candidate.node.0),
-                    });
                 }
             } else {
                 for &candidate in &selected[start..end] {

@@ -116,6 +116,189 @@ pub fn dot<T: VectorElement>(a: &[T], b: &[T]) -> f32 {
     acc
 }
 
+/// [`l2_squared`] of `a` and each of `b`, to the bit.
+#[inline]
+pub fn l2_squared_many<const N: usize>(a: &[f32], b: [&[f32]; N]) -> [f32; N] {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    return neon::score_rows::<true, N>(a, b);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    b.map(|b| l2_squared(a, b))
+}
+
+/// [`dot`] of `a` and each of `b`, to the bit.
+#[inline]
+pub fn dot_many<const N: usize>(a: &[f32], b: [&[f32]; N]) -> [f32; N] {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    return neon::score_rows::<false, N>(a, b);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    b.map(|b| dot(a, b))
+}
+
+/// [`l2_squared_bytes`] of `query` and each of `docs`, to the bit.
+#[inline]
+pub fn l2_squared_bytes_many<const N: usize>(query: &[f32], docs: [&[u8]; N]) -> [f32; N] {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    return neon::score_encoded_rows::<true, N>(query, docs);
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    docs.map(|doc| l2_squared_bytes(query, doc))
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon {
+    use std::arch::aarch64::*;
+
+    use super::LANES;
+    #[cfg(doc)]
+    use super::{dot, l2_squared};
+
+    /// The registers [`LANES`] sums take.
+    const REGISTERS: usize = LANES / 4;
+
+    /// [`score`] of rows held as values.
+    #[inline]
+    pub(super) fn score_rows<const L2: bool, const N: usize>(
+        a: &[f32],
+        b: [&[f32]; N],
+    ) -> [f32; N] {
+        assert!(b.iter().all(|b| b.len() == a.len()));
+        // SAFETY: each of `b` holds as many values as `a`, asserted above.
+        unsafe { score::<L2, N>(a, b.map(<[f32]>::as_ptr)) }
+    }
+
+    /// [`score`] of rows held as little-endian bytes.
+    #[cfg(target_endian = "little")]
+    #[inline]
+    pub(super) fn score_encoded_rows<const L2: bool, const N: usize>(
+        a: &[f32],
+        b: [&[u8]; N],
+    ) -> [f32; N] {
+        assert!(b.iter().all(|b| b.len() == size_of_val(a)));
+        // SAFETY: each of `b` holds the bytes of as many values as `a`, asserted above, and every
+        // four bytes are a value in the target's byte order.
+        unsafe { score::<L2, N>(a, b.map(|b| b.as_ptr().cast())) }
+    }
+
+    /// [`l2_squared`] (`L2`) or [`dot`] of `a` and each of `b`, in one pass over `a`.
+    ///
+    /// A score's additions each wait for the one before in their lane, and a row out of cache for
+    /// its first lines; the rows wait together. Every lane adds what it does for a row alone in
+    /// the same order, so the scores have the same bits.
+    ///
+    /// # Safety
+    ///
+    /// Each of `b` points at `a.len()` readable values, of any alignment.
+    #[inline]
+    unsafe fn score<const L2: bool, const N: usize>(a: &[f32], b: [*const f32; N]) -> [f32; N] {
+        let whole = a.len() / LANES * LANES;
+        // SAFETY: NEON is enabled for the whole build, or this module is not compiled.
+        let mut sums = [[unsafe { vdupq_n_f32(0.0) }; REGISTERS]; N];
+        for at in (0..whole).step_by(LANES) {
+            for register in 0..REGISTERS {
+                let from = at + 4 * register;
+                // SAFETY: `from + 4 <= at + LANES <= whole <= a.len()`, the values the caller
+                // guarantees behind each of `b`. The load takes any alignment. NEON is enabled as
+                // above.
+                unsafe {
+                    let x = vld1q_f32(a.as_ptr().add(from));
+                    for (sums, b) in sums.iter_mut().zip(b) {
+                        let y = vld1q_f32(b.add(from));
+                        let term = if L2 {
+                            let apart = vsubq_f32(x, y);
+                            vmulq_f32(apart, apart)
+                        } else {
+                            vmulq_f32(x, y)
+                        };
+                        sums[register] = vaddq_f32(sums[register], term);
+                    }
+                }
+            }
+        }
+        std::array::from_fn(|of| {
+            let mut lanes = [0f32; LANES];
+            for (lanes, &sums) in lanes.as_chunks_mut::<4>().0.iter_mut().zip(&sums[of]) {
+                // SAFETY: the chunk holds four values. NEON is enabled as above.
+                unsafe { vst1q_f32(lanes.as_mut_ptr(), sums) };
+            }
+            let mut score: f32 = lanes.iter().sum();
+            for (at, &x) in a.iter().enumerate().skip(whole) {
+                // SAFETY: `at < a.len()`, the values the caller guarantees behind each of `b`.
+                let y = unsafe { b[of].add(at).read_unaligned() };
+                score += if L2 { (x - y) * (x - y) } else { x * y };
+            }
+            score
+        })
+    }
+}
+
+/// Hands `each` every item of `rows` with its squared distance from `one`'s vector, in order:
+/// `four` and `one` score that many rows at once.
+#[inline]
+fn score_each<I, R>(
+    rows: impl IntoIterator<Item = (I, R)>,
+    four: impl Fn([R; 4]) -> [f32; 4],
+    one: impl Fn(R) -> f32,
+    mut each: impl FnMut(I, f32),
+) {
+    let mut rows = rows.into_iter().fuse();
+    loop {
+        match std::array::from_fn(|_| rows.next()) {
+            [Some(a), Some(b), Some(c), Some(d)] => {
+                let items = [a.0, b.0, c.0, d.0];
+                for (item, score) in items.into_iter().zip(four([a.1, b.1, c.1, d.1])) {
+                    each(item, score);
+                }
+            }
+            last => {
+                for (item, row) in last.into_iter().flatten() {
+                    each(item, one(row));
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// Hands `each` every item of `rows` with the [`l2_squared`] of its row from `a`, in order.
+#[inline]
+pub(crate) fn l2_squared_each<'a, I>(
+    a: &[f32],
+    rows: impl IntoIterator<Item = (I, &'a [f32])>,
+    each: impl FnMut(I, f32),
+) {
+    let four = |rows| l2_squared_many::<4>(a, rows);
+    score_each(rows, four, |row| l2_squared(a, row), each);
+}
+
+/// Hands `each` every item of `rows` with the [`dot`] of `a` and its row, in order.
+#[inline]
+pub(crate) fn dot_each<'a, I>(
+    a: &[f32],
+    rows: impl IntoIterator<Item = (I, &'a [f32])>,
+    each: impl FnMut(I, f32),
+) {
+    let four = |rows| dot_many::<4>(a, rows);
+    score_each(rows, four, |row| dot(a, row), each);
+}
+
+/// [`l2_squared_each`] of rows held as little-endian bytes.
+#[inline]
+pub(crate) fn l2_squared_bytes_each<'a, I>(
+    a: &[f32],
+    rows: impl IntoIterator<Item = (I, &'a [u8])>,
+    each: impl FnMut(I, f32),
+) {
+    let four = |rows| l2_squared_bytes_many::<4>(a, rows);
+    score_each(rows, four, |row| l2_squared_bytes(a, row), each);
+}
+
 /// Sum of squares (squared L2 norm).
 #[inline]
 pub(crate) fn norm_squared<T: VectorElement>(a: &[T]) -> f32 {
@@ -478,8 +661,56 @@ impl Metric {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
     use crate::schema::{Metric, VectorOptions};
+
+    proptest! {
+        /// Rows scored together score as each does alone, to the bit, at every length and held
+        /// as values or as bytes.
+        #[test]
+        fn rows_score_together_as_alone(
+            rows in (0usize..70).prop_flat_map(|dim| {
+                proptest::collection::vec(proptest::collection::vec(-4.0f32..4.0, dim), 5..14)
+            }),
+        ) {
+            let (a, others) = rows.split_first().unwrap();
+            // An odd offset leaves every value unaligned.
+            let encoded: Vec<Vec<u8>> = others
+                .iter()
+                .map(|row| {
+                    let bytes = row.iter().flat_map(|value| value.to_le_bytes());
+                    std::iter::once(0).chain(bytes).collect()
+                })
+                .collect();
+            let alone = |score: &dyn Fn(&[f32], &[f32]) -> f32| -> Vec<u32> {
+                others.iter().map(|b| score(a, b).to_bits()).collect()
+            };
+            let (l2, dots) = (alone(&l2_squared), alone(&dot));
+            let bits = |scores: &[f32]| scores.iter().map(|s| s.to_bits()).collect::<Vec<_>>();
+            let four = std::array::from_fn(|at| &others[at][..]);
+            let two = std::array::from_fn(|at| &others[at][..]);
+            prop_assert_eq!(bits(&l2_squared_many::<4>(a, four)), &l2[..4]);
+            prop_assert_eq!(bits(&l2_squared_many::<2>(a, two)), &l2[..2]);
+            prop_assert_eq!(bits(&dot_many::<4>(a, four)), &dots[..4]);
+            prop_assert_eq!(bits(&dot_many::<2>(a, two)), &dots[..2]);
+            let in_order: Vec<_> = l2.into_iter().enumerate().collect();
+            let mut each = Vec::new();
+            let values = others.iter().map(|row| &row[..]).enumerate();
+            l2_squared_each(a, values, |at, distance| each.push((at, distance.to_bits())));
+            prop_assert_eq!(&each, &in_order);
+            each.clear();
+            let values = others.iter().map(|row| &row[..]).enumerate();
+            dot_each(a, values, |at, product| each.push((at, product.to_bits())));
+            prop_assert_eq!(each, dots.into_iter().enumerate().collect::<Vec<_>>());
+            let mut each = Vec::new();
+            each.clear();
+            let bytes = encoded.iter().map(|row| &row[1..]).enumerate();
+            l2_squared_bytes_each(a, bytes, |at, distance| each.push((at, distance.to_bits())));
+            prop_assert_eq!(&each, &in_order);
+        }
+    }
 
     /// The cosine add path writes the same bytes as normalizing with the norm computed inside the
     /// normalization, which is how rows were normalized before the add path validated them,
