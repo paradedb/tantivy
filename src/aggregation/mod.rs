@@ -210,7 +210,8 @@ pub type DocVisibilityFilterFactory =
 /// that stops collecting once every [row count](metric::RowCountAggregation) is above its
 /// limit. See [`AggregationCollector::count_progress`].
 ///
-/// A request made of filters and row counts has one count for each of them: its documents.
+/// A request made of row counts, and of filters that hold row counts, has one count for
+/// each of them: its documents.
 /// The collectors add to the progress every few blocks, or every few thousand documents
 /// when they are collected one by one, and at the end of a segment, so it can trail what
 /// was collected.
@@ -227,13 +228,22 @@ struct CountTotal {
 
 impl CountProgress {
     /// The progress of `request`. `None` when it has no row count, or holds anything but
-    /// filters and row counts, which the collectors do not report on.
+    /// row counts and the filters around them: another aggregation needs every document.
     fn of(request: &agg_req::Aggregations) -> Option<Self> {
         fn push(request: &agg_req::Aggregations, counts: &mut Vec<CountTotal>) -> Option<()> {
             for (_, aggregation) in agg_data::in_name_order(request) {
                 let up_to = match &aggregation.agg {
-                    agg_req::AggregationVariants::Filter(_) => None,
+                    // A row count, which is a count with a limit.
                     agg_req::AggregationVariants::RowCount(count) => Some(count.up_to.get()),
+                    // A filter around row counts: they have the limits, the filter has none.
+                    // The call below applies these rules to what it holds.
+                    agg_req::AggregationVariants::Filter(_)
+                        if !aggregation.sub_aggregation.is_empty() =>
+                    {
+                        None
+                    }
+                    // Anything else needs every document, a filter on its own included, so
+                    // this request cannot be stopped early.
                     _ => return None,
                 };
                 counts.push(CountTotal {
@@ -255,8 +265,9 @@ impl CountProgress {
     }
 
     /// True once every row count is above its limit: collecting more cannot change the
-    /// result of a row count. A filter has no limit and does not hold this back, so its own
-    /// document count is complete only when everything is collected.
+    /// result of a row count. A filter has no limit and does not hold this back: it is
+    /// there for the row counts beneath it, and a caller that stops here leaves the
+    /// filter's own document count short.
     pub fn all_reached(&self) -> bool {
         self.counts.iter().all(|count| {
             count

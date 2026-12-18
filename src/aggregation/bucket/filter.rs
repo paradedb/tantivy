@@ -1084,16 +1084,19 @@ mod tests {
     fn test_count_progress_cover_a_row_count() -> crate::Result<()> {
         let (result, totals) = search_with_count_progress(json!({
             "capped": { "count": { "up_to": 2 } },
-            "electronics": { "filter": "category:electronics" }
+            "electronics": {
+                "filter": "category:electronics",
+                "aggs": { "n": { "count": { "up_to": 10 } } }
+            }
         }))?;
         assert_agg_results!(
             &result,
             json!({
                 "capped": { "value": 2, "relation": "gte" },
-                "electronics": { "doc_count": 2 }
+                "electronics": { "doc_count": 2, "n": { "value": 2, "relation": "eq" } }
             })
         );
-        assert_eq!(totals, vec![4, 2]);
+        assert_eq!(totals, vec![4, 2, 2]);
         Ok(())
     }
 
@@ -1127,27 +1130,37 @@ mod tests {
     #[test]
     fn test_count_progress_add_up_over_segments() -> crate::Result<()> {
         let (result, totals) = search_with_count_progress(json!({
-            "all": { "filter": "*" },
             "electronics": {
                 "filter": "category:electronics",
-                "aggs": { "in_stock": { "filter": "in_stock:true" } }
+                "aggs": {
+                    "in_stock": {
+                        "filter": "in_stock:true",
+                        "aggs": { "n": { "count": { "up_to": 10 } } }
+                    }
+                }
             },
-            "in_stock": { "filter": "in_stock:true" },
+            "in_stock": {
+                "filter": "in_stock:true",
+                "aggs": { "n": { "count": { "up_to": 10 } } }
+            },
             "rows": { "count": { "up_to": 10 } }
         }))?;
 
         assert_agg_results!(
             &result,
             json!({
-                "all": { "doc_count": 4 },
-                "electronics": { "doc_count": 2, "in_stock": { "doc_count": 2 } },
-                "in_stock": { "doc_count": 3 },
+                "electronics": {
+                    "doc_count": 2,
+                    "in_stock": { "doc_count": 2, "n": { "value": 2, "relation": "eq" } }
+                },
+                "in_stock": { "doc_count": 3, "n": { "value": 3, "relation": "eq" } },
                 "rows": { "value": 4, "relation": "eq" }
             })
         );
         // One total per filter and row count, each the sum over both segments, in name
-        // order: `all`, `electronics`, its `in_stock`, the outer `in_stock`, then `rows`.
-        assert_eq!(totals, vec![4, 2, 2, 3, 4]);
+        // order: `electronics`, its `in_stock` and the `n` of that, the outer `in_stock`
+        // and its `n`, then `rows`.
+        assert_eq!(totals, vec![2, 2, 2, 3, 3, 4]);
         Ok(())
     }
 
@@ -1156,7 +1169,7 @@ mod tests {
         // The first segment holds one electronics document, so `clothing` and the
         // filter under it are empty there. `all` still has to report that segment.
         let (result, totals) = search_with_count_progress(json!({
-            "all": { "filter": "*" },
+            "all": { "count": { "up_to": 10 } },
             "clothing": {
                 "filter": "category:clothing",
                 "aggs": { "out_of_stock": { "count": { "up_to": 10 } } }
@@ -1166,7 +1179,7 @@ mod tests {
         assert_agg_results!(
             &result,
             json!({
-                "all": { "doc_count": 4 },
+                "all": { "value": 4, "relation": "eq" },
                 "clothing": {
                     "doc_count": 1,
                     "out_of_stock": { "value": 1, "relation": "eq" }
@@ -1219,6 +1232,21 @@ mod tests {
         assert!(CountProgress::of(&serde_json::from_value(request).unwrap()).is_none());
         let filters = json!({ "all": { "filter": "*" } });
         assert!(CountProgress::of(&serde_json::from_value(filters).unwrap()).is_none());
+    }
+
+    #[test]
+    fn test_count_progress_is_not_kept_beside_a_filter_asked_for_its_own_count() {
+        // Stopping at the row count's limit would cut the count of `electronics` short.
+        for electronics in [
+            json!({ "filter": "category:electronics" }),
+            json!({ "filter": "*", "aggs": { "all": { "filter": "category:electronics" } } }),
+        ] {
+            let request = json!({
+                "capped": { "count": { "up_to": 2 } },
+                "electronics": electronics
+            });
+            assert!(CountProgress::of(&serde_json::from_value(request).unwrap()).is_none());
+        }
     }
 
     #[test]
