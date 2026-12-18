@@ -68,6 +68,19 @@ impl QueryRotationPlan {
         }
     }
 
+    /// Applies one layer's transform to each row of `rows`, as [`Self::rotate_layer_in_place`]
+    /// does to a row alone. Grows `scratch` to what it needs.
+    ///
+    /// # Panics
+    ///
+    /// Panics for an invalid layer or when `rows` is not a whole number of rows.
+    pub fn rotate_rows_in_place(&self, layer: usize, rows: &mut [f32], scratch: &mut Vec<f32>) {
+        assert_eq!(rows.len() % self.d, 0);
+        if let Some(rotation) = &self.rotations[layer] {
+            rotation.apply_rows(rows, scratch);
+        }
+    }
+
     /// Prepares a single sign representation without requiring grid metadata.
     ///
     /// # Panics
