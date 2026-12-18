@@ -37,6 +37,18 @@ pub trait VectorArena {
         rows: Range<usize>,
         out: &mut Vec<Similarity>,
     );
+
+    /// Every row one after the other, when the arena holds them in memory.
+    fn held(&self) -> Option<HeldRows<'_, Self::Elem>> {
+        None
+    }
+}
+
+/// The rows of an arena that holds them in memory.
+pub enum HeldRows<'a, T> {
+    Values(&'a [T]),
+    /// Little-endian values.
+    Bytes(&'a [u8]),
 }
 
 /// Any `[T]`-shaped storage (`&[T]`, `Vec<T>`, …), scored with the typed kernels.
@@ -67,6 +79,10 @@ impl<T: VectorElement, S: std::ops::Deref<Target = [T]>> VectorArena for S {
         out.extend(rows.map(|row| {
             metric.similarity_with_query_norm(query, &self[row * dim..][..dim], query_norm)
         }));
+    }
+
+    fn held(&self) -> Option<HeldRows<'_, T>> {
+        Some(HeldRows::Values(self))
     }
 }
 
@@ -138,16 +154,30 @@ impl<T: VectorElement> VectorArena for FileSliceArena<T> {
             return;
         }
         let stride = query.len() * T::SIZE_BYTES;
-        let bytes = self
-            .slice
-            .slice(rows.start * stride..rows.end * stride)
-            .read_bytes()
-            .expect("failed to read vector arena rows");
+        let range = rows.start * stride..rows.end * stride;
+        // Rows held in memory are borrowed: a read counts a reference on the file's bytes, which
+        // threads that score one arena would contend on.
+        let read;
+        let bytes = match self.slice.as_slice() {
+            Some(held) => &held[range],
+            None => {
+                read = self
+                    .slice
+                    .slice(range)
+                    .read_bytes()
+                    .expect("failed to read vector arena rows");
+                read.as_slice()
+            }
+        };
         out.extend(
             bytes
                 .chunks_exact(stride)
                 .map(|row| metric.similarity_bytes_with_query_norm(query, row, query_norm)),
         );
+    }
+
+    fn held(&self) -> Option<HeldRows<'_, T>> {
+        self.slice.as_slice().map(HeldRows::Bytes)
     }
 }
 
