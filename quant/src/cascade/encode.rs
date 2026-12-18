@@ -13,7 +13,7 @@ use crate::grid::{
 };
 use crate::model::f16::{f16_to_f32, f32_to_f16};
 use crate::model::Grid;
-use crate::sign::{encode_f32 as encode_sign, unpack as unpack_sign};
+use crate::sign::{encode_f32 as encode_sign, pack as pack_signs, unpack as unpack_sign};
 
 /// Encoded layers for one vector.
 #[derive(Clone, Debug)]
@@ -92,7 +92,8 @@ impl BatchEncodeWorkspace {
         self.prefix_reconstructions.reserve(rows * d);
         self.prefix_dots.reserve(rows);
         self.encoded.residual_norms_squared.reserve(rows);
-        self.rotation_scratch.resize(d, 0.0);
+        self.rotation_scratch
+            .resize(crate::rotation::rows_scratch_len(d), 0.0);
         self.sign_words.resize(d.div_ceil(64), 0);
         self.grid_code_scratch.resize(d, 0);
         self.encoded
@@ -309,6 +310,104 @@ where
     workspace.encoded
 }
 
+/// `rows` rows in groups of eight, then four, two and one: the rows whose sums run side by side.
+/// Eight additions at once outlast the wait of one for the one before it.
+fn side_by_side(rows: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let mut first = 0;
+    std::iter::from_fn(move || {
+        let len = match rows - first {
+            0 => return None,
+            8.. => 8,
+            4.. => 4,
+            2.. => 2,
+            _ => 1,
+        };
+        first += len;
+        Some(first - len..first)
+    })
+}
+
+/// The scale [`encode_sign`] gives each of `N` rows: the mean of the absolute values, added in
+/// value order.
+fn mean_absolutes<const N: usize>(rows: &[f32]) -> [f32; N] {
+    let d = rows.len() / N;
+    assert_eq!(rows.len(), N * d);
+    let rows: [&[f32]; N] = std::array::from_fn(|row| &rows[row * d..][..d]);
+    let mut sums = [0.0_f32; N];
+    for at in 0..d {
+        for (sum, row) in sums.iter_mut().zip(rows) {
+            *sum += row[at].abs();
+        }
+    }
+    sums.map(|sum| sum / d as f32)
+}
+
+/// Appends the gamma and the corrected error of each of `N` rows after a layer, from what the
+/// layers leave of the rows, `residuals`, and the sum of what they reconstruct.
+fn push_gammas<const N: usize>(
+    residuals: &[f32],
+    reconstructions: &[f32],
+    norms_squared: &[f32],
+    prefix_dots: &mut [f64],
+    gammas: &mut Vec<u16>,
+    corrected_error_ratios: &mut Vec<u16>,
+) {
+    let dots = sums_side_by_side::<N>(residuals, reconstructions, |_, residual, reconstruction| {
+        (residual + reconstruction) * reconstruction
+    });
+    prefix_dots.copy_from_slice(&dots);
+    let rounded: [GammaRoundTrip; N] =
+        std::array::from_fn(|row| gamma_round_trip(f64::from(norms_squared[row]), dots[row]));
+    let left: [f64; N] = std::array::from_fn(|row| 1.0 - f64::from(rounded[row].f16_value()));
+    let errors = sums_side_by_side::<N>(residuals, reconstructions, |row, residual, value| {
+        (residual + left[row] * value).powi(2)
+    });
+    for row in 0..N {
+        gammas.push(rounded[row].f16);
+        let norm_squared = f64::from(norms_squared[row]);
+        corrected_error_ratios
+            .push(corrected_error_ratio_round_trip(norm_squared, errors[row]).f16);
+    }
+}
+
+/// Per row of `N`, the sum over its values of `term(row, residual, reconstruction)`, added in
+/// value order: to the bit, the sum the row has alone. An addition waits for the one before it in
+/// its sum, so the additions of `N` rows run in the time one row's take.
+fn sums_side_by_side<const N: usize>(
+    residuals: &[f32],
+    reconstructions: &[f32],
+    term: impl Fn(usize, f64, f64) -> f64,
+) -> [f64; N] {
+    /// Values whose terms are held at once: the terms of eight rows fit a first-level cache.
+    const BLOCK: usize = 64;
+    let d = residuals.len() / N;
+    assert_eq!(residuals.len(), N * d);
+    assert_eq!(reconstructions.len(), N * d);
+    // What an empty sum is: adding the first term to it keeps the term's bits.
+    let mut sums = [std::iter::empty::<f64>().sum::<f64>(); N];
+    let mut terms = [[0.0_f64; BLOCK]; N];
+    let mut start = 0;
+    while start < d {
+        let len = BLOCK.min(d - start);
+        for (row, terms) in terms.iter_mut().enumerate() {
+            let values = row * d + start..row * d + start + len;
+            let values = residuals[values.clone()]
+                .iter()
+                .zip(&reconstructions[values]);
+            for (to, (&residual, &reconstruction)) in terms.iter_mut().zip(values) {
+                *to = term(row, f64::from(residual), f64::from(reconstruction));
+            }
+        }
+        for at in 0..len {
+            for (sum, terms) in sums.iter_mut().zip(&terms) {
+                *sum += terms[at];
+            }
+        }
+        start += len;
+    }
+    sums
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_batch_in_place_reusing<F>(
     vectors: &mut [f32],
@@ -349,7 +448,6 @@ fn encode_batch_in_place_reusing<F>(
     }
     prefix_dots.clear();
     prefix_dots.resize(rows, 0.0);
-    rotation_scratch.resize(d, 0.0);
     sign_words.resize(d.div_ceil(64), 0);
     grid_code_scratch.resize(d, 0);
     encoded.rows = rows;
@@ -367,17 +465,10 @@ fn encode_batch_in_place_reusing<F>(
     let mut prefix_is_zero = true;
     for (layer, (spec, grid)) in specs.iter().zip(grids).enumerate() {
         if spec.rotation != Rotation::None {
-            for row in vectors.chunks_exact_mut(d) {
-                centroid
-                    .rotation_plan
-                    .rotate_layer_in_place(layer, row, rotation_scratch);
-            }
+            let plan = &centroid.rotation_plan;
+            plan.rotate_rows_in_place(layer, vectors, rotation_scratch);
             if !prefix_is_zero {
-                for row in prefix_reconstructions.chunks_exact_mut(d) {
-                    centroid
-                        .rotation_plan
-                        .rotate_layer_in_place(layer, row, rotation_scratch);
-                }
+                plan.rotate_rows_in_place(layer, prefix_reconstructions, rotation_scratch);
             }
         }
         prefix_is_zero = false;
@@ -413,6 +504,17 @@ fn encode_batch_in_place_reusing<F>(
             grid_points[..grid.points.len()].copy_from_slice(&grid.points);
         }
 
+        if spec.kind == LayerKind::Sign {
+            for group in side_by_side(rows) {
+                let values = &vectors[group.start * d..group.end * d];
+                match group.len() {
+                    8 => scales.extend(mean_absolutes::<8>(values)),
+                    4 => scales.extend(mean_absolutes::<4>(values)),
+                    2 => scales.extend(mean_absolutes::<2>(values)),
+                    _ => scales.extend(mean_absolutes::<1>(values)),
+                }
+            }
+        }
         for (row_index, (residual, prefix_reconstruction)) in vectors
             .chunks_exact_mut(d)
             .zip(prefix_reconstructions.chunks_exact_mut(d))
@@ -420,7 +522,8 @@ fn encode_batch_in_place_reusing<F>(
         {
             match spec.kind {
                 LayerKind::Sign => {
-                    let scale = encode_sign(residual, sign_words);
+                    let scale = scales[row_index];
+                    pack_signs(residual, sign_words);
                     // Equals `scale * 1.0` or `scale * -1.0` for every non-NaN scale.
                     let scale_bits = scale.to_bits();
                     let signed_scale = |word: u64, j: usize| {
@@ -463,7 +566,6 @@ fn encode_batch_in_place_reusing<F>(
                     for &word in sign_words.iter() {
                         codes.extend_from_slice(&word.to_le_bytes());
                     }
-                    scales.push(scale);
                     if let Some(constant) = constant {
                         constants.push(constant);
                     }
@@ -509,28 +611,23 @@ fn encode_batch_in_place_reusing<F>(
                     }
                 }
             }
-            let prefix_dot = residual
-                .iter()
-                .zip(prefix_reconstruction.iter())
-                .map(|(&residual, &reconstruction)| {
-                    let reconstruction = f64::from(reconstruction);
-                    (f64::from(residual) + reconstruction) * reconstruction
-                })
-                .sum::<f64>();
-            prefix_dots[row_index] = prefix_dot;
-            let radius_squared = f64::from(encoded.residual_norms_squared[row_index]);
-            let gamma = gamma_round_trip(radius_squared, prefix_dot);
-            gammas.push(gamma.f16);
-            let stored_gamma = f64::from(gamma.f16_value());
-            let corrected_error_norm_sq = residual
-                .iter()
-                .zip(prefix_reconstruction.iter())
-                .map(|(&residual, &reconstruction)| {
-                    (f64::from(residual) + (1.0 - stored_gamma) * f64::from(reconstruction)).powi(2)
-                })
-                .sum::<f64>();
-            corrected_error_ratios.push(
-                corrected_error_ratio_round_trip(radius_squared, corrected_error_norm_sq).f16,
+        }
+
+        for group in side_by_side(rows) {
+            let push_gammas = match group.len() {
+                8 => push_gammas::<8>,
+                4 => push_gammas::<4>,
+                2 => push_gammas::<2>,
+                _ => push_gammas::<1>,
+            };
+            let values = group.start * d..group.end * d;
+            push_gammas(
+                &vectors[values.clone()],
+                &prefix_reconstructions[values],
+                &encoded.residual_norms_squared[group.clone()],
+                &mut prefix_dots[group],
+                gammas,
+                corrected_error_ratios,
             );
         }
 
@@ -674,6 +771,51 @@ mod tests {
     use crate::cascade::test_support::*;
     use crate::cascade::*;
     use crate::model::build_grid;
+
+    /// A row's encoding does not depend on the rows beside it: every group size gives the bits
+    /// the row has alone, for sign and grid layers.
+    #[test]
+    fn rows_encoded_together_match_each_alone() {
+        const D: usize = 100;
+        let layer = |kind, bits, seed| LayerSpec {
+            kind,
+            bits,
+            rotation: Rotation::SeededFhtChaCha8 { seed },
+        };
+        for specs in [
+            [layer(LayerKind::Sign, 1, 3), layer(LayerKind::Sign, 1, 4)],
+            [layer(LayerKind::Sign, 1, 5), layer(LayerKind::Grid, 4, 6)],
+        ] {
+            let grids = specs.map(|spec| build_grid(D, spec.bits));
+            let value = |at: usize| ((at * at) as f32 * 0.013).sin();
+            let centroid = prepare_centroid(&(0..D).map(value).collect::<Vec<_>>(), &specs);
+            let all: Vec<f32> = (0..17 * D).map(|at| value(at + 7)).collect();
+            let alone: Vec<EncodedBatch> = all
+                .as_chunks::<D>()
+                .0
+                .iter()
+                .map(|row| encode_batch_in_place(&mut row.to_vec(), 1, &centroid, &specs, &grids))
+                .collect();
+            for rows in 1..=17 {
+                let mut values = all[..rows * D].to_vec();
+                let together = encode_batch_in_place(&mut values, rows, &centroid, &specs, &grids);
+                for (row, alone) in alone[..rows].iter().enumerate() {
+                    let norm = together.residual_norms_squared[row];
+                    assert_eq!(norm.to_bits(), alone.residual_norms_squared[0].to_bits());
+                    for (together, alone) in together.layers.iter().zip(&alone.layers) {
+                        let stride = alone.codes.len();
+                        assert_eq!(together.codes[row * stride..][..stride], alone.codes);
+                        assert_eq!(together.scales[row].to_bits(), alone.scales[0].to_bits());
+                        assert_eq!(together.gammas[row], alone.gammas[0]);
+                        let error = together.corrected_error_ratios[row];
+                        assert_eq!(error, alone.corrected_error_ratios[0]);
+                        let constant = together.constants[row].to_bits();
+                        assert_eq!(constant, alone.constants[0].to_bits());
+                    }
+                }
+            }
+        }
+    }
 
     #[cfg(debug_assertions)]
     #[test]
