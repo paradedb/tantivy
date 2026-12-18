@@ -37,6 +37,18 @@ pub trait VectorArena {
         rows: Range<usize>,
         out: &mut Vec<Similarity>,
     );
+
+    /// Every row one after the other, when the arena holds them in memory.
+    fn held(&self) -> Option<HeldRows<'_, Self::Elem>> {
+        None
+    }
+}
+
+/// The rows of an arena that holds them in memory.
+pub enum HeldRows<'a, T> {
+    Values(&'a [T]),
+    /// Little-endian values.
+    Bytes(&'a [u8]),
 }
 
 /// Any `[T]`-shaped storage (`&[T]`, `Vec<T>`, …), scored with the typed kernels.
@@ -67,6 +79,10 @@ impl<T: VectorElement, S: std::ops::Deref<Target = [T]>> VectorArena for S {
         out.extend(rows.map(|row| {
             metric.similarity_with_query_norm(query, &self[row * dim..][..dim], query_norm)
         }));
+    }
+
+    fn held(&self) -> Option<HeldRows<'_, T>> {
+        Some(HeldRows::Values(self))
     }
 }
 
@@ -158,6 +174,10 @@ impl<T: VectorElement> VectorArena for FileSliceArena<T> {
                 .chunks_exact(stride)
                 .map(|row| metric.similarity_bytes_with_query_norm(query, row, query_norm)),
         );
+    }
+
+    fn held(&self) -> Option<HeldRows<'_, T>> {
+        self.slice.as_slice().map(HeldRows::Bytes)
     }
 }
 

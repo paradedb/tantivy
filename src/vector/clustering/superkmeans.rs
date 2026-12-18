@@ -15,7 +15,7 @@ use crate::vector::clustering::{
     for_each_batch, AssignedBatch, AssignmentShortlist, IvfAssignmentCandidate, IvfCentroids,
     IvfClusterer, IvfMatrix, IvfTrainingVectors, VectorSource,
 };
-use crate::vector::distance::dot;
+use crate::vector::distance::{dot, dot_each};
 use crate::vector::limits::{rows_within, TRAINING_BUDGET_BYTES};
 use crate::vector::stages::{self, Stage, Tally};
 use crate::{Result, TantivyError};
@@ -647,17 +647,22 @@ fn assign_candidates(
         residual.fill(0.0);
     }
     let along = dot(vector, residual);
-    let secondary = candidates
+    let others = candidates
         .iter()
         .filter(|candidate| candidate.centroid != primary.centroid)
         .take(SOAR_CANDIDATES)
-        .map(|candidate| {
-            let gap = along - dot(residual, centroid(candidate.centroid));
-            (candidate.distance + lambda * gap * gap, candidate.centroid)
-        })
-        .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-        .map(|(_, id)| id);
-    Ok((primary.centroid, secondary))
+        .map(|candidate| (candidate, centroid(candidate.centroid)));
+    // The least score, ties to the least centroid id.
+    let mut secondary: Option<(f32, u32)> = None;
+    dot_each(residual, others, |candidate, product| {
+        let gap = along - product;
+        let scored = (candidate.distance + lambda * gap * gap, candidate.centroid);
+        let less = |best: (f32, u32)| scored.0.total_cmp(&best.0).then(scored.1.cmp(&best.1));
+        if secondary.is_none_or(|best| less(best).is_lt()) {
+            secondary = Some(scored);
+        }
+    });
+    Ok((primary.centroid, secondary.map(|(_, id)| id)))
 }
 
 #[cfg(test)]
