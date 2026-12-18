@@ -7,10 +7,8 @@ use std::sync::Arc;
 use quant::cascade::{LayerKind, LayerSpec, Rotation};
 
 use super::arena::VectorArena;
-use super::candidate::Candidate;
 use super::search::ScoreBuffer;
 use super::source::{EncodingContext, VectorSource};
-use super::stacked::levels::ClusterId;
 use crate::schema::Metric;
 use crate::vector::distance::Similarity;
 use crate::vector::search::prepared::{QuantizedVectorQuery, VectorQuery};
@@ -47,9 +45,9 @@ pub(crate) fn score_initial<S: VectorSource, T: VectorElement>(
     query: &VectorQuery<T>,
     queries: &mut RouterQueries,
     rows: Range<usize>,
-    out: &mut ScoreBuffer<ClusterId>,
+    out: &mut ScoreBuffer,
 ) -> bool {
-    out.candidates.clear();
+    out.first = rows.start;
     out.similarities.clear();
     out.estimates.clear();
     let approximate = source.compressed().is_some();
@@ -90,11 +88,9 @@ pub(crate) fn score_initial<S: VectorSource, T: VectorElement>(
             }),
         }
         .expect("invalid quantized vector sidecars");
-        out.candidates
-            .extend(rows.zip(&out.estimates).map(|(row, &score)| Candidate {
-                node: ClusterId::from(row),
-                sim: Similarity::new(score),
-            }));
+        let estimates = out.estimates.iter();
+        out.similarities
+            .extend(estimates.map(|&score| Similarity::new(score)));
     } else {
         source
             .raw()
@@ -103,14 +99,9 @@ pub(crate) fn score_initial<S: VectorSource, T: VectorElement>(
                 query.widened(),
                 query.metric(),
                 query.routing_norm(),
-                rows.clone(),
+                rows,
                 &mut out.similarities,
             );
-        out.candidates
-            .extend(rows.zip(&out.similarities).map(|(row, &sim)| Candidate {
-                node: ClusterId::from(row),
-                sim,
-            }));
     }
     approximate
 }
@@ -120,13 +111,13 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::vector::router::candidate::Candidate;
     use crate::vector::router::source::{EncodingContext, VectorSet, ROUTER_SEED};
-    use crate::vector::router::stacked::levels::InMemoryStore;
+    use crate::vector::router::stacked::levels::{ClusterId, InMemoryStore};
     use crate::vector::storage::quantized::sign::SignVectors;
 
     #[test]
-    fn quantized_batches_emit_addressed_candidates_without_similarity_scratch() -> crate::Result<()>
-    {
+    fn quantized_batches_emit_addressed_candidates() -> crate::Result<()> {
         let dim = 8;
         let values: Vec<f32> = [0.0, 1.0, -2.0, 3.0]
             .into_iter()
@@ -158,14 +149,13 @@ mod tests {
                 1..3,
                 &mut buffer
             ));
-            assert!(buffer.similarities.is_empty());
             let expected: Vec<_> = (1..3)
                 .map(|row| Candidate {
                     node: ClusterId::from(row),
                     sim: metric.similarity(query.widened(), &values[row * dim..][..dim]),
                 })
                 .collect();
-            assert_eq!(buffer.candidates, expected);
+            assert_eq!(buffer.candidates().collect::<Vec<_>>(), expected);
             assert!(score_initial(
                 &encoded,
                 &query,
@@ -173,7 +163,6 @@ mod tests {
                 2..2,
                 &mut buffer
             ));
-            assert!(buffer.candidates.is_empty());
             assert!(buffer.estimates.is_empty());
             assert!(buffer.similarities.is_empty());
         }

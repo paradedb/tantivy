@@ -15,7 +15,12 @@ use crate::vector::{VectorElement, VectorStage};
 /// Views one segment's stack or several segments' stacks as one logical router.
 /// Construction controls the layer sources and where their work is recorded.
 pub(crate) enum StackedRouting<'a, S> {
-    Segment(&'a StackedIvf<S>),
+    Segment {
+        index: &'a StackedIvf<S>,
+        /// The final members' raw rows, to score them exactly from, where the caller holds a copy
+        /// of its own and goes on to read it: one copy of a row is in cache, not two.
+        rows: Option<&'a [f32]>,
+    },
     Global {
         indexes: Vec<Option<&'a StackedIvf<S>>>,
         partitions: &'a [Option<&'a [f32]>],
@@ -117,22 +122,21 @@ impl<S: VectorSource> RoutingLayer<'_, S> {
         &self,
         query: &VectorQuery<T>,
         queries: &mut RouterQueries,
-        out: &mut ScoreBuffer<ClusterId>,
+        out: &mut ScoreBuffer,
     ) -> bool {
         match self {
             Self::Stored(index) => {
                 score_initial(&index.centroids, query, queries, 0..index.nlist(), out)
             }
             Self::Partition { centroid, .. } => {
-                out.candidates.clear();
-                out.candidates.push(Candidate {
-                    sim: query.metric().similarity_with_query_norm(
+                out.first = 0;
+                out.similarities.clear();
+                out.similarities
+                    .push(query.metric().similarity_with_query_norm(
                         query.widened(),
                         centroid,
                         query.routing_norm(),
-                    ),
-                    node: ClusterId(0),
-                });
+                    ));
                 false
             }
         }
@@ -143,7 +147,7 @@ impl<S: VectorSource> RoutingLayer<'_, S> {
         list: u32,
         query: &VectorQuery<T>,
         queries: &mut RouterQueries,
-        out: &mut ScoreBuffer<ClusterId>,
+        out: &mut ScoreBuffer,
     ) -> bool {
         let rows = match self {
             Self::Stored(index) => {
@@ -166,7 +170,7 @@ impl<S: VectorSource> RoutingLayer<'_, S> {
 impl<'a, S: VectorSource> StackedRouting<'a, S> {
     fn levels(&self) -> Vec<Vec<Option<RoutingLayer<'a, S>>>> {
         let (indexes, partitions) = match self {
-            Self::Segment(index) => (vec![Some(*index)], &[][..]),
+            Self::Segment { index, .. } => (vec![Some(*index)], &[][..]),
             Self::Global {
                 indexes,
                 partitions,
@@ -204,7 +208,7 @@ impl<'a, S: VectorSource> StackedRouting<'a, S> {
 
     fn measure<R>(&mut self, segment: usize, op: impl FnOnce() -> R) -> R {
         match self {
-            Self::Segment(_) => op(),
+            Self::Segment { .. } => op(),
             Self::Global {
                 totals, on_segment, ..
             } => {
@@ -230,8 +234,15 @@ impl<'a, S: VectorSource> StackedRouting<'a, S> {
         stats: &mut [StackedSearchStats],
         leaf: bool,
     ) -> TopCandidates<(usize, u32)> {
+        let held = match self {
+            Self::Segment { rows, .. } if leaf => *rows,
+            _ => None,
+        };
         let mut selected = retained.into_unordered();
-        selected.sort_unstable_by_key(|c| c.node);
+        // Held rows are one segment's, and each is scored by itself, so they go in any order.
+        if held.is_none() {
+            selected.sort_unstable_by_key(|c| c.node);
+        }
         let mut best = TopCandidates::new(k);
         let mut start = 0;
         while start < selected.len() {
@@ -250,7 +261,10 @@ impl<'a, S: VectorSource> StackedRouting<'a, S> {
                         node: (segment, row.0),
                     })
                 };
-                self.measure(segment, || score_exact(raw, query, &rows, offer));
+                self.measure(segment, || match held {
+                    Some(held) => score_exact(&held, query, &rows, offer),
+                    None => score_exact(raw, query, &rows, offer),
+                });
                 stats[segment].members_scored += rows.len();
                 if leaf {
                     stats[segment].leaf_exact_scored += rows.len();
@@ -377,12 +391,12 @@ impl<'a, S: VectorSource> StackedRouting<'a, S> {
                 let approximate = self.measure(segment, || {
                     layer.score_centroids(query, &mut queries, &mut buffer)
                 });
-                let count = buffer.candidates.len();
+                let count = buffer.similarities.len();
                 stats[segment].members_scored += count;
                 if approximate {
                     stats[segment].approximate_scored += count;
                 }
-                candidates.extend(buffer.candidates.drain(..).map(|c| Candidate {
+                candidates.extend(buffer.candidates().map(|c| Candidate {
                     sim: c.sim,
                     node: (segment, c.node.0),
                 }));
@@ -454,7 +468,7 @@ impl<'a, S: VectorSource> StackedRouting<'a, S> {
                 let approximate = self.measure(segment, || {
                     layer.score_members(list, query, &mut queries, &mut buffer)
                 });
-                let scanned = buffer.candidates.len();
+                let scanned = buffer.similarities.len();
                 stats[segment].lists_scanned += 1;
                 stats[segment].members_scored += scanned;
                 if approximate {
@@ -468,14 +482,13 @@ impl<'a, S: VectorSource> StackedRouting<'a, S> {
                         stats[segment].leaf_exact_scored += scanned;
                     }
                 }
-                for candidate in buffer.candidates.drain(..) {
-                    let candidate = Candidate {
-                        sim: candidate.sim,
-                        node: (segment, candidate.node.0),
-                    };
-                    best.offer(candidate);
-                    if level == 0 && !refine {
-                        output.record(candidate);
+                best.offer_batch(&buffer, |row| (segment, row));
+                if level == 0 && !refine {
+                    for candidate in buffer.candidates() {
+                        output.record(Candidate {
+                            sim: candidate.sim,
+                            node: (segment, candidate.node.0),
+                        });
                     }
                 }
                 if policy.aps && probe.observe(best.worst_when_full()) {
