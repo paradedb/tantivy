@@ -8,7 +8,7 @@ use crate::query::scorer::{BlockMaxScorer, PruningScorer};
 use crate::query::term_query::TermScorer;
 #[cfg(test)]
 use crate::query::weight::for_each_pruning_scorer;
-use crate::query::Scorer;
+use crate::query::{Bm25Pruning, Scorer};
 use crate::{DocId, DocSet, Score, TERMINATED};
 
 /// How an embedded WAND filter is evaluated relative to alignment and scoring.
@@ -411,6 +411,7 @@ impl<T: BlockMaxScorer> BlockWandUnionScorer<T> {
         filter: Option<Box<dyn DocSet>>,
         filter_boost: Score,
     ) -> Self {
+        Bm25Pruning::record(|p| p.block_wand = true);
         debug_assert!(scorers.len() > 1);
         if let Some(filter) = &filter {
             for scorer in &mut scorers {
@@ -735,6 +736,7 @@ impl<T: BlockMaxScorer> BlockWandSingleScorer<T> {
         filter: Option<Box<dyn DocSet>>,
         filter_boost: Score,
     ) -> Self {
+        Bm25Pruning::record(|p| p.block_wand = true);
         if let Some(filter) = &filter {
             seek_to_filter_start(&mut term_scorer, filter.as_ref());
         }
