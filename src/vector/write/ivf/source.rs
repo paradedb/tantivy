@@ -18,6 +18,8 @@ use crate::{DocId, TantivyError};
 pub(super) struct MergeVectorSource<'a> {
     rows: &'a [(RowAddress, DocId)],
     reader: RowReader<'a>,
+    /// The rows a read at scan positions asks for.
+    picked: Vec<(RowAddress, DocId)>,
     pub(super) reads: usize,
 }
 
@@ -37,6 +39,7 @@ impl<'a> MergeVectorSource<'a> {
                 scratch: ReadScratch::default(),
                 order: Vec::new(),
             },
+            picked: Vec::new(),
             reads: 0,
         }
     }
@@ -52,6 +55,21 @@ impl<'a> MergeVectorSource<'a> {
                 rows.len()
             ))
         })
+    }
+
+    /// Replaces [`Self::picked`] with the rows at the scan positions `rows`.
+    fn pick(&mut self, rows: &[u32]) -> crate::Result<()> {
+        self.picked.clear();
+        for &row in rows {
+            let Some(&at) = self.rows.get(row as usize) else {
+                return Err(TantivyError::InvalidArgument(format!(
+                    "vector source row {row} is out of bounds for {} rows",
+                    self.rows.len()
+                )));
+            };
+            self.picked.push(at);
+        }
+        Ok(())
     }
 }
 
@@ -82,6 +100,25 @@ impl RowReader<'_> {
                 dims: self.dim,
             },
         }))
+    }
+
+    /// Replaces `values` with `requested`, decoded in request order. Polls cancellation.
+    fn decode_into(
+        &mut self,
+        requested: &[(RowAddress, DocId)],
+        values: &mut Vec<f32>,
+    ) -> crate::Result<()> {
+        if self.cancel.wants_cancel() {
+            return Err(TantivyError::Cancelled);
+        }
+        let len = requested.len() * self.dim;
+        if values.capacity() < len {
+            // Every value is overwritten, so growing in place would copy for nothing.
+            *values = vec![0.0; len];
+        } else {
+            values.resize(len, 0.0);
+        }
+        self.decode(requested, values, None)
     }
 
     /// Fills `values` (`requested.len() * dim`) and, when given, `doc_ids` (`requested.len()`) in
@@ -163,27 +200,23 @@ impl VectorSource for MergeVectorSource<'_> {
 
     fn read_range_into(&mut self, range: Range<usize>, values: &mut Vec<f32>) -> crate::Result<()> {
         let requested = self.requested(range)?;
-        if self.wants_cancel() {
-            return Err(TantivyError::Cancelled);
-        }
-        values.resize(requested.len() * self.reader.dim, 0.0);
-        self.reader.decode(requested, values, None)?;
+        self.reader.decode_into(requested, values)?;
         self.reads += requested.len();
         Ok(())
     }
 
     fn read_rows(&mut self, rows: &[u32]) -> crate::Result<IvfTrainingVectors> {
-        if let Some(&row) = rows.iter().find(|&&row| row as usize >= self.rows.len()) {
-            return Err(TantivyError::InvalidArgument(format!(
-                "vector source row {row} is out of bounds for {} rows",
-                self.rows.len()
-            )));
-        }
-        let requested: Vec<(RowAddress, DocId)> =
-            rows.iter().map(|&row| self.rows[row as usize]).collect();
-        let batch = self.reader.load(&requested)?;
+        self.pick(rows)?;
+        let batch = self.reader.load(&self.picked)?;
         self.reads += rows.len();
         Ok(batch)
+    }
+
+    fn read_rows_into(&mut self, rows: &[u32], values: &mut Vec<f32>) -> crate::Result<()> {
+        self.pick(rows)?;
+        self.reader.decode_into(&self.picked, values)?;
+        self.reads += rows.len();
+        Ok(())
     }
 
     fn wants_cancel(&self) -> bool {

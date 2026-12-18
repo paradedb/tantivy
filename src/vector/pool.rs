@@ -4,18 +4,33 @@
 //! The calling thread makes every read and write of a build; the pool works on bytes already in
 //! memory. With one thread the two take turns, so a build keeps to one core.
 
-/// The rayon pool a build computes on.
-#[derive(Clone, Copy)]
-pub(crate) enum Pool {
-    /// The pool the calling thread runs in, or the global one.
-    Current,
+use std::sync::{Arc, OnceLock};
+
+/// The pool every superkmeans-rs model of a build computes on, started on first use with rayon's
+/// default width. A model holds the pool it computes on, and the global pool cannot be lent.
+pub(crate) fn training_pool() -> &'static Arc<rayon::ThreadPool> {
+    static POOL: OnceLock<Arc<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = rayon::ThreadPoolBuilder::new().build();
+        Arc::new(pool.expect("failed to start the IVF training pool"))
+    })
 }
 
-impl Pool {
+/// The rayon pool a build computes on.
+#[derive(Clone, Copy)]
+pub(crate) enum Pool<'p> {
+    /// The pool the calling thread runs in, or the global one.
+    Current,
+    /// A pool of its own, such as the [`training_pool`] superkmeans-rs models compute on.
+    Of(&'p rayon::ThreadPool),
+}
+
+impl Pool<'_> {
     /// Threads the pool works with.
     pub(crate) fn threads(self) -> usize {
         match self {
             Pool::Current => rayon::current_num_threads(),
+            Pool::Of(pool) => pool.current_num_threads(),
         }
     }
 
@@ -28,6 +43,10 @@ impl Pool {
         }
         match self {
             Pool::Current => rayon::in_place_scope(|scope| {
+                scope.spawn(|_| compute());
+                io()
+            }),
+            Pool::Of(pool) => pool.in_place_scope(|scope| {
                 scope.spawn(|_| compute());
                 io()
             }),
@@ -167,6 +186,33 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A pool of its own works every batch on its threads when it has several, though the caller
+    /// runs in no pool, and reads and writes stay on the caller.
+    #[test]
+    fn a_pool_of_its_own_works_on_its_threads() {
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            assert_eq!(Pool::Of(&pool).threads(), threads);
+            let mut io = Counting::new(7);
+            let on_pool = AtomicUsize::new(0);
+            let times_ten = |batch: &mut Vec<usize>| {
+                if pool.current_thread_index().is_some() {
+                    on_pool.fetch_add(1, Ordering::SeqCst);
+                }
+                batch.iter_mut().for_each(|at| *at *= 10);
+                Ok(())
+            };
+            Pool::Of(&pool).pipeline(&mut io, times_ten).unwrap();
+            let expected: Vec<usize> = (0..7).map(|at| at * 10).collect();
+            assert_eq!(io.written, expected, "{threads} threads");
+            let worked_on_pool = if threads == 1 { 0 } else { 7 };
+            assert_eq!(on_pool.into_inner(), worked_on_pool, "{threads} threads");
         }
     }
 
