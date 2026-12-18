@@ -296,3 +296,8 @@ required-features = ["unstable"]
 name = "ivf_recall"
 harness = false
 required-features = ["unstable"]
+
+[[bench]]
+name = "ivf_build_stages"
+harness = false
+required-features = ["unstable"]
