@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 
+use common::cancel::{Cancelled, extend_cancellable};
 use common::{BitSet, CountingWriter, ReadOnlyBitSet};
 use sstable::{SSTable, Streamer, TermOrdinal, VoidSSTable};
 
@@ -19,11 +20,13 @@ pub fn merge_dict_column(
     merge_row_order: &MergeRowOrder,
     codec_types: &[CodecType],
     output: &mut impl Write,
+    cancel: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     // Serialize dict and generate mapping for values
     let mut output = CountingWriter::wrap(output);
     // TODO !!! Remove useless terms.
-    let term_ord_mapping = serialize_merged_dict(bytes_columns, merge_row_order, &mut output)?;
+    let term_ord_mapping =
+        serialize_merged_dict(bytes_columns, merge_row_order, &mut output, cancel)?;
     let dictionary_num_bytes = output.written_bytes();
     let output = output.finish();
     let remapped_term_ordinals_values = RemappedTermOrdinalsValues {
@@ -49,14 +52,18 @@ pub fn merge_dict_column(
 ///
 /// This is used by index sorting to compare terms from different segments without materializing
 /// term bytes in memory — only ordinals are compared.
+///
+/// The mapping grows with the number of terms, so `cancel` is checked as it is allocated. A
+/// cancellation returns an `io::Error` that [`common::cancel::is_cancelled`] recognizes.
 #[doc(hidden)]
 pub fn compute_merged_term_ord_mapping(
     bytes_columns: &[BytesColumn],
+    cancel: &dyn Fn() -> bool,
 ) -> io::Result<Vec<Vec<TermOrdinal>>> {
     let bytes_columns_opt: Vec<Option<BytesColumn>> =
         bytes_columns.iter().cloned().map(Some).collect();
     let term_ord_mapping =
-        merge_dict_and_compute_term_ord_mapping(&bytes_columns_opt, |_| true, |_| Ok(()))?;
+        merge_dict_and_compute_term_ord_mapping(&bytes_columns_opt, |_| true, |_| Ok(()), cancel)?;
     Ok(term_ord_mapping.into_per_segment_new_term_ordinals())
 }
 
@@ -149,17 +156,18 @@ fn merge_dict_and_compute_term_ord_mapping(
     bytes_columns: &[Option<BytesColumn>],
     mut should_keep_term: impl FnMut(&TermMerger) -> bool,
     mut emit_term: impl FnMut(&[u8]) -> io::Result<()>,
+    cancel: &dyn Fn() -> bool,
 ) -> io::Result<TermOrdinalMapping> {
     let mut term_ord_mapping = TermOrdinalMapping::default();
 
     let mut field_term_streams = Vec::with_capacity(bytes_columns.len());
     for (segment_ord, column_opt) in bytes_columns.iter().enumerate() {
         if let Some(column) = column_opt {
-            term_ord_mapping.add_segment(column.dictionary.num_terms());
+            term_ord_mapping.add_segment(column.dictionary.num_terms(), cancel)?;
             let terms: Streamer<VoidSSTable> = column.dictionary.stream()?;
             field_term_streams.push(TermsWithSegmentOrd { terms, segment_ord });
         } else {
-            term_ord_mapping.add_segment(0);
+            term_ord_mapping.add_segment(0, cancel)?;
             field_term_streams.push(TermsWithSegmentOrd {
                 terms: Streamer::empty(),
                 segment_ord,
@@ -187,6 +195,7 @@ fn serialize_merged_dict(
     bytes_columns: &[Option<BytesColumn>],
     merge_row_order: &MergeRowOrder,
     output: &mut impl Write,
+    cancel: &dyn Fn() -> bool,
 ) -> io::Result<TermOrdinalMapping> {
     let mut sstable_builder = sstable::VoidSSTable::writer(output);
     let term_ord_mapping = match merge_row_order {
@@ -194,6 +203,7 @@ fn serialize_merged_dict(
             bytes_columns,
             |_| true,
             |term_bytes| sstable_builder.insert(term_bytes, &()),
+            cancel,
         )?,
         MergeRowOrder::Shuffled(shuffle_merge_order) => {
             assert_eq!(shuffle_merge_order.alive_bitsets.len(), bytes_columns.len());
@@ -206,6 +216,9 @@ fn serialize_merged_dict(
                 match (alive_bitset_opt, bytes_column_opt) {
                     (Some(alive_bitset), Some(bytes_column)) => {
                         let term_bitset = compute_term_bitset(bytes_column, alive_bitset);
+                        if cancel() {
+                            return Err(io::Error::from(Cancelled));
+                        }
                         term_bitsets.push(Some(term_bitset));
                     }
                     _ => {
@@ -217,6 +230,7 @@ fn serialize_merged_dict(
                 bytes_columns,
                 |merged_terms| is_term_present(&term_bitsets[..], merged_terms),
                 |term_bytes| sstable_builder.insert(term_bytes, &()),
+                cancel,
             )?
         }
     };
@@ -231,9 +245,17 @@ struct TermOrdinalMapping {
 }
 
 impl TermOrdinalMapping {
-    fn add_segment(&mut self, max_term_ord: usize) {
-        self.per_segment_new_term_ordinals
-            .push(vec![TermOrdinal::default(); max_term_ord]);
+    /// Adds a segment of `max_term_ord` terms. The mapping grows with the number of terms, so
+    /// it is allocated in chunks, checking `cancel` after each.
+    fn add_segment(&mut self, max_term_ord: usize, cancel: &dyn Fn() -> bool) -> io::Result<()> {
+        let mut new_term_ordinals = Vec::new();
+        extend_cancellable(
+            &mut new_term_ordinals,
+            std::iter::repeat_n(TermOrdinal::default(), max_term_ord),
+            cancel,
+        )?;
+        self.per_segment_new_term_ordinals.push(new_term_ordinals);
+        Ok(())
     }
 
     fn register_from_to(&mut self, segment_ord: usize, from_ord: TermOrdinal, to_ord: TermOrdinal) {

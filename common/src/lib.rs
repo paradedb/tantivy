@@ -8,6 +8,7 @@ mod bitset;
 pub mod bounds;
 pub mod buffered_file_slice;
 mod byte_count;
+pub mod cancel;
 mod datetime;
 pub mod file_slice;
 mod group_by;

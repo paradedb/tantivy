@@ -7,6 +7,7 @@ use itertools::Itertools;
 
 use crate::fastfield::{AliveBitSet, FastFieldNotAvailableError};
 use crate::index::{builtin_plugins, Segment, SegmentReader};
+use crate::indexer::cancel::extend_cancellable;
 use crate::indexer::doc_id_mapping::{MappingType, SegmentDocIdMapping};
 use crate::indexer::segment_updater::CancelSentinel;
 use crate::plugin::{MergePhase, PluginMergeContext, SegmentPlugin};
@@ -67,13 +68,6 @@ pub struct IndexMerger {
 }
 
 impl IndexMerger {
-    fn total_num_new_docs(&self) -> usize {
-        self.readers
-            .iter()
-            .map(|reader| reader.num_docs() as usize)
-            .sum()
-    }
-
     fn collect_alive_bitsets(&self) -> Vec<Option<ReadOnlyBitSet>> {
         self.readers
             .iter()
@@ -328,7 +322,8 @@ impl IndexMerger {
             .iter()
             .map(|reader| Self::get_str_bytes_column(reader, sort_by_field, field_type))
             .collect::<crate::Result<Vec<_>>>()?;
-        let merged_term_ord_mappings = compute_merged_term_ord_mapping(&bytes_columns)?;
+        let merged_term_ord_mappings =
+            compute_merged_term_ord_mapping(&bytes_columns, &|| self.cancel.wants_cancel())?;
         debug_assert_eq!(bytes_columns.len(), merged_term_ord_mappings.len());
         let accessors = bytes_columns
             .into_iter()
@@ -406,7 +401,8 @@ impl IndexMerger {
         reader_ordinal_and_field_accessors: &[(SegmentOrdinal, T)],
         mut is_less: F,
         sorted_doc_ids: &mut Vec<DocAddress>,
-    ) where
+    ) -> crate::Result<()>
+    where
         F: FnMut(&(DocId, &SegmentOrdinal, &T), &(DocId, &SegmentOrdinal, &T)) -> bool,
     {
         let doc_id_reader_pair =
@@ -418,15 +414,16 @@ impl IndexMerger {
                         .doc_ids_alive()
                         .map(move |doc_id| (doc_id, reader_ord, ff_reader))
                 });
-        sorted_doc_ids.extend(
-            doc_id_reader_pair
-                .into_iter()
-                .kmerge_by(|a, b| is_less(a, b))
-                .map(|(doc_id, &segment_ord, _)| DocAddress {
-                    doc_id,
-                    segment_ord,
-                }),
-        );
+        let doc_addresses = doc_id_reader_pair
+            .into_iter()
+            .kmerge_by(|a, b| is_less(a, b))
+            .map(|(doc_id, &segment_ord, _)| DocAddress {
+                doc_id,
+                segment_ord,
+            });
+        // `sorted_doc_ids` scales by doc count. Extend it in chunks, checking for cancellation
+        // along the way
+        extend_cancellable(sorted_doc_ids, doc_addresses, &*self.cancel)
     }
 
     /// Generates the doc_id mapping where position in the vec=new
@@ -440,9 +437,7 @@ impl IndexMerger {
         let sort_field_accessors = self.get_reader_with_sort_field_accessor(sort_by_field)?;
         // Loading the field accessor on demand causes a 15x regression
 
-        let total_num_new_docs = self.total_num_new_docs();
-
-        let mut sorted_doc_ids: Vec<DocAddress> = Vec::with_capacity(total_num_new_docs);
+        let mut sorted_doc_ids: Vec<DocAddress> = Vec::new();
 
         // K-way merge of alive doc ids across segments, ordered by the sort field.
         //
@@ -467,7 +462,7 @@ impl IndexMerger {
                         }
                     },
                     &mut sorted_doc_ids,
-                );
+                )?;
             }
             ReaderSortFieldAccessors::StrBytes(reader_ordinal_and_field_accessors) => {
                 self.extend_sorted_doc_ids(
@@ -482,11 +477,14 @@ impl IndexMerger {
                         }
                     },
                     &mut sorted_doc_ids,
-                );
+                )?;
             }
         }
 
         let alive_bitsets = self.collect_alive_bitsets();
+        if self.cancel.wants_cancel() {
+            return Err(crate::TantivyError::Cancelled);
+        }
         Ok(SegmentDocIdMapping::new(
             sorted_doc_ids,
             MappingType::Shuffled,
@@ -497,21 +495,20 @@ impl IndexMerger {
     /// Creates a mapping if the segments are stacked. this is helpful to merge codelines between
     /// index sorting and the others
     pub(crate) fn get_doc_id_from_concatenated_data(&self) -> crate::Result<SegmentDocIdMapping> {
-        let total_num_new_docs = self.total_num_new_docs();
-
-        let mut mapping: Vec<DocAddress> = Vec::with_capacity(total_num_new_docs);
-
-        mapping.extend(
-            self.readers
-                .iter()
-                .enumerate()
-                .flat_map(|(segment_ord, reader)| {
-                    reader.doc_ids_alive().map(move |doc_id| DocAddress {
-                        segment_ord: segment_ord as u32,
-                        doc_id,
-                    })
-                }),
-        );
+        let doc_addresses = self
+            .readers
+            .iter()
+            .enumerate()
+            .flat_map(|(segment_ord, reader)| {
+                reader.doc_ids_alive().map(move |doc_id| DocAddress {
+                    segment_ord: segment_ord as u32,
+                    doc_id,
+                })
+            });
+        // `mapping` scales with doc count, so grow in chunks and check for cancellation along the
+        // way
+        let mut mapping = Vec::new();
+        extend_cancellable(&mut mapping, doc_addresses, &*self.cancel)?;
 
         let has_deletes = self.readers.iter().any(SegmentReader::has_deletes);
         let mapping_type = if has_deletes {
@@ -520,6 +517,9 @@ impl IndexMerger {
             MappingType::Stacked
         };
         let alive_bitsets = self.collect_alive_bitsets();
+        if self.cancel.wants_cancel() {
+            return Err(crate::TantivyError::Cancelled);
+        }
         Ok(SegmentDocIdMapping::new(
             mapping,
             mapping_type,
