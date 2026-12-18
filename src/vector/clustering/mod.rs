@@ -121,12 +121,13 @@ pub trait IvfClusterer: Send + Sync + 'static {
             )));
         }
         let batch_rows = rows_within(ROW_BATCH_BYTES, options.bytes_per_vector());
+        let mut batch = IvfMatrix::empty(options.dim());
         for start in (0..num_rows).step_by(batch_rows) {
             let end = (start + batch_rows).min(num_rows);
-            let IvfTrainingVectors::F32(batch) = source.read_range(start..end)?;
+            batch.read(source, start..end)?;
             sink(AssignedBatch {
                 rows: start..end,
-                vectors: &batch.matrix,
+                vectors: &batch,
                 pairs: &pairs[start..end],
             })?;
         }
@@ -167,6 +168,14 @@ pub trait VectorSource {
 
     /// Loads the rows in `range` of scan order.
     fn read_range(&mut self, range: Range<usize>) -> crate::Result<IvfTrainingVectors>;
+
+    /// Replaces `values` with the rows in `range` of scan order. A source that decodes into the
+    /// buffer it is given saves a caller that reads batch after batch a new one for each.
+    fn read_range_into(&mut self, range: Range<usize>, values: &mut Vec<f32>) -> crate::Result<()> {
+        let IvfTrainingVectors::F32(batch) = self.read_range(range)?;
+        *values = batch.matrix.values;
+        Ok(())
+    }
 
     /// Loads the rows at the given scan positions, returned in the given order.
     ///
@@ -236,6 +245,36 @@ pub struct IvfMatrix<T> {
     pub rows: usize,
     /// Column count.
     pub dims: usize,
+}
+
+impl IvfMatrix<f32> {
+    /// A matrix without rows, to read batches of `dims`-wide ones into.
+    pub(crate) fn empty(dims: usize) -> Self {
+        IvfMatrix {
+            values: Vec::new(),
+            rows: 0,
+            dims,
+        }
+    }
+
+    /// Replaces the rows with those in `range` of `source`, keeping the allocation.
+    pub(crate) fn read(
+        &mut self,
+        source: &mut dyn VectorSource,
+        range: Range<usize>,
+    ) -> crate::Result<()> {
+        self.rows = range.len();
+        source.read_range_into(range, &mut self.values)?;
+        if self.values.len() != self.rows * self.dims {
+            return Err(TantivyError::InvalidArgument(format!(
+                "vector source returned {} values, expected {} rows of dimension {}",
+                self.values.len(),
+                self.rows,
+                self.dims
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

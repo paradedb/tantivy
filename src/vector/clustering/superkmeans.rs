@@ -37,6 +37,8 @@ struct SourceDataset<'a> {
     kept_rows: usize,
     batch_rows: usize,
     kept: Option<IvfMatrix<f32>>,
+    /// The streamed batch in hand.
+    batch: IvfMatrix<f32>,
 }
 
 impl Dataset for SourceDataset<'_> {
@@ -56,9 +58,8 @@ impl Dataset for SourceDataset<'_> {
         }
         for start in (self.kept_rows..num_rows).step_by(self.batch_rows) {
             let end = (start + self.batch_rows).min(num_rows);
-            let IvfTrainingVectors::F32(batch) = self.source.read_range(start..end)?;
-            let batch = checked_matrix(batch.matrix, end - start, self.dim)?;
-            f(Matrix::new(&batch.values, batch.rows, batch.dims));
+            self.batch.read(&mut *self.source, start..end)?;
+            f(Matrix::new(&self.batch.values, self.batch.rows, self.dim));
         }
         Ok(())
     }
@@ -346,6 +347,7 @@ impl IvfClusterer for SuperKMeansClusterer {
             kept_rows,
             batch_rows,
             kept: None,
+            batch: IvfMatrix::empty(dim),
         };
         let in_meso = stages::enter(Stage::TrainMeso);
         let meso = kmeans.train_meso(&mut dataset, num_rows)?;
@@ -533,13 +535,13 @@ impl IvfClusterer for SuperKMeansClusterer {
         };
         let num_rows = source.num_rows();
         let batch_rows = self.budget_rows(options);
+        let mut batch = IvfMatrix::empty(dim);
         for start in (0..num_rows).step_by(batch_rows) {
             if source.wants_cancel() {
                 return Err(TantivyError::Cancelled);
             }
             let end = start.saturating_add(batch_rows).min(num_rows);
-            let IvfTrainingVectors::F32(batch) = source.read_range(start..end)?;
-            let batch = checked_matrix(batch.matrix, end - start, dim)?;
+            batch.read(source, start..end)?;
             let pairs = assigner.assign(&batch, matrix)?;
             sink(AssignedBatch {
                 rows: start..end,
