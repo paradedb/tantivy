@@ -4,6 +4,7 @@ use super::agg_req::Aggregations;
 use super::agg_result::AggregationResults;
 use super::buffered_sub_aggs::LowCardBufferedSubAggs;
 use super::intermediate_agg_result::IntermediateAggregationResults;
+use super::segment_agg_result::SegmentAggregationCollector;
 use super::{AggContextParams, CountProgress};
 // group buffering strategy is chosen explicitly by callers; no need to hash-group on the fly.
 use crate::aggregation::agg_data::{
@@ -181,11 +182,60 @@ pub struct AggregationSegmentCollector {
     agg_collector: LowCardBufferedSubAggs,
     error: Option<TantivyError>,
     supports_bitmap_collection: bool,
-    /// Each count of the request as of the last report to the count progress.
+    /// `None` for a request without a count progress.
+    count_reporter: Option<CountReporter>,
+}
+
+/// Adds what the counts of a request collect in one segment to its [`CountProgress`].
+struct CountReporter {
+    progress: Arc<CountProgress>,
+    /// Each count as of the last report.
     reported: Vec<u64>,
     /// Scratch space for the counts of a report.
     counts: Vec<u64>,
     unreported_docs: usize,
+}
+
+impl CountReporter {
+    fn new(progress: Arc<CountProgress>) -> Self {
+        Self {
+            progress,
+            reported: Vec::new(),
+            counts: Vec::new(),
+            unreported_docs: 0,
+        }
+    }
+
+    /// Reports once enough documents were collected since the last report: a report
+    /// walks the collectors, so it is not made for every block.
+    fn collected(&mut self, docs: usize, collector: &dyn SegmentAggregationCollector) {
+        self.unreported_docs += docs;
+        if self.unreported_docs >= REPORT_COUNTS_EVERY {
+            self.report(collector);
+        }
+    }
+
+    /// Adds what the counts of `collector` have collected since the last report.
+    fn report(&mut self, collector: &dyn SegmentAggregationCollector) {
+        self.unreported_docs = 0;
+        self.counts.clear();
+        let counted = collector.collected_counts(Some(0), &mut self.counts);
+        debug_assert!(
+            counted,
+            "a request with a count progress holds only filters and row counts"
+        );
+        if !counted {
+            return;
+        }
+        self.reported.resize(self.counts.len(), 0);
+        for (count, (collected, reported)) in self.counts.iter().zip(&mut self.reported).enumerate()
+        {
+            if collected > reported {
+                self.progress.add(count, collected - *reported);
+                *reported = *collected;
+            }
+        }
+    }
 }
 
 impl AggregationSegmentCollector {
@@ -222,9 +272,7 @@ impl AggregationSegmentCollector {
             agg_collector: result,
             error: None,
             supports_bitmap_collection,
-            reported: Vec::new(),
-            counts: Vec::new(),
-            unreported_docs: 0,
+            count_reporter: context.count_progress.clone().map(CountReporter::new),
         })
     }
 }
@@ -233,25 +281,8 @@ impl AggregationSegmentCollector {
     /// Adds what the counts of the request have collected since the last report to the
     /// count progress, if the request has one.
     fn report_counts(&mut self) {
-        let Some(count_progress) = &self.aggs_with_accessor.context.count_progress else {
-            return;
-        };
-        self.unreported_docs = 0;
-        self.counts.clear();
-        if !self
-            .agg_collector
-            .sub_agg_collector()
-            .collected_counts(Some(0), &mut self.counts)
-        {
-            return;
-        }
-        self.reported.resize(self.counts.len(), 0);
-        for (count, (collected, reported)) in self.counts.iter().zip(&mut self.reported).enumerate()
-        {
-            if collected > reported {
-                count_progress.add(count, collected - *reported);
-                *reported = *collected;
-            }
+        if let Some(reporter) = &mut self.count_reporter {
+            reporter.report(self.agg_collector.sub_agg_collector());
         }
     }
 }
@@ -288,10 +319,8 @@ impl SegmentCollector for AggregationSegmentCollector {
             &mut self.aggs_with_accessor,
         ) {
             Ok(_) => {
-                // A report walks the collectors, so it is not made for every block.
-                self.unreported_docs += docs.len();
-                if self.unreported_docs >= REPORT_COUNTS_EVERY {
-                    self.report_counts();
+                if let Some(reporter) = &mut self.count_reporter {
+                    reporter.collected(docs.len(), self.agg_collector.sub_agg_collector());
                 }
             }
             Err(e) => {
