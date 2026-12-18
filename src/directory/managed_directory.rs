@@ -9,10 +9,11 @@ use crc32fast::Hasher;
 
 use crate::core::MANAGED_FILEPATH;
 use crate::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
-use crate::directory::footer::{Footer, FooterProxy, FOOTER_LEN};
+use crate::directory::footer::{Footer, FooterProxy, HashedWrite, FOOTER_LEN};
 use crate::directory::{
     DirectoryLock, DirectoryPanicHandler, FileHandle, FileSlice, GarbageCollectionResult,
-    InnerWritePtr, Lock, TempFilePtr, WatchCallback, WatchHandle, MANAGED_LOCK, META_LOCK,
+    InnerWritePtr, Lock, TempFilePtr, WatchCallback, WatchHandle, WritePtr, MANAGED_LOCK,
+    META_LOCK,
 };
 use crate::error::DataCorruption;
 use crate::index::SegmentMetaInventory;
@@ -289,6 +290,34 @@ impl ManagedDirectory {
     }
 }
 
+impl ManagedDirectory {
+    /// Opens `path` for writing in the wrapped directory and registers it, without a footer.
+    fn open_managed(&self, path: &Path) -> result::Result<InnerWritePtr, OpenWriteError> {
+        self.register_file_as_managed(path)
+            .map_err(|io_error| OpenWriteError::wrap_io_error(io_error, path.to_path_buf()))?;
+        Ok(self
+            .directory
+            .open_write(path)?
+            .into_inner()
+            .map_err(|_| ())
+            .expect("buffer should be empty"))
+    }
+
+    /// As [`Directory::open_write`], with every write of the file going through `hashed_write`.
+    pub(crate) fn open_write_with(
+        &self,
+        path: &Path,
+        hashed_write: HashedWrite,
+    ) -> result::Result<WritePtr, OpenWriteError> {
+        let inner = self.open_managed(path)?;
+        let write: InnerWritePtr = Box::new(FooterProxy::with_hashed_write(inner, hashed_write));
+        Ok(io::BufWriter::with_capacity(
+            self.bufwriter_capacity(),
+            write,
+        ))
+    }
+}
+
 impl Directory for ManagedDirectory {
     fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
         let file_slice = self.open_read(path)?;
@@ -316,15 +345,7 @@ impl Directory for ManagedDirectory {
     }
 
     fn open_write_inner(&self, path: &Path) -> result::Result<InnerWritePtr, OpenWriteError> {
-        self.register_file_as_managed(path)
-            .map_err(|io_error| OpenWriteError::wrap_io_error(io_error, path.to_path_buf()))?;
-        Ok(Box::new(FooterProxy::new(
-            self.directory
-                .open_write(path)?
-                .into_inner()
-                .map_err(|_| ())
-                .expect("buffer should be empty"),
-        )))
+        Ok(Box::new(FooterProxy::new(self.open_managed(path)?)))
     }
 
     fn open_temp_file(&self) -> io::Result<TempFilePtr> {

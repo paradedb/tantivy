@@ -30,7 +30,7 @@ use quant::cascade::LayerSpec;
 #[cfg(test)]
 use quant::model::Grid;
 
-use crate::directory::{CompositeWrite, Directory};
+use crate::directory::CompositeWrite;
 use crate::index::SegmentComponent;
 use crate::plugin::{MergePhase, PluginMergeContext};
 #[cfg(test)]
@@ -49,6 +49,7 @@ use crate::vector::storage::metadata::Assignment;
 #[cfg(test)]
 use crate::vector::storage::metadata::VectorColMetadata;
 use crate::vector::storage::reader::VectorIndexReader;
+use crate::vector::write::checksum::write_hashed_on_pool;
 use crate::vector::write::flat::{write_flat_rows, RowBytes};
 use crate::vector::write::report::VectorBuildReport;
 use crate::vector::write::rows::StreamedRows;
@@ -217,12 +218,12 @@ pub(crate) fn merge_ivf(
             (vec_write, Some(rows))
         }
         None => {
-            let mut vec_file = directory.open_write(&vec_path)?;
+            let mut vec_file = directory.open_write_with(&vec_path, write_hashed_on_pool)?;
             write_vector_header(&mut vec_file)?;
             (CompositeWrite::wrap(vec_file), None)
         }
     };
-    let mut centroids_file = directory.open_write(&centroids_path)?;
+    let mut centroids_file = directory.open_write_with(&centroids_path, write_hashed_on_pool)?;
     write_centroid_header(&mut centroids_file)?;
     let mut centroids_write = CompositeWrite::wrap(centroids_file);
 
