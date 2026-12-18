@@ -254,8 +254,9 @@ impl CountProgress {
             })
     }
 
-    /// True once every row count is above its limit: collecting more cannot change a
-    /// result.
+    /// True once every row count is above its limit: collecting more cannot change the
+    /// result of a row count. A filter has no limit and does not hold this back, so its own
+    /// document count is complete only when everything is collected.
     pub fn all_reached(&self) -> bool {
         self.counts.iter().all(|count| {
             count
