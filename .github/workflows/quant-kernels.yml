@@ -163,6 +163,12 @@ jobs:
             | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable')
           test -n "$test_bin"
           "$SDE_PATH/sde64" -spr -- "$test_bin" --include-ignored sign::tests:: model::f16::tests:: rotation::tests::
+      - name: Run tantivy distance tests on an emulated Sapphire Rapids CPU
+        run: |
+          test_bin=$(cargo test -p tantivy --release --lib --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable')
+          test -n "$test_bin"
+          "$SDE_PATH/sde64" -spr -- "$test_bin" --include-ignored vector::distance::
 
   tantivy-scan-benches:
     name: Tantivy quantization benchmarks
