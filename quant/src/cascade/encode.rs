@@ -169,6 +169,13 @@ pub struct PreparedCentroid {
     rotation_plan: Arc<QueryRotationPlan>,
 }
 
+impl PreparedCentroid {
+    /// The centroid as `layer` sees it: rotated by that layer and the ones before it.
+    pub fn layer(&self, layer: usize) -> &[f32] {
+        &self.layers[layer]
+    }
+}
+
 /// Reusable centroid preparation buffers.
 #[derive(Debug)]
 pub struct PreparedCentroidWorkspace {
@@ -219,6 +226,11 @@ impl PreparedCentroidWorkspace {
             layer.clear();
             layer.extend_from_slice(&self.current);
         }
+        &self.prepared
+    }
+
+    /// The centroid prepared last.
+    pub fn prepared(&self) -> &PreparedCentroid {
         &self.prepared
     }
 }
@@ -280,6 +292,32 @@ pub fn encode_batch_in_place_with_workspace<'workspace>(
         workspace,
         compute_constants,
         |_, _, _| {},
+    );
+    &workspace.encoded
+}
+
+/// A row's centroid as a layer sees it ([`PreparedCentroid::layer`]), by row and layer.
+pub type LayerCentroids<'c> = &'c dyn Fn(usize, usize) -> &'c [f32];
+
+/// Encodes `rows` residuals, each what its own centroid leaves of a row, with reusable workspace.
+/// Codes, scales and errors do not depend on the centroid, so the rows of a tile may be of
+/// different clusters. The layers' constants do, and take `centroids`; without it there are none.
+///
+/// # Panics
+///
+/// Panics when the residuals, the plan, the schedule or the grids do not match.
+pub fn encode_residuals_with_workspace<'workspace>(
+    residuals: &mut [f32],
+    rows: usize,
+    plan: &QueryRotationPlan,
+    specs: &[LayerSpec],
+    grids: &[Grid],
+    centroids: Option<LayerCentroids>,
+    workspace: &'workspace mut BatchEncodeWorkspace,
+) -> &'workspace EncodedBatch {
+    let observer = |_: usize, _: &[f32], _: &[f32]| {};
+    encode_residuals_reusing(
+        residuals, rows, plan, specs, grids, centroids, workspace, observer,
     );
     &workspace.encoded
 }
@@ -417,14 +455,45 @@ fn encode_batch_in_place_reusing<F>(
     grids: &[Grid],
     workspace: &mut BatchEncodeWorkspace,
     compute_constants: bool,
+    observer: F,
+) where
+    F: FnMut(usize, &[f32], &[f32]),
+{
+    for row in vectors.chunks_exact_mut(centroid.d) {
+        for (value, &center) in row.iter_mut().zip(&centroid.original) {
+            *value -= center;
+        }
+    }
+    let layers = |_, layer: usize| centroid.layer(layer);
+    encode_residuals_reusing(
+        vectors,
+        rows,
+        &centroid.rotation_plan,
+        specs,
+        grids,
+        compute_constants.then_some(&layers),
+        workspace,
+        observer,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_residuals_reusing<F>(
+    vectors: &mut [f32],
+    rows: usize,
+    plan: &QueryRotationPlan,
+    specs: &[LayerSpec],
+    grids: &[Grid],
+    centroids: Option<LayerCentroids>,
+    workspace: &mut BatchEncodeWorkspace,
     mut observer: F,
 ) where
     F: FnMut(usize, &[f32], &[f32]),
 {
-    validate(centroid.d, specs, grids);
-    assert_eq!(centroid.specs, specs);
-    assert_eq!(vectors.len(), rows * centroid.d);
-    let d = centroid.d;
+    let d = plan.dimension();
+    validate(d, specs, grids);
+    assert_eq!(plan.specs, specs);
+    assert_eq!(vectors.len(), rows * d);
     let BatchEncodeWorkspace {
         prefix_reconstructions,
         prefix_dots,
@@ -433,12 +502,6 @@ fn encode_batch_in_place_reusing<F>(
         grid_code_scratch,
         encoded,
     } = workspace;
-    for row in vectors.chunks_exact_mut(d) {
-        for (value, &center) in row.iter_mut().zip(&centroid.original) {
-            *value -= center;
-        }
-    }
-
     prefix_reconstructions.clear();
     prefix_reconstructions.resize(rows * d, 0.0);
     encoded.residual_norms_squared.clear();
@@ -465,7 +528,6 @@ fn encode_batch_in_place_reusing<F>(
     let mut prefix_is_zero = true;
     for (layer, (spec, grid)) in specs.iter().zip(grids).enumerate() {
         if spec.rotation != Rotation::None {
-            let plan = &centroid.rotation_plan;
             plan.rotate_rows_in_place(layer, vectors, rotation_scratch);
             if !prefix_is_zero {
                 plan.rotate_rows_in_place(layer, prefix_reconstructions, rotation_scratch);
@@ -493,10 +555,9 @@ fn encode_batch_in_place_reusing<F>(
         corrected_error_ratios.clear();
         corrected_error_ratios.reserve(rows);
         constants.clear();
-        if compute_constants {
+        if centroids.is_some() {
             constants.reserve(rows);
         }
-        let centroid_layer = &centroid.layers[layer];
         // Grid points padded to 16 so a four-bit code indexes them without a bounds check; codes
         // stay below `1 << bits` by construction.
         let mut grid_points = [0.0_f32; 16];
@@ -520,6 +581,7 @@ fn encode_batch_in_place_reusing<F>(
             .zip(prefix_reconstructions.chunks_exact_mut(d))
             .enumerate()
         {
+            let centroid_layer = centroids.map(|centroids| centroids(row_index, layer));
             match spec.kind {
                 LayerKind::Sign => {
                     let scale = scales[row_index];
@@ -533,7 +595,7 @@ fn encode_batch_in_place_reusing<F>(
                         .chunks_mut(64)
                         .zip(prefix_reconstruction.chunks_mut(64))
                         .zip(sign_words.iter());
-                    let constant = if compute_constants {
+                    let constant = if let Some(centroid_layer) = centroid_layer {
                         let mut constant = 0.0_f32;
                         for (((residual, prefix), &word), center) in
                             chunks.zip(centroid_layer.chunks(64))
@@ -588,7 +650,7 @@ fn encode_batch_in_place_reusing<F>(
                                 .iter()
                                 .map(|&code| scale * grid_points[usize::from(code & 15)]),
                         );
-                    let constant = if compute_constants {
+                    let constant = if let Some(centroid_layer) = centroid_layer {
                         let mut constant = 0.0_f32;
                         for (((residual, prefix), reconstruction), &center) in
                             reconstructions.zip(centroid_layer)
@@ -1002,6 +1064,97 @@ mod tests {
                 batch.corrected_error_ratios
             );
             assert!(without_constants.layers[layer].constants.is_empty());
+        }
+    }
+
+    /// Rows of several clusters in one tile get the bytes each gets alone against its centroid,
+    /// constants included, and the same without them.
+    #[test]
+    fn a_tile_of_several_clusters_encodes_each_row_as_alone() {
+        for (d, bits) in [(70, [1, 4]), (128, [1, 1]), (97, [4, 4])] {
+            let specs: Vec<LayerSpec> = (11..)
+                .zip(bits)
+                .map(|(seed, bits)| LayerSpec {
+                    kind: if bits == 1 {
+                        LayerKind::Sign
+                    } else {
+                        LayerKind::Grid
+                    },
+                    bits,
+                    rotation: Rotation::SeededFhtChaCha8 { seed },
+                })
+                .collect();
+            let grids: Vec<Grid> = bits.iter().map(|&bits| build_grid(d, bits)).collect();
+            let mut state = 0x5ca1_ab1e_u64;
+            let mut vector = || -> Vec<f32> {
+                let mut value = || {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1);
+                    (state >> 40) as f32 / (1_u32 << 24) as f32 - 0.5
+                };
+                (0..d).map(|_| value()).collect()
+            };
+            let centroids: Vec<PreparedCentroid> = (0..4)
+                .map(|_| prepare_centroid(&vector(), &specs))
+                .collect();
+            // Clusters of one, two, three and five rows.
+            let of = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3];
+            let rows: Vec<Vec<f32>> = of.iter().map(|_| vector()).collect();
+            let mut residuals: Vec<f32> = Vec::new();
+            for (row, &of) in rows.iter().zip(&of) {
+                let centroid = &centroids[of].original;
+                residuals.extend(
+                    row.iter()
+                        .zip(centroid)
+                        .map(|(value, center)| value - center),
+                );
+            }
+            let plan = QueryRotationPlan::new(d, &specs);
+            let layer_centroids = |row: usize, layer: usize| centroids[of[row]].layer(layer);
+            for constants in [true, false] {
+                let mut workspace = BatchEncodeWorkspace::new();
+                let tile = encode_residuals_with_workspace(
+                    &mut residuals.clone(),
+                    of.len(),
+                    &plan,
+                    &specs,
+                    &grids,
+                    constants.then_some(&layer_centroids),
+                    &mut workspace,
+                );
+                for (at, (row, &of)) in rows.iter().zip(&of).enumerate() {
+                    let mut room = BatchEncodeWorkspace::new();
+                    let alone = encode_batch_in_place_with_workspace(
+                        &mut row.clone(),
+                        1,
+                        &centroids[of],
+                        &specs,
+                        &grids,
+                        &mut room,
+                        constants,
+                    );
+                    let bits = |value: f32| value.to_bits();
+                    assert_eq!(
+                        bits(tile.residual_norms_squared[at]),
+                        bits(alone.residual_norms_squared[0])
+                    );
+                    for (tile, alone) in tile.layers.iter().zip(&alone.layers) {
+                        let stride = alone.codes.len();
+                        assert_eq!(tile.codes[at * stride..][..stride], alone.codes);
+                        assert_eq!(bits(tile.scales[at]), bits(alone.scales[0]));
+                        assert_eq!(tile.gammas[at], alone.gammas[0]);
+                        assert_eq!(
+                            tile.corrected_error_ratios[at],
+                            alone.corrected_error_ratios[0]
+                        );
+                        assert_eq!(
+                            tile.constants.get(at).copied().map(bits),
+                            alone.constants.first().copied().map(bits)
+                        );
+                    }
+                }
+            }
         }
     }
 

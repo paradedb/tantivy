@@ -15,9 +15,10 @@ pub use audit::{
 };
 pub use encode::{
     encode_batch_in_place, encode_batch_in_place_with_residual_observer,
-    encode_batch_in_place_with_workspace, encode_layers, prepare_centroid,
-    prepare_centroid_with_plan, BatchEncodeWorkspace, CorrectedErrorRatioRoundTrip, Encoded,
-    EncodedBatch, EncodedLayerBatch, GammaRoundTrip, PreparedCentroid, PreparedCentroidWorkspace,
+    encode_batch_in_place_with_workspace, encode_layers, encode_residuals_with_workspace,
+    prepare_centroid, prepare_centroid_with_plan, BatchEncodeWorkspace,
+    CorrectedErrorRatioRoundTrip, Encoded, EncodedBatch, EncodedLayerBatch, GammaRoundTrip,
+    LayerCentroids, PreparedCentroid, PreparedCentroidWorkspace,
 };
 pub use query::{
     estimate_prepared_fp, estimate_prepared_fp_split, prepare_fp_query, prepare_fp_query_with_plan,
