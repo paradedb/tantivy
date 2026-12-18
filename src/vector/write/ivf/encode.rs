@@ -18,7 +18,7 @@ use super::stages::{self, Stage, Tally};
 use super::FieldMerge;
 use crate::indexer::segment_updater::CancelSentinel;
 use crate::schema::VectorOptions;
-use crate::vector::clustering::{decode_row_append, encode_vector, AssignedBatch, IvfCentroids};
+use crate::vector::clustering::{decode_row_append, AssignedBatch, IvfCentroids};
 use crate::vector::distance::{maybe_normalize_bytes, normalize_f32_inplace, NormalizeOutcome};
 use crate::vector::limits::{DECODE_BUDGET_BYTES, ENCODE_TILE_BYTES};
 use crate::vector::storage::metadata::{Slot, SlotType, VectorColMetadata};
@@ -26,33 +26,30 @@ use crate::vector::write::RowAddress;
 use crate::vector::{VectorElement, VectorQuantizationConfig};
 use crate::{DocId, TantivyError};
 
-/// The stored centroid rows, normalized as the field's vectors are.
+/// The stored centroid rows, normalized as the field's vectors are, made in one pass over the
+/// matrix.
 pub(super) fn encode_centroids(
     merge: &FieldMerge,
     centroids: &IvfCentroids,
     num_centroids: usize,
 ) -> crate::Result<Vec<u8>> {
     let opts = merge.opts;
-    let IvfCentroids::F32(centroid_matrix) = centroids;
-    let centroid_rows: Vec<Vec<f32>> = centroid_matrix
-        .values
-        .chunks_exact(opts.dim())
-        .map(|centroid| centroid.to_vec())
-        .collect();
-    let mut centroid_bytes = Vec::with_capacity(num_centroids * opts.bytes_per_vector());
-    for (centroid_ord, centroid) in centroid_rows.iter().enumerate() {
-        let mut bytes = encode_vector(centroid, opts.dim())?;
-        let outcome = maybe_normalize_bytes(opts, &mut bytes);
-        if outcome == NormalizeOutcome::NonFinite {
+    let IvfCentroids::F32(matrix) = centroids;
+    let rows = matrix.values.len() / opts.dim();
+    debug_assert_eq!(rows, num_centroids);
+    let mut bytes = vec![0; rows * opts.bytes_per_vector()];
+    for (to, value) in bytes.as_chunks_mut().0.iter_mut().zip(&matrix.values) {
+        *to = value.to_le_bytes();
+    }
+    for (ord, row) in bytes.chunks_exact_mut(opts.bytes_per_vector()).enumerate() {
+        if maybe_normalize_bytes(opts, row) == NormalizeOutcome::NonFinite {
             log::warn!(
-                "non-finite centroid {centroid_ord} in field '{}' written un-normalized during \
-                 merge",
+                "non-finite centroid {ord} in field '{}' written un-normalized during merge",
                 merge.name,
             );
         }
-        centroid_bytes.extend_from_slice(&bytes);
     }
-    Ok(centroid_bytes)
+    Ok(bytes)
 }
 
 /// Test override of [`DECODE_BUDGET_BYTES`]; 0 keeps the constant. The split into chunks and runs
