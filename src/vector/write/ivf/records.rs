@@ -10,8 +10,11 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
+use rayon::prelude::*;
+
 use crate::directory::{Directory, TempFilePtr};
 use crate::vector::limits::{RUN_READ_BYTES, RUN_WRITE_BYTES};
+use crate::vector::pool::Pool;
 use crate::vector::storage::metadata::{Slot, SlotType};
 use crate::DocId;
 
@@ -92,7 +95,10 @@ pub(super) struct RecordRuns<'d> {
     record_len: usize,
     /// Records the buffer holds before it spills.
     capacity: usize,
+    /// The records buffered, in the order they were added, and past them room for more.
     records: Vec<u8>,
+    /// Bytes of `records` the buffered ones take.
+    filled: usize,
     /// Spilled runs, each a temporary file and its record count.
     runs: Vec<(TempFilePtr, usize)>,
 }
@@ -104,34 +110,50 @@ impl<'d> RecordRuns<'d> {
             record_len,
             capacity: capacity.max(1),
             records: Vec::new(),
+            filled: 0,
             runs: Vec::new(),
         }
     }
 
     fn buffered(&self) -> usize {
-        self.records.len() / self.record_len
+        self.filled / self.record_len
     }
 
-    /// Room for `n` more records, zeroed, after spilling the buffer as a run when they would not
-    /// fit beside it. The caller writes every record of the returned slice.
+    /// Room for the first of `n` more records: as many as fill the buffer, which is spilled as a
+    /// run once it is full. Every run is full, so the records left in memory are as many as they
+    /// can be. The slice may hold bytes of records already spilled: the caller writes every byte.
     pub(super) fn append(&mut self, n: usize) -> io::Result<&mut [u8]> {
-        if self.buffered() > 0 && self.buffered() + n > self.capacity {
+        if self.buffered() == self.capacity {
             self.spill()?;
         }
-        let start = self.records.len();
-        self.records.resize(start + n * self.record_len, 0);
-        Ok(&mut self.records[start..])
+        let n = n.min(self.capacity - self.buffered());
+        let start = self.filled;
+        self.filled += n * self.record_len;
+        if self.records.len() < self.filled {
+            self.records.resize(self.filled, 0);
+        }
+        Ok(&mut self.records[start..self.filled])
     }
 
-    /// The buffered records' positions in (cluster, document) order.
+    /// The buffered records' positions in (cluster, document) order, keyed and sorted on the pool.
     fn sorted_order(&self) -> Vec<u32> {
-        let mut keyed: Vec<(u64, u32)> = self
-            .records
-            .chunks_exact(self.record_len)
-            .enumerate()
-            .map(|(at, record)| (key(record), at as u32))
-            .collect();
-        keyed.sort_unstable();
+        let records = &self.records[..self.filled];
+        let keyed = |(at, record): (usize, &[u8])| (key(record), at as u32);
+        // On one thread the standard sort is the faster of the two.
+        let keyed: Vec<(u64, u32)> = match Pool::Current.threads() {
+            1 => {
+                let records = records.chunks_exact(self.record_len);
+                let mut keyed: Vec<_> = records.enumerate().map(keyed).collect();
+                keyed.sort_unstable();
+                keyed
+            }
+            _ => {
+                let records = records.par_chunks_exact(self.record_len);
+                let mut keyed: Vec<_> = records.enumerate().map(keyed).collect();
+                keyed.par_sort_unstable();
+                keyed
+            }
+        };
         keyed.into_iter().map(|(_, at)| at).collect()
     }
 
@@ -140,8 +162,7 @@ impl<'d> RecordRuns<'d> {
         let order = self.sorted_order();
         let mut file = self.directory.open_temp_file()?;
         {
-            let mut writer =
-                BufWriter::with_capacity(RUN_WRITE_BYTES.min(self.records.len()), &mut file);
+            let mut writer = BufWriter::with_capacity(RUN_WRITE_BYTES.min(self.filled), &mut file);
             for &at in &order {
                 let at = at as usize * self.record_len;
                 writer.write_all(&self.records[at..at + self.record_len])?;
@@ -149,15 +170,16 @@ impl<'d> RecordRuns<'d> {
             writer.flush()?;
         }
         self.runs.push((file, order.len()));
-        self.records.clear();
+        self.filled = 0;
         Ok(())
     }
 
     /// Every record in (cluster, document) order: the spilled runs and the records still
     /// buffered, which stay in memory.
-    pub(super) fn into_merged(self) -> io::Result<MergedRecords> {
+    pub(super) fn into_merged(mut self) -> io::Result<MergedRecords> {
         let record_len = self.record_len;
         let order = self.sorted_order();
+        self.records.truncate(self.filled);
         let mut sources = Vec::with_capacity(self.runs.len() + 1);
         for (mut file, records) in self.runs {
             file.seek(SeekFrom::Start(0))?;
@@ -198,7 +220,7 @@ impl RecordRuns<'_> {
             file.read_to_end(&mut run)?;
             out.aside(&format!("run-{at}"), &run)?;
         }
-        out.aside("buffered", &self.records)
+        out.aside("buffered", &self.records[..self.filled])
     }
 
     /// The runs [`Self::save`] kept: each in a temporary file of its own, the buffered records in
@@ -210,6 +232,7 @@ impl RecordRuns<'_> {
             self.runs.push((file, len as usize));
         }
         self.records = from.get("buffered")?;
+        self.filled = self.records.len();
         Ok(())
     }
 }
@@ -302,7 +325,8 @@ mod tests {
     use crate::directory::RamDirectory;
 
     /// Records come back from the merge in (cluster, document) order, each once with its bytes,
-    /// whether they stayed in memory or were spilled across many runs.
+    /// whether they stayed in memory or were spilled across many runs, however they were appended.
+    /// Every run is full.
     #[test]
     fn merge_yields_every_record_in_key_order() -> io::Result<()> {
         const RECORD_LEN: usize = RECORD_HEADER + 3;
@@ -319,15 +343,19 @@ mod tests {
         let mut expected = records.clone();
         expected.sort_by_key(|(header, _)| (header.cluster, header.doc));
         let directory = RamDirectory::default();
-        for (capacity, chunk, runs) in [(1_000, 64, 0), (37, 5, 14), (1, 1, 499)] {
+        for (capacity, chunk, runs) in [(1_000, 64, 0), (37, 5, 13), (30, 64, 16), (1, 1, 499)] {
             let mut buffer = RecordRuns::new(&directory, RECORD_LEN, capacity);
-            for group in records.chunks(chunk) {
-                let region = buffer.append(group.len())?;
-                for ((header, payload), record) in
-                    group.iter().zip(region.chunks_exact_mut(RECORD_LEN))
-                {
-                    header.write(record);
-                    record[RECORD_HEADER..].copy_from_slice(payload);
+            for mut group in records.chunks(chunk) {
+                while !group.is_empty() {
+                    let region = buffer.append(group.len())?;
+                    let (fits, rest) = group.split_at(region.len() / RECORD_LEN);
+                    for ((header, payload), record) in
+                        fits.iter().zip(region.chunks_exact_mut(RECORD_LEN))
+                    {
+                        header.write(record);
+                        record[RECORD_HEADER..].copy_from_slice(payload);
+                    }
+                    group = rest;
                 }
             }
             assert_eq!(buffer.runs.len(), runs, "capacity {capacity}");
