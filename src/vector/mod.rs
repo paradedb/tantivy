@@ -97,6 +97,8 @@ mod element;
 mod filter;
 mod params;
 pub(crate) mod quantization;
+#[cfg(test)]
+pub(crate) mod reader_thread;
 mod rotation_plan;
 mod stats;
 mod telemetry;
