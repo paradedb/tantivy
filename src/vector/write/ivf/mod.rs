@@ -62,6 +62,7 @@ mod assign;
 mod build_tests;
 mod data;
 mod encode;
+mod encoded_blocks;
 mod records;
 mod source;
 #[cfg(feature = "unstable")]

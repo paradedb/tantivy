@@ -19,6 +19,11 @@ pub(crate) const ROW_BATCH_BYTES: usize = 12 << 20;
 /// Decoded rows and encode scratch one encode tile holds, small enough to stay in cache.
 pub(crate) const ENCODE_TILE_BYTES: usize = 1 << 20;
 
+/// Most bytes of records whose blocks are put together in one batch, past its first cluster. Two
+/// batches are in hand, each with its records and its blocks, and larger batches write no sooner.
+/// A batch's blocks are written in pieces of twice this, one write unless a cluster is large.
+pub(crate) const BLOCK_BATCH_BYTES: usize = 4 << 20;
+
 /// Most bytes of consecutive source rows copied at once: enough that a write of them is
 /// checksummed on the pool, and few enough to stay in a core's cache between the read and the
 /// write. A build polls for cancellation between two copies.
