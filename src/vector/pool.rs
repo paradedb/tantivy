@@ -4,6 +4,18 @@
 //! The calling thread makes every read and write of a build; the pool works on bytes already in
 //! memory. With one thread the two take turns, so a build keeps to one core.
 
+use std::sync::{Arc, OnceLock};
+
+/// The pool every superkmeans-rs model of a build computes on, started on first use with rayon's
+/// default width. A model holds the pool it computes on, and the global pool cannot be lent.
+pub(crate) fn training_pool() -> &'static Arc<rayon::ThreadPool> {
+    static POOL: OnceLock<Arc<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = rayon::ThreadPoolBuilder::new().build();
+        Arc::new(pool.expect("failed to start the IVF training pool"))
+    })
+}
+
 /// The rayon pool a build computes on.
 #[derive(Clone, Copy)]
 pub(crate) enum Pool {
