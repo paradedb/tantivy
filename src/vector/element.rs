@@ -108,6 +108,10 @@ pub trait VectorElement: sealed::Sealed + Copy + Send + Sync + 'static {
     /// `bytes.len()` must be `SIZE_BYTES`.
     fn decode_le(bytes: &[u8]) -> Self;
 
+    /// Writes the element's little-endian bytes over `bytes`, `SIZE_BYTES` of them. A loop of
+    /// these compiles to vector stores, which one through a writer does not.
+    fn store_le(self, bytes: &mut [u8]);
+
     /// `(a - b)^2` promoted to `f32` for accumulator-friendly distance
     /// computation. For `f32` this is the obvious arithmetic; for
     /// quantized types it may promote through a wider integer first.
@@ -143,6 +147,11 @@ impl VectorElement for f32 {
     #[inline(always)]
     fn decode_le(bytes: &[u8]) -> Self {
         f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+
+    #[inline(always)]
+    fn store_le(self, bytes: &mut [u8]) {
+        bytes.copy_from_slice(&self.to_le_bytes());
     }
 
     #[inline(always)]

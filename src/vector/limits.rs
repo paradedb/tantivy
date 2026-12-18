@@ -19,6 +19,11 @@ pub(crate) const ROW_BATCH_BYTES: usize = 12 << 20;
 /// Decoded rows and encode scratch one encode tile holds, small enough to stay in cache.
 pub(crate) const ENCODE_TILE_BYTES: usize = 1 << 20;
 
+/// Most bytes of consecutive source rows copied at once: few system calls for a write of them,
+/// and few enough to stay in a core's cache between the read and the write. A build polls for
+/// cancellation between two copies.
+pub(crate) const COPIED_BYTES: usize = 4 << 20;
+
 /// Most bytes one write of a block's buffered column hands the directory.
 pub(crate) const COLUMN_WRITE_BYTES: usize = 1 << 20;
 
