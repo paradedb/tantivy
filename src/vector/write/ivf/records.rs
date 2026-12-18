@@ -7,8 +7,9 @@
 //! order.
 
 use std::cmp::Reverse;
+use std::collections::binary_heap::PeekMut;
 use std::collections::BinaryHeap;
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 
 use rayon::prelude::*;
 
@@ -54,6 +55,12 @@ impl RecordLayout {
             fields,
             doc_ids_slot: doc_ids_slot.expect("clustered blocks carry document ids"),
         }
+    }
+
+    /// Where `slot`, which a record carries, sits in one.
+    pub(super) fn offset(&self, slot: usize) -> usize {
+        let field = self.fields.iter().find(|&&(carried, ..)| carried == slot);
+        field.expect("a record carries the slot").1
     }
 }
 
@@ -183,11 +190,11 @@ impl<'d> RecordRuns<'d> {
         let mut sources = Vec::with_capacity(self.runs.len() + 1);
         for (mut file, records) in self.runs {
             file.seek(SeekFrom::Start(0))?;
-            let capacity = RUN_READ_BYTES.min(records * record_len).max(record_len);
             sources.push(Source::Run {
-                reader: BufReader::with_capacity(capacity, file),
-                remaining: records,
-                record: vec![0; record_len],
+                file,
+                unread: records * record_len,
+                buffer: Vec::new(),
+                at: 0,
             });
         }
         sources.push(Source::Memory {
@@ -195,16 +202,17 @@ impl<'d> RecordRuns<'d> {
             order,
             next: 0,
         });
-        let mut merged = MergedRecords {
+        let mut heap = BinaryHeap::with_capacity(sources.len());
+        for (at, source) in sources.iter_mut().enumerate() {
+            if source.load(record_len)? {
+                heap.push(Reverse((key(source.record(record_len)), at)));
+            }
+        }
+        Ok(MergedRecords {
             record_len,
             sources,
-            heap: BinaryHeap::new(),
-            current: vec![0; record_len],
-        };
-        for source in 0..merged.sources.len() {
-            merged.advance(source)?;
-        }
-        Ok(merged)
+            heap,
+        })
     }
 }
 
@@ -240,82 +248,119 @@ impl RecordRuns<'_> {
 /// One sorted input of the merge.
 enum Source {
     Run {
-        reader: BufReader<TempFilePtr>,
-        /// Records not yet read.
-        remaining: usize,
-        /// The record read last.
-        record: Vec<u8>,
+        file: TempFilePtr,
+        /// Bytes of the file past the ones read into `buffer`.
+        unread: usize,
+        /// Whole records, read from the file at once.
+        buffer: Vec<u8>,
+        /// Where the source's record starts in `buffer`.
+        at: usize,
     },
     Memory {
         records: Vec<u8>,
         order: Vec<u32>,
-        /// Position in `order` of the next record.
+        /// Position in `order` of the source's record.
         next: usize,
     },
 }
 
-/// The k-way merge of sorted runs.
+impl Source {
+    /// Makes the source's record readable. Returns whether it has one left.
+    fn load(&mut self, record_len: usize) -> io::Result<bool> {
+        match self {
+            Source::Run {
+                file,
+                unread,
+                buffer,
+                at,
+            } => {
+                if *at == buffer.len() {
+                    let whole = (RUN_READ_BYTES / record_len).max(1) * record_len;
+                    buffer.resize(whole.min(*unread), 0);
+                    file.read_exact(buffer)?;
+                    *unread -= buffer.len();
+                    *at = 0;
+                }
+                Ok(*at < buffer.len())
+            }
+            Source::Memory { order, next, .. } => Ok(*next < order.len()),
+        }
+    }
+
+    /// The source's record, once [`Self::load`] found one.
+    fn record(&self, record_len: usize) -> &[u8] {
+        match self {
+            Source::Run { buffer, at, .. } => &buffer[*at..*at + record_len],
+            Source::Memory {
+                records,
+                order,
+                next,
+            } => &records[order[*next] as usize * record_len..][..record_len],
+        }
+    }
+
+    /// Appends the source's records of `cluster`, the cluster of its record, to `out`: as many as
+    /// are in memory, and at most [`RUN_READ_BYTES`] of them.
+    fn take_cluster(&mut self, cluster: u32, record_len: usize, out: &mut Vec<u8>) {
+        let is_next = |record: &[u8]| RecordHeader::read(record).cluster == cluster;
+        match self {
+            Source::Run { buffer, at, .. } => {
+                let records = buffer[*at..].chunks_exact(record_len);
+                let taken = records.take_while(|record| is_next(record)).count() * record_len;
+                out.extend_from_slice(&buffer[*at..*at + taken]);
+                *at += taken;
+            }
+            Source::Memory {
+                records,
+                order,
+                next,
+            } => {
+                let most = (RUN_READ_BYTES / record_len).max(1);
+                let record = |&at: &u32| &records[at as usize * record_len..][..record_len];
+                let records = order[*next..].iter().take(most).map(record);
+                for record in records.take_while(|record| is_next(record)) {
+                    out.extend_from_slice(record);
+                    *next += 1;
+                }
+            }
+        }
+    }
+}
+
+/// The k-way merge of sorted runs, handed out a cluster at a time.
 pub(super) struct MergedRecords {
     record_len: usize,
     sources: Vec<Source>,
-    /// The key of each source's current record, smallest first.
+    /// The key of each source's record, smallest first; an exhausted source has none.
     heap: BinaryHeap<Reverse<(u64, usize)>>,
-    current: Vec<u8>,
 }
 
 impl MergedRecords {
-    /// Moves `source` to its next record and queues it; an exhausted source leaves the merge.
-    fn advance(&mut self, source: usize) -> io::Result<()> {
-        let record_len = self.record_len;
-        let key = match &mut self.sources[source] {
-            Source::Run {
-                reader,
-                remaining,
-                record,
-            } => {
-                if *remaining == 0 {
-                    return Ok(());
-                }
-                reader.read_exact(record)?;
-                *remaining -= 1;
-                key(record)
-            }
-            Source::Memory {
-                records,
-                order,
-                next,
-            } => {
-                let Some(&at) = order.get(*next) else {
-                    return Ok(());
-                };
-                let at = at as usize * record_len;
-                key(&records[at..at + record_len])
-            }
+    /// Appends records of `cluster` to `out` while it is the next cluster: some of one source's,
+    /// in document order. Returns whether there were any. The records of a cluster are out of the
+    /// merge once there are none, each source's in order but the sources' not merged.
+    pub(super) fn take_some(&mut self, cluster: u32, out: &mut Vec<u8>) -> io::Result<bool> {
+        let Some(mut smallest) = self.heap.peek_mut() else {
+            return Ok(false);
         };
-        self.heap.push(Reverse((key, source)));
-        Ok(())
+        let Reverse((next, at)) = *smallest;
+        if (next >> 32) as u32 != cluster {
+            return Ok(false);
+        }
+        let source = &mut self.sources[at];
+        source.take_cluster(cluster, self.record_len, out);
+        if source.load(self.record_len)? {
+            smallest.0 .0 = key(source.record(self.record_len));
+        } else {
+            PeekMut::pop(smallest);
+        }
+        Ok(true)
     }
 
-    /// The next record in (cluster, document) order, or `None` once every source is drained.
-    pub(super) fn next_record(&mut self) -> io::Result<Option<&[u8]>> {
-        let Some(Reverse((_, source))) = self.heap.pop() else {
-            return Ok(None);
-        };
-        let record_len = self.record_len;
-        match &mut self.sources[source] {
-            Source::Run { record, .. } => self.current.copy_from_slice(record),
-            Source::Memory {
-                records,
-                order,
-                next,
-            } => {
-                let at = order[*next] as usize * record_len;
-                self.current.copy_from_slice(&records[at..at + record_len]);
-                *next += 1;
-            }
-        }
-        self.advance(source)?;
-        Ok(Some(&self.current))
+    /// The cluster and document of the next record, which stays in the merge.
+    pub(super) fn peek(&self) -> Option<(u32, DocId)> {
+        let next = self.heap.peek();
+        next.map(|Reverse((key, _))| ((key >> 32) as u32, *key as DocId))
     }
 }
 
@@ -324,11 +369,11 @@ mod tests {
     use super::*;
     use crate::directory::RamDirectory;
 
-    /// Records come back from the merge in (cluster, document) order, each once with its bytes,
-    /// whether they stayed in memory or were spilled across many runs, however they were appended.
-    /// Every run is full.
+    /// Records come back from the merge a cluster at a time, each once with its bytes, whether
+    /// they stayed in memory or were spilled across many runs, however they were appended. Every
+    /// run is full.
     #[test]
-    fn merge_yields_every_record_in_key_order() -> io::Result<()> {
+    fn merge_yields_every_record_by_cluster() -> io::Result<()> {
         const RECORD_LEN: usize = RECORD_HEADER + 3;
         let records: Vec<(RecordHeader, [u8; 3])> = (0..500u32)
             .map(|i| {
@@ -342,6 +387,10 @@ mod tests {
             .collect();
         let mut expected = records.clone();
         expected.sort_by_key(|(header, _)| (header.cluster, header.doc));
+        let read = |record: &[u8]| {
+            let payload = <[u8; 3]>::try_from(&record[RECORD_HEADER..]).unwrap();
+            (RecordHeader::read(record), payload)
+        };
         let directory = RamDirectory::default();
         for (capacity, chunk, runs) in [(1_000, 64, 0), (37, 5, 13), (30, 64, 16), (1, 1, 499)] {
             let mut buffer = RecordRuns::new(&directory, RECORD_LEN, capacity);
@@ -361,12 +410,19 @@ mod tests {
             assert_eq!(buffer.runs.len(), runs, "capacity {capacity}");
             let mut merged = buffer.into_merged()?;
             let mut actual = Vec::new();
-            while let Some(record) = merged.next_record()? {
-                actual.push((
-                    RecordHeader::read(record),
-                    <[u8; 3]>::try_from(&record[RECORD_HEADER..]).unwrap(),
-                ));
+            for cluster in 0..13 {
+                assert_eq!(merged.peek().map(|(next, _)| next), Some(cluster));
+                let mut taken = Vec::new();
+                while merged.take_some(cluster, &mut taken)? {}
+                let first = actual.len();
+                let records = taken.as_chunks::<RECORD_LEN>().0;
+                actual.extend(records.iter().map(|record| read(record)));
+                assert!(actual[first..]
+                    .iter()
+                    .all(|(row, _)| row.cluster == cluster));
+                actual[first..].sort_by_key(|(header, _)| header.doc);
             }
+            assert_eq!(merged.peek(), None);
             assert_eq!(actual, expected, "capacity {capacity}");
         }
         Ok(())
