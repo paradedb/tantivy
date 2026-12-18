@@ -338,10 +338,11 @@ pub(super) fn block_maxscore_filtered<F: DocSet + ?Sized>(
 mod tests {
     use std::cell::Cell;
 
+    use super::MIN_BOUND_WINDOW;
     use crate::collector::TopDocs;
-    use crate::query::{BooleanQuery, Query, TermSetQuery};
+    use crate::query::{BooleanQuery, EnableScoring, Query, TermSetQuery};
     use crate::schema::{Schema, STRING, TEXT};
-    use crate::{Index, Term};
+    use crate::{DocAddress, Index, Term};
 
     thread_local! {
         pub(super) static FILTERED_TERM_COUNT: Cell<usize> = const { Cell::new(0) };
@@ -350,40 +351,62 @@ mod tests {
     #[test]
     fn filtered_union_of_field_disjunctions_uses_block_maxscore() -> crate::Result<()> {
         const TOP_K: usize = 100;
+        const MULTI_FIELD_HITS: usize = TOP_K / 2;
         let mut schema = Schema::builder();
         let fields = ["title", "summary", "keywords", "full_text"]
             .map(|name| schema.add_text_field(name, TEXT));
         let jurisdiction = schema.add_text_field("jurisdiction", STRING);
         let index = Index::create_in_ram(schema.build());
         let mut writer = index.writer_for_tests()?;
-        for field in fields.into_iter().cycle().take(TOP_K) {
+        for field in fields.into_iter().cycle().take(MIN_BOUND_WINDOW as usize) {
             writer.add_document(doc!(field => "parent", jurisdiction => "CC"))?;
             writer.add_document(doc!(field => "enfant", jurisdiction => "CA"))?;
             writer.add_document(doc!(field => "parent enfant", jurisdiction => "other"))?;
         }
+        // Late multi-field hits must displace earlier hits after the threshold has risen.
+        let [title, summary, keywords, full_text] = fields;
+        for _ in 0..MULTI_FIELD_HITS {
+            writer.add_document(doc!(
+                title => "parent", summary => "enfant", keywords => "parent",
+                full_text => "parent enfant", jurisdiction => "CA"
+            ))?;
+        }
         writer.commit()?;
         let searcher = index.reader()?.searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
         let terms = fields.map(|field| {
             ["parent", "enfant", "parent"].map(|token| Term::from_field_text(field, token))
         });
         let by_field = terms.iter().map(|group| {
             Box::new(BooleanQuery::new_multiterms_query(group.to_vec())) as Box<dyn Query>
         });
-        let search = |query: BooleanQuery| {
+        let filtered = |query: BooleanQuery| {
             let filter = TermSetQuery::new(
                 ["CC", "CA"].map(|court| Term::from_field_text(jurisdiction, court)),
             );
-            let query = BooleanQuery::intersection(vec![Box::new(query), Box::new(filter)]);
-            searcher.search(&query, &TopDocs::with_limit(TOP_K).order_by_score())
+            BooleanQuery::intersection(vec![Box::new(query), Box::new(filter)])
         };
 
         FILTERED_TERM_COUNT.set(0);
-        let hits = search(BooleanQuery::union(by_field.collect()))?;
+        let nested = filtered(BooleanQuery::union(by_field.collect()));
+        let hits = searcher.search(&nested, &TopDocs::with_limit(TOP_K).order_by_score())?;
         let flat_terms: Vec<_> = terms.into_iter().flatten().collect();
         assert_eq!(FILTERED_TERM_COUNT.get(), flat_terms.len());
         assert_eq!(hits.len(), TOP_K);
-        let flat = BooleanQuery::new_multiterms_query(flat_terms);
-        assert_eq!(hits, search(flat)?);
+        let flat = filtered(BooleanQuery::new_multiterms_query(flat_terms));
+        let weight = flat.weight(EnableScoring::enabled_from_searcher(&searcher))?;
+        let mut expected = Vec::new();
+        let reader = searcher.segment_reader(0);
+        weight.for_each(reader, &mut |doc, score| {
+            expected.push((score, DocAddress::new(0, doc)));
+        })?;
+        expected.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        expected.truncate(TOP_K);
+        assert_eq!(
+            expected[0].1.doc_id,
+            reader.max_doc() - MULTI_FIELD_HITS as u32
+        );
+        assert_eq!(hits, expected);
         Ok(())
     }
 }
