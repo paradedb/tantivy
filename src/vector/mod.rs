@@ -97,7 +97,7 @@ mod element;
 mod filter;
 mod params;
 pub(crate) mod quantization;
-#[cfg(test)]
+#[cfg(any(test, feature = "unstable"))]
 pub(crate) mod reader_thread;
 mod rotation_plan;
 mod stats;
@@ -113,6 +113,8 @@ mod router;
 mod search;
 pub(crate) mod storage;
 pub(crate) mod write;
+
+pub(crate) use write::ivf::stages;
 
 #[cfg(test)]
 mod exhaustive_metric_tests;

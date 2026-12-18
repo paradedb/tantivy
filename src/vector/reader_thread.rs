@@ -1,4 +1,5 @@
-//! A directory whose files are read and written only on the thread that opened them, for tests.
+//! A directory whose files are read and written only on the thread that opened them, for tests and
+//! the stage bench.
 //!
 //! Inside Postgres a merge's index pages are pinned through the backend's own state, so a read or a
 //! write from a worker thread panics there and nowhere else. This directory panics on it
@@ -6,12 +7,16 @@
 
 use std::collections::HashSet;
 use std::fmt::Debug;
+#[cfg(feature = "unstable")]
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::{self, ThreadId};
 
+#[cfg(feature = "unstable")]
+use common::file_slice::WrapFile;
 use common::{HasLen, OwnedBytes};
 
 use crate::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
@@ -19,23 +24,49 @@ use crate::directory::{
     AntiCallToken, Directory, DirectoryLock, FileHandle, FileSlice, InnerWritePtr, Lock,
     TempFilePtr, TerminatingWrite, WatchCallback, WatchHandle,
 };
+use crate::vector::stages::{tally, Tally};
+
+/// A page of the storage the merge's reads are counted in.
+const PAGE_BYTES: usize = 8192;
+
+/// The bytes of an index page Postgres stores file bytes in: 8 KiB less the page's header and
+/// ParadeDB's trailer.
+#[cfg(feature = "unstable")]
+const PAGE_PAYLOAD: usize = PAGE_BYTES - 24 - 8;
 
 /// Wraps a directory. A file handle, writer or temporary file it returns panics when another
-/// thread than the one it was opened on reads or writes it.
+/// thread than the one it was opened on reads or writes it, and its reads and writes count toward
+/// the running stage.
 #[derive(Clone, Debug)]
-pub(crate) struct ReaderThreadDirectory {
+pub struct ReaderThreadDirectory {
     inner: Box<dyn Directory>,
+    /// Where the files are, when reads copy them into a buffer.
+    #[cfg(feature = "unstable")]
+    buffered: Option<PathBuf>,
 }
 
 impl ReaderThreadDirectory {
-    pub(crate) fn new(inner: impl Into<Box<dyn Directory>>) -> Self {
+    pub fn new(inner: impl Into<Box<dyn Directory>>) -> Self {
         ReaderThreadDirectory {
             inner: inner.into(),
+            #[cfg(feature = "unstable")]
+            buffered: None,
+        }
+    }
+
+    /// Reads the files, which are in `root`, with a system call into a buffer per read, and
+    /// reports the block length of an index in Postgres: no read borrows mapped memory.
+    #[cfg(feature = "unstable")]
+    pub fn buffered(self, root: impl Into<PathBuf>) -> Self {
+        ReaderThreadDirectory {
+            buffered: Some(root.into()),
+            ..self
         }
     }
 
     /// Settings for an index in this directory: the doc store compresses on the thread that
     /// opened its file, as it does inside Postgres.
+    #[cfg(test)]
     pub(crate) fn index_settings() -> crate::index::IndexSettings {
         crate::index::IndexSettings {
             docstore_compress_dedicated_thread: false,
@@ -73,10 +104,26 @@ impl Opened {
     }
 }
 
+fn tally_read(range: &Range<usize>) {
+    if !range.is_empty() {
+        let pages = (range.end - 1) / PAGE_BYTES + 1 - range.start / PAGE_BYTES;
+        tally(Tally::BytesRead, range.len() as u64);
+        tally(Tally::Reads, 1);
+        tally(Tally::PagesRead, pages as u64);
+    }
+}
+
+fn tally_write(bytes: usize) {
+    tally(Tally::BytesWritten, bytes as u64);
+    tally(Tally::Writes, 1);
+}
+
 #[derive(Debug)]
 struct ReadFile {
     inner: Arc<dyn FileHandle>,
     opened: Opened,
+    /// The block length to report; `None` for the one of `inner`.
+    block_len: Option<usize>,
 }
 
 impl HasLen for ReadFile {
@@ -88,16 +135,22 @@ impl HasLen for ReadFile {
 impl FileHandle for ReadFile {
     fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
         self.opened.check("read");
+        // A handle over a plain file refuses an empty range, which the others answer.
+        if range.is_empty() {
+            return Ok(OwnedBytes::empty());
+        }
+        tally_read(&range);
         self.inner.read_bytes(range)
     }
 
     fn read_byte(&self, offset: usize) -> io::Result<u8> {
         self.opened.check("read");
+        tally_read(&(offset..offset + 1));
         self.inner.read_byte(offset)
     }
 
     fn storage_block_len(&self) -> Option<usize> {
-        self.inner.storage_block_len()
+        self.block_len.or_else(|| self.inner.storage_block_len())
     }
 }
 
@@ -109,7 +162,9 @@ struct WrittenFile {
 impl Write for WrittenFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.opened.check("written");
-        self.inner.write(buf)
+        let written = self.inner.write(buf)?;
+        tally_write(written);
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -133,19 +188,26 @@ impl TerminatingWrite for WrittenFile {
 struct SpillFile {
     inner: TempFilePtr,
     opened: Opened,
+    at: usize,
 }
 
 impl Read for SpillFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.opened.check("read");
-        self.inner.read(buf)
+        let read = self.inner.read(buf)?;
+        tally_read(&(self.at..self.at + read));
+        self.at += read;
+        Ok(read)
     }
 }
 
 impl Write for SpillFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.opened.check("written");
-        self.inner.write(buf)
+        let written = self.inner.write(buf)?;
+        tally_write(written);
+        self.at += written;
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -156,15 +218,30 @@ impl Write for SpillFile {
 
 impl Seek for SpillFile {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.inner.seek(pos)
+        let at = self.inner.seek(pos)?;
+        self.at = at as usize;
+        Ok(at)
     }
 }
 
 impl Directory for ReaderThreadDirectory {
     fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+        // The wrapped directory opens the file either way, so both fail on the same ones.
+        let inner = self.inner.get_file_handle(path)?;
+        #[cfg(feature = "unstable")]
+        if let Some(root) = &self.buffered {
+            let file = File::open(root.join(path)).and_then(WrapFile::new);
+            let error = |error| OpenReadError::wrap_io_error(error, path.to_path_buf());
+            return Ok(Arc::new(ReadFile {
+                inner: Arc::new(file.map_err(error)?),
+                opened: Opened::here(path),
+                block_len: Some(PAGE_PAYLOAD),
+            }));
+        }
         Ok(Arc::new(ReadFile {
-            inner: self.inner.get_file_handle(path)?,
+            inner,
             opened: Opened::here(path),
+            block_len: None,
         }))
     }
 
@@ -172,6 +249,7 @@ impl Directory for ReaderThreadDirectory {
         Ok(FileSlice::new(Arc::new(ReadFile {
             inner: Arc::new(self.inner.open_unfinished(path, len)?),
             opened: Opened::here(path),
+            block_len: None,
         })))
     }
 
@@ -194,6 +272,7 @@ impl Directory for ReaderThreadDirectory {
         Ok(Box::new(SpillFile {
             inner: self.inner.open_temp_file()?,
             opened: Opened::here(Path::new("a temporary file")),
+            at: 0,
         }))
     }
 

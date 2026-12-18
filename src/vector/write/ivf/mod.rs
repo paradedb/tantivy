@@ -63,10 +63,15 @@ mod data;
 mod encode;
 mod records;
 mod source;
+#[cfg(feature = "unstable")]
+pub(crate) mod stage_bench;
+pub(crate) mod stages;
 #[cfg(test)]
 mod tests;
 mod train;
 mod write;
+
+use stages::Stage;
 
 struct AssignedVector {
     cluster: usize,
@@ -241,6 +246,7 @@ pub(crate) fn merge_ivf(
         }
         // The field's rows: the sources' vectors, or the streamed entry read back as one source.
         // The documents with a streamed row are kept for the field's ExactIdMap.
+        let in_source_rows = stages::enter(Stage::SourceRows);
         let (field_readers, source_rows, streamed_present) = match &streamed {
             Some(rows) => {
                 if rows.field != field || quantization.is_none() {
@@ -265,6 +271,7 @@ pub(crate) fn merge_ivf(
                 (field_readers, source_rows, None)
             }
         };
+        drop(in_source_rows);
         let vector_count = field_readers
             .iter()
             .map(|reader| reader.num_vectors())
@@ -300,6 +307,10 @@ pub(crate) fn merge_ivf(
                 let trained =
                     train::train(&merge, clusterer, &source_rows, vector_count, &mut timings)?;
                 timings.train += finish_stage(&mut stage_start);
+                #[cfg(feature = "unstable")]
+                if let Some(trained) = &trained {
+                    stage_bench::capture_trained(trained)?;
+                }
                 let Some(trained) = trained else {
                     // Every vector-bearing doc was deleted. Write the same empty slots as the
                     // no-vectors path: the reader errors on slots missing from composites the
@@ -312,13 +323,18 @@ pub(crate) fn merge_ivf(
                 ctx.report_phase(MergePhase::VectorAssign);
                 centroids += trained.num_centroids;
                 let mut centroids = trained.centroids;
+                let in_router = stages::enter(Stage::Router);
                 let router = train::build_router(router, opts, &mut centroids)?;
+                drop(in_router);
                 let num_centroids = trained.num_centroids;
                 timings.router += finish_stage(&mut stage_start);
 
+                let in_bytes = stages::enter(Stage::CentroidBytes);
                 let centroid_bytes = encode::encode_centroids(&merge, &centroids, num_centroids)?;
+                drop(in_bytes);
                 timings.other += finish_stage(&mut stage_start);
 
+                let in_assign = stages::enter(Stage::Assign);
                 let assigned = assign::assign(
                     &merge,
                     clusterer,
@@ -328,6 +344,7 @@ pub(crate) fn merge_ivf(
                     &router,
                     &mut timings,
                 )?;
+                drop(in_assign);
                 timings.end_assign(finish_stage(&mut stage_start), assigned.encode_and_write);
                 ctx.report_phase(MergePhase::VectorWrite);
                 // The assign pass encoded a quantized field's rows, so the entries written from
@@ -342,6 +359,7 @@ pub(crate) fn merge_ivf(
                 } else {
                     Assignment::Nearest
                 };
+                let in_blocks = stages::enter(Stage::Blocks);
                 let locations = data::write_data_entry(
                     &merge,
                     &mut vec_write,
@@ -350,6 +368,9 @@ pub(crate) fn merge_ivf(
                     assignment,
                     &mut timings,
                 )?;
+                drop(in_blocks);
+                #[cfg(feature = "unstable")]
+                stage_bench::capture_locations(&locations)?;
                 // A quantized field keeps its full-precision rows in document order, in their own
                 // entry, normalized as the encode pass normalizes the rows it codes; the cluster
                 // blocks carry codes and document ids only. Streamed rows are that entry, counted
@@ -360,6 +381,7 @@ pub(crate) fn merge_ivf(
                         timings.vec_bytes += rows.entry_len();
                         Some(present)
                     } else if quantization.is_some() {
+                        let _stage = stages::enter(Stage::ExactRows);
                         let exact_start = Instant::now();
                         timings.pad_bytes += vec_write.align_next_field(ENTRY_ALIGN, HEADER_LEN)?;
                         let entry_start = vec_write.written_bytes();
@@ -387,6 +409,7 @@ pub(crate) fn merge_ivf(
                     num_target_docs,
                 });
 
+                let _stage = stages::enter(Stage::CentroidSlots);
                 write::centroid_slots(
                     &mut centroids_write,
                     &merge,
@@ -400,10 +423,16 @@ pub(crate) fn merge_ivf(
     }
 
     let id_map_start = vec_write.written_bytes();
+    let in_id_maps = stages::enter(Stage::IdMaps);
     write::id_maps(&mut vec_write, id_maps)?;
+    drop(in_id_maps);
     timings.vec_bytes += vec_write.written_bytes() - id_map_start;
+    let in_close = stages::enter(Stage::CloseVec);
     vec_write.close()?;
+    drop(in_close);
+    let in_close = stages::enter(Stage::CloseCentroids);
     centroids_write.close()?;
+    drop(in_close);
     timings.other += finish_stage(&mut stage_start);
     let report = VectorBuildReport {
         vectors: vectors as u64,
