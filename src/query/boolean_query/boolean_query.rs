@@ -260,75 +260,54 @@ impl BooleanQuery {
     /// Flattens nested conjunctions and disjunctions where possible, surfacing constituent
     /// term clauses so they can be combined for block-max optimization.
     pub(crate) fn flattened_clauses(&self) -> (Vec<(Occur, Box<dyn Query>)>, usize) {
-        if self.minimum_number_should_match != 0
-            || self
+        let mut min_should = self.minimum_number_should_match;
+        let mut clauses = Vec::with_capacity(self.subqueries.len());
+        let can_flatten_must = min_should == 0
+            && !self
                 .subqueries
                 .iter()
-                .any(|(occur, _)| *occur == Occur::MustNot)
-        {
-            let subqueries = self
+                .any(|(occur, _)| *occur == Occur::MustNot);
+        let mut can_absorb_disjunction = can_flatten_must
+            && self
                 .subqueries
                 .iter()
-                .map(|(occur, subquery)| (*occur, subquery.box_clone()))
-                .collect();
-            return (subqueries, self.minimum_number_should_match);
-        }
+                .all(|(occur, _)| *occur == Occur::Must);
 
-        let has_outer_should = self
-            .subqueries
-            .iter()
-            .any(|(occur, _)| *occur == Occur::Should);
+        for (occur, query) in &self.subqueries {
+            let can_flatten = match occur {
+                Occur::Must => can_flatten_must,
+                Occur::Should => min_should <= 1,
+                Occur::MustNot => false,
+            };
+            let Some(child) = query.downcast_ref::<Self>().filter(|_| can_flatten) else {
+                clauses.push((*occur, query.box_clone()));
+                continue;
+            };
+            let (inner, child_min) = child.flattened_clauses();
+            let all_must =
+                child_min == 0 && !inner.is_empty() && inner.iter().all(|(o, _)| *o == Occur::Must);
+            let all_should = child_min <= 1
+                && !inner.is_empty()
+                && inner.iter().all(|(o, _)| *o == Occur::Should);
+            let required_disjunction = child_min == 1
+                && inner.iter().any(|(o, _)| *o == Occur::Should)
+                && inner.iter().all(|(o, _)| *o != Occur::MustNot);
 
-        let mut new_clauses = Vec::new();
-        let mut new_min_should = 0;
-        let mut flattened_disjunction = false;
-
-        for (occur, subquery) in &self.subqueries {
-            if *occur == Occur::Must {
-                if let Some(child_bq) = subquery.downcast_ref::<BooleanQuery>() {
-                    let (child_flat, child_min_should) = child_bq.flattened_clauses();
-                    let no_must_not = !child_flat.is_empty()
-                        && child_flat.iter().all(|(o, _)| *o != Occur::MustNot);
-                    let all_must = no_must_not
-                        && child_flat.iter().all(|(o, _)| *o == Occur::Must)
-                        && child_min_should == 0;
-                    let all_should = no_must_not
-                        && child_flat.iter().all(|(o, _)| *o == Occur::Should)
-                        && child_min_should <= 1;
-                    let must_with_single_disjunction = no_must_not
-                        && child_min_should == 1
-                        && child_flat.iter().any(|(o, _)| *o == Occur::Should);
-
-                    if all_must {
-                        // Flatten nested conjunction: (a AND b) AND c -> a AND b AND c
-                        for (child_occur, child_query) in child_flat {
-                            new_clauses.push((child_occur, child_query));
-                        }
-                        continue;
-                    } else if (all_should || must_with_single_disjunction)
-                        && !has_outer_should
-                        && !flattened_disjunction
-                    {
-                        // A standalone disjunction (such as `BooleanQuery::union`, which has
-                        // minimum_number_should_match == 0) or a conjunction already carrying a
-                        // single required disjunction (`child_min_should == 1`, e.g. from an inner
-                        // `and_query` before an outer range filter) requires at least 1 `Should`
-                        // match alongside all `Must` clauses. When the parent has no outer
-                        // `Should` clauses and no other disjunction has been flattened yet,
-                        // absorb its clauses with `new_min_should = 1`.
-                        for (child_occur, child_query) in child_flat {
-                            new_clauses.push((child_occur, child_query));
-                        }
-                        new_min_should = 1;
-                        flattened_disjunction = true;
-                        continue;
-                    }
+            match occur {
+                Occur::Should if all_should || (all_must && inner.len() == 1) => {
+                    clauses.extend(inner.into_iter().map(|(_, q)| (Occur::Should, q)));
                 }
+                Occur::Must if all_must => clauses.extend(inner),
+                // Only one required OR can share this level, and never with optional clauses.
+                Occur::Must if can_absorb_disjunction && (all_should || required_disjunction) => {
+                    clauses.extend(inner);
+                    min_should = 1;
+                    can_absorb_disjunction = false;
+                }
+                _ => clauses.push((*occur, query.box_clone())),
             }
-            new_clauses.push((*occur, subquery.box_clone()));
         }
-
-        (new_clauses, new_min_should)
+        (clauses, min_should)
     }
 
     /// Returns the intersection of the queries.
@@ -516,9 +495,10 @@ mod tests {
         }
 
         impl QueryAST {
-            fn eval(&self, assignment: u32) -> bool {
+            // Each matching leaf contributes one point, including duplicates.
+            fn eval(&self, assignment: u32) -> Option<usize> {
                 match self {
-                    QueryAST::Var(idx) => (assignment & (1 << idx)) != 0,
+                    QueryAST::Var(idx) => ((assignment & (1 << idx)) != 0).then_some(1),
                     QueryAST::Boolean {
                         clauses,
                         min_should,
@@ -526,25 +506,25 @@ mod tests {
                         let mut num_must = 0;
                         let mut num_should = 0;
                         let mut should_matches = 0;
+                        let mut score = 0;
 
                         for (occur, child) in clauses {
-                            let child_match = child.eval(assignment);
+                            let child_score = child.eval(assignment);
                             match occur {
                                 Occur::Must => {
-                                    if !child_match {
-                                        return false;
-                                    }
+                                    score += child_score?;
                                     num_must += 1;
                                 }
                                 Occur::MustNot => {
-                                    if child_match {
-                                        return false;
+                                    if child_score.is_some() {
+                                        return None;
                                     }
                                 }
                                 Occur::Should => {
                                     num_should += 1;
-                                    if child_match {
+                                    if let Some(points) = child_score {
                                         should_matches += 1;
+                                        score += points;
                                     }
                                 }
                             }
@@ -553,7 +533,7 @@ mod tests {
                         // If there are no positive clauses (no Must and no Should), it matches
                         // nothing.
                         if num_must == 0 && num_should == 0 {
-                            return false;
+                            return None;
                         }
 
                         let effective_min_should = if *min_should > 0 {
@@ -566,7 +546,7 @@ mod tests {
                             0
                         };
 
-                        should_matches >= effective_min_should
+                        (should_matches >= effective_min_should).then_some(score)
                     }
                 }
             }
@@ -641,6 +621,26 @@ mod tests {
                     clauses,
                     min_should,
                 })
+        }
+
+        #[test]
+        fn flatten_should_alongside_required_or_excluded_clauses() {
+            for sibling in [Occur::Must, Occur::MustNot] {
+                let group = BooleanQuery::union(vec![Box::new(VarQuery(1)), Box::new(VarQuery(2))]);
+                let single = BooleanQuery::intersection(vec![Box::new(VarQuery(3))]);
+                let query = BooleanQuery::new(vec![
+                    (sibling, Box::new(VarQuery(0))),
+                    (Occur::Should, Box::new(group)),
+                    (Occur::Should, Box::new(single)),
+                ]);
+                let (clauses, min_should) = query.flattened_clauses();
+                assert_eq!(min_should, 0);
+                assert_eq!(clauses.len(), 4);
+                for (i, (occur, query)) in clauses.iter().enumerate() {
+                    assert_eq!(*occur, if i == 0 { sibling } else { Occur::Should });
+                    assert_eq!(query_to_ast(&**query), QueryAST::Var(i));
+                }
+            }
         }
 
         proptest! {
