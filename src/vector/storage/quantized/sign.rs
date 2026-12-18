@@ -114,17 +114,27 @@ impl SignVectors {
                 codes,
                 coefficients,
                 norms_squared,
-            } => SignBatch::Pinned {
-                codes: codes
-                    .slice(rows.start * words * 8..rows.end * words * 8)
-                    .read_bytes()?,
-                coefficients: coefficients
-                    .slice(rows.start * 4..rows.end * 4)
-                    .read_bytes()?,
-                norms: norms_squared
-                    .slice(rows.start * 4..rows.end * 4)
-                    .read_bytes()?,
-            },
+            } => {
+                let code_range = rows.start * words * 8..rows.end * words * 8;
+                let sidecar_range = rows.start * 4..rows.end * 4;
+                let held = (
+                    codes.as_slice(),
+                    coefficients.as_slice(),
+                    norms_squared.as_slice(),
+                );
+                match held {
+                    (Some(codes), Some(coefficients), Some(norms)) => SignBatch::Held {
+                        codes: &codes[code_range],
+                        coefficients: &coefficients[sidecar_range.clone()],
+                        norms: &norms[sidecar_range],
+                    },
+                    _ => SignBatch::Pinned {
+                        codes: codes.slice(code_range).read_bytes()?,
+                        coefficients: coefficients.slice(sidecar_range.clone()).read_bytes()?,
+                        norms: norms_squared.slice(sidecar_range).read_bytes()?,
+                    },
+                }
+            }
         };
         if self.dim % 64 != 0
             && batch.codes().chunks_exact(words * 8).any(|code| {
@@ -202,12 +212,19 @@ impl SignVectors {
     }
 }
 
-/// A representation batch, borrowing owned rows or pinning selected file bytes.
+/// A representation batch: owned rows or a file's bytes held in memory, both borrowed, or the
+/// selected bytes of a file, pinned. Pinning counts a reference on the file's bytes, which
+/// threads that score one file would contend on.
 pub(crate) enum SignBatch<'a> {
     Borrowed {
         codes: &'a [u8],
         coefficients: &'a [f32],
         norms: &'a [f32],
+    },
+    Held {
+        codes: &'a [u8],
+        coefficients: &'a [u8],
+        norms: &'a [u8],
     },
     Pinned {
         codes: OwnedBytes,
@@ -219,49 +236,90 @@ pub(crate) enum SignBatch<'a> {
 impl SignBatch<'_> {
     pub(crate) fn codes(&self) -> &[u8] {
         match self {
-            Self::Borrowed { codes, .. } => codes,
+            Self::Borrowed { codes, .. } | Self::Held { codes, .. } => codes,
             Self::Pinned { codes, .. } => codes,
         }
     }
-    /// Decode and validate the addressed sidecars when consumed, so scoring
-    /// need not traverse these columns a second time.
+    /// Turns `estimates`, the unscaled dot product of each row, into
+    /// `score(dot product, squared norm)`, decoding and validating the sidecars in the same
+    /// pass, so scoring need not traverse these columns a second time. The estimates are
+    /// unspecified after an error.
     #[inline]
-    pub(crate) fn sidecar(&self, row: usize) -> io::Result<(f32, f32)> {
-        let (coefficient, norm) = match self {
+    pub(crate) fn score(
+        &self,
+        estimates: &mut [f32],
+        score: impl Fn(f32, f32) -> f32,
+    ) -> io::Result<()> {
+        match self {
             Self::Borrowed {
                 coefficients,
                 norms,
                 ..
-            } => (coefficients[row], norms[row]),
+            } => score_rows(estimates, coefficients, norms, |&value| value, score),
+            Self::Held {
+                coefficients,
+                norms,
+                ..
+            } => score_stored_rows(estimates, coefficients, norms, score),
             Self::Pinned {
                 coefficients,
                 norms,
                 ..
-            } => {
-                let at = row * 4;
-                (
-                    f32::from_le_bytes(coefficients[at..at + 4].try_into().unwrap()),
-                    f32::from_le_bytes(norms[at..at + 4].try_into().unwrap()),
-                )
-            }
-        };
-        if !coefficient.is_finite()
-            || coefficient < 0.0
-            || !norm.is_finite()
-            || norm < 0.0
-            || (coefficient == 0.0) != (norm == 0.0)
-        {
-            return Err(invalid("invalid sign-vector sidecars"));
+            } => score_stored_rows(estimates, coefficients, norms, score),
         }
-        Ok((coefficient, norm))
+    }
+}
+
+/// [`score_rows`] of little-endian `f32` columns.
+#[inline]
+fn score_stored_rows(
+    estimates: &mut [f32],
+    coefficients: &[u8],
+    norms: &[u8],
+    score: impl Fn(f32, f32) -> f32,
+) -> io::Result<()> {
+    let (coefficients, _) = coefficients.as_chunks::<4>();
+    let (norms, _) = norms.as_chunks::<4>();
+    let decode = |bytes: &[u8; 4]| f32::from_le_bytes(*bytes);
+    score_rows(estimates, coefficients, norms, decode, score)
+}
+
+/// The loop of [`SignBatch::score`]. Whether every row is valid is gathered without a branch, which
+/// lets the rows go through vector lanes.
+// `&` keeps both comparisons of a range, where `Range::contains` short-circuits on the first.
+#[allow(clippy::manual_range_contains)]
+#[inline]
+fn score_rows<V>(
+    estimates: &mut [f32],
+    coefficients: &[V],
+    norms: &[V],
+    decode: impl Fn(&V) -> f32,
+    score: impl Fn(f32, f32) -> f32,
+) -> io::Result<()> {
+    assert!(coefficients.len() == estimates.len() && norms.len() == estimates.len());
+    let mut valid = true;
+    for ((estimate, coefficient), norm) in estimates.iter_mut().zip(coefficients).zip(norms) {
+        let (coefficient, norm) = (decode(coefficient), decode(norm));
+        // A comparison with NaN is false, so each range also rules it out.
+        valid &= (coefficient >= 0.0) & (coefficient < f32::INFINITY);
+        valid &= (norm >= 0.0) & (norm < f32::INFINITY);
+        valid &= (coefficient == 0.0) == (norm == 0.0);
+        *estimate = score(*estimate * coefficient, norm);
+    }
+    match valid {
+        true => Ok(()),
+        false => Err(invalid("invalid sign-vector sidecars")),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use quant::cascade::{LayerKind, LayerSpec, Rotation};
 
     use super::*;
+    use crate::directory::FileHandle;
 
     fn rotation_plan(dim: usize, seed: u64) -> QueryRotationPlan {
         QueryRotationPlan::new(
@@ -272,6 +330,53 @@ mod tests {
                 rotation: Rotation::SeededFhtChaCha8 { seed },
             }],
         )
+    }
+
+    /// Each row's correction and squared norm.
+    fn sidecars(batch: &SignBatch, rows: usize) -> io::Result<Vec<(f32, f32)>> {
+        let (mut coefficients, mut norms) = (vec![1.0; rows], vec![1.0; rows]);
+        batch.score(&mut coefficients, |dot, _| dot)?;
+        batch.score(&mut norms, |_, norm| norm)?;
+        Ok(coefficients.into_iter().zip(norms).collect())
+    }
+
+    /// A file whose bytes are not held in memory: every read returns a copy.
+    #[derive(Debug)]
+    struct Unheld(Vec<u8>);
+
+    impl HasLen for Unheld {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+    }
+
+    impl FileHandle for Unheld {
+        fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+            Ok(OwnedBytes::new(self.0[range].to_vec()))
+        }
+    }
+
+    /// Rows read from a file answer as the same rows borrowed from memory do.
+    #[test]
+    fn pinned_rows_match_held_rows() -> io::Result<()> {
+        let dim = 65;
+        let values: Vec<_> = (0..dim * 5).map(|i| (i as f32 * 0.37).sin()).collect();
+        let mut bytes = Vec::new();
+        SignVectors::encode(&values, dim, &rotation_plan(dim, 7))?.serialize(&mut bytes)?;
+        let held = SignVectors::open(&mut FileSlice::from(bytes.clone()), dim)?;
+        let unheld = FileSlice::new(Arc::new(Unheld(bytes)));
+        let pinned = SignVectors::open(&mut unheld.clone(), dim)?;
+        for rows in [0..5, 1..4, 4..5, 2..2] {
+            let (held, pinned) = (held.read(rows.clone())?, pinned.read(rows.clone())?);
+            if !rows.is_empty() {
+                assert!(matches!(held, SignBatch::Held { .. }));
+                assert!(matches!(pinned, SignBatch::Pinned { .. }));
+            }
+            assert_eq!(held.codes(), pinned.codes());
+            let count = rows.len();
+            assert_eq!(sidecars(&held, count)?, sidecars(&pinned, count)?);
+        }
+        Ok(())
     }
 
     #[test]
@@ -286,9 +391,7 @@ mod tests {
         let before = vectors.read(0..3)?;
         let after = opened.read(0..3)?;
         assert_eq!(before.codes(), after.codes());
-        for i in 0..3 {
-            assert_eq!(before.sidecar(i)?, after.sidecar(i)?);
-        }
+        assert_eq!(sidecars(&before, 3)?, sidecars(&after, 3)?);
         for end in 0..bytes.len() {
             assert!(SignVectors::open(&mut FileSlice::from(bytes[..end].to_vec()), dim).is_err());
         }
@@ -298,10 +401,18 @@ mod tests {
         corrupt.read(1..3)?;
         assert!(corrupt.read(0..1).is_err());
         let scales_start = 4 + 3 * dim.div_ceil(64) * 8;
-        bytes[scales_start..scales_start + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-        let corrupt = SignVectors::open(&mut FileSlice::from(bytes), dim)?;
-        corrupt.read(1..3)?.sidecar(0)?;
-        assert!(corrupt.read(0..1)?.sidecar(0).is_err());
+        let norms_start = scales_start + 3 * 4;
+        // Zero is valid only for both values of a row.
+        for invalid in [f32::NAN, f32::INFINITY, -1.0, 0.0] {
+            for start in [scales_start, norms_start] {
+                let mut bytes = bytes.clone();
+                bytes[start..start + 4].copy_from_slice(&invalid.to_le_bytes());
+                let corrupt = SignVectors::open(&mut FileSlice::from(bytes), dim)?;
+                sidecars(&corrupt.read(1..3)?, 2)?;
+                assert!(sidecars(&corrupt.read(0..1)?, 1).is_err(), "{invalid}");
+                assert!(sidecars(&corrupt.read(0..3)?, 3).is_err(), "{invalid}");
+            }
+        }
         Ok(())
     }
 
@@ -310,8 +421,7 @@ mod tests {
         let vectors = SignVectors::encode(&vec![0.0; 128], 64, &rotation_plan(64, 17))?;
         let batch = vectors.read(0..2)?;
         assert!(batch.codes().iter().all(|&b| b == 0));
-        assert_eq!(batch.sidecar(0)?, (0.0, 0.0));
-        assert_eq!(batch.sidecar(1)?, (0.0, 0.0));
+        assert_eq!(sidecars(&batch, 2)?, [(0.0, 0.0); 2]);
         Ok(())
     }
 }

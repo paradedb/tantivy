@@ -1,8 +1,5 @@
 //! Level traversal and precision-stage composition over data-only vector sources.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-
 use super::arena::VectorArena;
 use super::candidate::Candidate;
 #[cfg(test)]
@@ -206,56 +203,66 @@ pub(crate) fn search<S: VectorSource, T: VectorElement>(
     (candidates, ranked.stats[0])
 }
 
-/// Deterministic bounded retention, independent of precision and storage.
+/// Deterministic bounded retention, independent of precision and storage: the `capacity` greatest
+/// candidates offered.
+///
+/// Candidates gather in `kept` past the capacity, and one selection drops the rest once there are
+/// twice as many, so an offer costs a comparison and at times a push.
 pub(crate) struct TopCandidates<I: Ord> {
     capacity: usize,
-    heap: BinaryHeap<Reverse<Candidate<I>>>,
+    kept: Vec<Candidate<I>>,
+    /// The least of a full retention: what an offer has to exceed.
+    floor: Option<Candidate<I>>,
 }
 
 impl<I: Copy + Ord> TopCandidates<I> {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            heap: BinaryHeap::with_capacity(capacity.min(1024)),
+            kept: Vec::with_capacity(capacity.min(1024)),
+            floor: None,
         }
     }
 
+    #[inline]
     pub(crate) fn offer(&mut self, candidate: Candidate<I>) {
-        if self.capacity == 0 {
+        if self.capacity == 0 || self.floor.is_some_and(|floor| candidate <= floor) {
             return;
         }
-        if self.heap.len() < self.capacity {
-            self.heap.push(Reverse(candidate));
-        } else if let Some(mut worst) = self.heap.peek_mut() {
-            if candidate > worst.0 {
-                *worst = Reverse(candidate);
-            }
+        self.kept.push(candidate);
+        if self.kept.len() >= self.capacity.saturating_mul(2) {
+            self.settle();
         }
     }
 
-    pub(crate) fn worst_when_full(&self) -> Option<Similarity> {
-        self.heap
-            .peek()
-            .filter(|_| self.heap.len() == self.capacity)
-            .map(|worst| worst.0.sim)
+    /// Drops what the capacity leaves out, and sets the floor of a full retention.
+    fn settle(&mut self) {
+        let settled = self.floor.is_some() && self.kept.len() == self.capacity;
+        if settled || self.capacity == 0 || self.kept.len() < self.capacity {
+            return;
+        }
+        let last = self.capacity - 1;
+        let (_, &mut floor, _) = self.kept.select_nth_unstable_by(last, |a, b| b.cmp(a));
+        self.kept.truncate(self.capacity);
+        self.floor = Some(floor);
     }
 
-    pub(crate) fn into_sorted(self) -> Vec<Candidate<I>> {
-        self.heap
-            .into_sorted_vec()
-            .into_iter()
-            .map(|Reverse(candidate)| candidate)
-            .collect()
+    pub(crate) fn worst_when_full(&mut self) -> Option<Similarity> {
+        self.settle();
+        self.floor.map(|floor| floor.sim)
+    }
+
+    pub(crate) fn into_sorted(mut self) -> Vec<Candidate<I>> {
+        self.settle();
+        self.kept.sort_unstable_by(|a, b| b.cmp(a));
+        self.kept
     }
 
     /// Retention does not require ordering when another precision stage will
     /// rescore these identities and choose the final order.
-    pub(crate) fn into_unordered(self) -> Vec<Candidate<I>> {
-        self.heap
-            .into_vec()
-            .into_iter()
-            .map(|Reverse(candidate)| candidate)
-            .collect()
+    pub(crate) fn into_unordered(mut self) -> Vec<Candidate<I>> {
+        self.settle();
+        self.kept
     }
 }
 
@@ -360,6 +367,36 @@ mod tests {
             offsets: (0..40).map(|i| (i, i + 1)).collect(),
             centroids: InMemoryStore::new((0..40).map(|i| i as f32).collect(), 1),
             vectors: InMemoryStore::new(members, 1),
+        }
+    }
+
+    proptest::proptest! {
+        /// Retention is the head of the descending sort, and the floor its last, after any offer.
+        /// Few distinct scores and nodes force ties and repeats.
+        #[test]
+        fn top_candidates_are_the_head_of_the_descending_sort(
+            raw in proptest::collection::vec((0u8..6, 0u32..8), 0..200),
+            capacity in 0usize..40,
+            ask_every in 1usize..20,
+        ) {
+            let mut best = TopCandidates::new(capacity);
+            let mut offered = Vec::new();
+            for (at, &(score, node)) in raw.iter().enumerate() {
+                let candidate = Candidate {
+                    sim: Similarity::new(f32::from(score) - 2.0),
+                    node,
+                };
+                best.offer(candidate);
+                offered.push(candidate);
+                offered.sort_by(|a, b| b.cmp(a));
+                offered.truncate(capacity);
+                if at % ask_every == 0 {
+                    let full = offered.len() == capacity;
+                    let worst = offered.last().filter(|_| full).map(|worst| worst.sim);
+                    proptest::prop_assert_eq!(best.worst_when_full(), worst);
+                }
+            }
+            proptest::prop_assert_eq!(best.into_sorted(), offered);
         }
     }
 
