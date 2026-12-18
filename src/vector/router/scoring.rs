@@ -73,27 +73,28 @@ pub(crate) fn score_initial<S: VectorSource, T: VectorElement>(
             },
             &mut out.estimates,
         );
-        for (i, &estimate) in out.estimates.iter().enumerate() {
-            let (coefficient, norm_squared) =
-                batch.sidecar(i).expect("invalid quantized vector sidecars");
-            let dot = estimate * coefficient;
-            let score = match prepared.metric {
-                Metric::L2 => -(prepared.norm_squared + norm_squared - 2.0 * dot),
-                Metric::Dot => dot,
-                Metric::Cosine => {
-                    let denominator = prepared.norm * norm_squared.sqrt();
-                    if denominator == 0.0 {
-                        0.0
-                    } else {
-                        dot / denominator
-                    }
+        let (query_norm, query_norm_squared) = (prepared.norm, prepared.norm_squared);
+        let estimates = &mut out.estimates;
+        match prepared.metric {
+            Metric::L2 => batch.score(estimates, |dot, norm_squared| {
+                -(query_norm_squared + norm_squared - 2.0 * dot)
+            }),
+            Metric::Dot => batch.score(estimates, |dot, _| dot),
+            Metric::Cosine => batch.score(estimates, |dot, norm_squared| {
+                let denominator = query_norm * norm_squared.sqrt();
+                if denominator == 0.0 {
+                    0.0
+                } else {
+                    dot / denominator
                 }
-            };
-            out.candidates.push(Candidate {
-                node: ClusterId::from(rows.start + i),
-                sim: Similarity::new(score),
-            });
+            }),
         }
+        .expect("invalid quantized vector sidecars");
+        out.candidates
+            .extend(rows.zip(&out.estimates).map(|(row, &score)| Candidate {
+                node: ClusterId::from(row),
+                sim: Similarity::new(score),
+            }));
     } else {
         source
             .raw()

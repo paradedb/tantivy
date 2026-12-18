@@ -138,11 +138,21 @@ impl<T: VectorElement> VectorArena for FileSliceArena<T> {
             return;
         }
         let stride = query.len() * T::SIZE_BYTES;
-        let bytes = self
-            .slice
-            .slice(rows.start * stride..rows.end * stride)
-            .read_bytes()
-            .expect("failed to read vector arena rows");
+        let range = rows.start * stride..rows.end * stride;
+        // Rows held in memory are borrowed: a read counts a reference on the file's bytes, which
+        // threads that score one arena would contend on.
+        let read;
+        let bytes = match self.slice.as_slice() {
+            Some(held) => &held[range],
+            None => {
+                read = self
+                    .slice
+                    .slice(range)
+                    .read_bytes()
+                    .expect("failed to read vector arena rows");
+                read.as_slice()
+            }
+        };
         out.extend(
             bytes
                 .chunks_exact(stride)
