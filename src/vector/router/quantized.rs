@@ -336,7 +336,7 @@ mod tests {
             let built = StackedRouter::build(&options, &mut centroids, true)?;
             let mut payload = Vec::new();
             built.serialize(&mut payload)?;
-            let IvfCentroids::F32(matrix) = centroids;
+            let matrix = centroids.into_f32();
             let reads = Arc::new(Mutex::new(Vec::new()));
             let raw = FileSlice::new(Arc::new(TrackedRaw {
                 bytes: matrix.values.iter().flat_map(|x| x.to_le_bytes()).collect(),

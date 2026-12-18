@@ -44,7 +44,7 @@ pub(super) fn build(
     options: &VectorOptions,
     centroids: &mut IvfCentroids,
 ) -> crate::Result<StackedIvf<InMemoryStore>> {
-    let IvfCentroids::F32(matrix) = &*centroids;
+    let matrix = centroids.as_f32();
     let clusterer = SuperKMeansLevelClusterer::for_metric(options.metric());
     let (index, permutation) = StackedIvfBuilder::new(
         matrix.values.clone(),
@@ -54,7 +54,7 @@ pub(super) fn build(
         router_config(),
     )
     .build();
-    let IvfCentroids::F32(matrix) = centroids;
+    let matrix = centroids.as_f32_mut();
     if permutation.len() != matrix.rows {
         return Err(TantivyError::InvalidArgument(format!(
             "stacked router returned a permutation over {} centroids, expected {}",
@@ -75,7 +75,39 @@ pub(super) fn build(
         values[new * matrix.dims..(new + 1) * matrix.dims]
             .copy_from_slice(&matrix.values[old * matrix.dims..(old + 1) * matrix.dims]);
     }
+    let num_centroids = matrix.rows;
+    let dim = matrix.dims;
     matrix.values = values;
+    if num_centroids == 0 {
+        centroids.clear_hierarchy();
+    } else {
+        let mut non_empty: Vec<(usize, usize, usize)> = index
+            .offsets
+            .iter()
+            .enumerate()
+            .filter_map(|(list, &(start, end))| {
+                let (start, end) = (start as usize, end as usize);
+                (start < end).then_some((start, end, list))
+            })
+            .collect();
+        non_empty.sort_unstable_by_key(|&(start, _, _)| start);
+        let mut meso_values = Vec::with_capacity(non_empty.len() * dim);
+        let mut meso_offsets = Vec::with_capacity(non_empty.len() + 1);
+        meso_offsets.push(0);
+        let l0_centroids = index.centroids.as_slice();
+        for &(_, end, list) in &non_empty {
+            meso_values.extend_from_slice(&l0_centroids[list * dim..(list + 1) * dim]);
+            meso_offsets.push(end);
+        }
+        centroids.set_hierarchy(
+            crate::vector::clustering::IvfMatrix {
+                values: meso_values,
+                rows: non_empty.len(),
+                dims: dim,
+            },
+            meso_offsets,
+        );
+    }
     Ok(index)
 }
 

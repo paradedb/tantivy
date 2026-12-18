@@ -85,7 +85,7 @@ pub(super) fn train(
 
 /// The number of centroids a clusterer produced, checked against `opts`'s dimension.
 fn validate_centroids(opts: &VectorOptions, centroids: &IvfCentroids) -> crate::Result<usize> {
-    let IvfCentroids::F32(centroid_matrix) = centroids;
+    let centroid_matrix = centroids.as_f32();
     if centroid_matrix.dims != opts.dim() {
         return Err(TantivyError::InvalidArgument(format!(
             "IvfClusterer produced centroids with {} dimensions, expected {}",
@@ -115,10 +115,10 @@ pub(super) fn build_router(
     opts: &VectorOptions,
     centroids: &mut IvfCentroids,
 ) -> crate::Result<BuiltRouter> {
-    let IvfCentroids::F32(matrix) = &*centroids;
+    let matrix = centroids.as_f32();
     let shape = (matrix.rows, matrix.dims, matrix.values.len());
     let router = router.build(opts, centroids)?;
-    let IvfCentroids::F32(matrix) = &*centroids;
+    let matrix = centroids.as_f32();
     if (matrix.rows, matrix.dims, matrix.values.len()) != shape {
         return Err(TantivyError::InvalidArgument(
             "Router changed the centroid matrix shape while building".to_string(),

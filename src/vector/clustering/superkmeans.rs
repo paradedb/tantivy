@@ -1,11 +1,12 @@
 //! The built-in [`IvfClusterer`]: hierarchical SuperKMeans.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
+pub use superkmeans::AssignmentMode;
 use superkmeans::{
-    Dataset, HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, SoarAssigner,
+    Dataset, HierarchicalAssigner, HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix,
+    SoarAssigner,
 };
 
 use crate::schema::VectorOptions;
@@ -19,6 +20,8 @@ use crate::{Result, TantivyError};
 
 /// Default [`SuperKMeansClusterer::with_target_leaf_size`].
 pub const DEFAULT_TARGET_LEAF_SIZE: usize = 200;
+/// Default fraction of meso clusters probed when using approximate assignment.
+pub const DEFAULT_APPROXIMATE_MESO_PROBE_FRACTION: f32 = superkmeans::DEFAULT_MESO_PROBE_FRACTION;
 /// Desired training vectors per list when [`SuperKMeansClusterer::with_training_sample_ratio`] is
 /// `None`.
 pub const DESIRED_TRAINING_VECTORS_PER_LIST: usize = 128;
@@ -103,21 +106,14 @@ fn permute_rows(values: &mut [f32], dim: usize, order: &[u32]) {
     }
 }
 
-/// Trains hierarchical SuperKMeans centroids, with exhaustive or tree-shortlisted assignment.
+/// Trains hierarchical SuperKMeans centroids, with configurable exact or approximate assignment.
 /// Cosine and Dot cluster angularly.
 #[derive(Clone)]
 pub struct SuperKMeansClusterer {
     config: HierarchicalSuperKMeansConfig,
     training_sample_ratio: Option<f32>,
     memory_limit: Option<usize>,
-    /// The assigner for the last `(dim, angular)`, reused across a merge's batches.
-    assigner: Arc<Mutex<Option<Assigner>>>,
-}
-
-struct Assigner {
-    dim: usize,
-    angular: bool,
-    kmeans: Arc<HierarchicalSuperKMeans>,
+    assignment_mode: AssignmentMode,
 }
 
 impl Default for SuperKMeansClusterer {
@@ -131,12 +127,14 @@ impl fmt::Debug for SuperKMeansClusterer {
         f.debug_struct("SuperKMeansClusterer")
             .field("config", &self.config)
             .field("training_sample_ratio", &self.training_sample_ratio)
+            .field("assignment_mode", &self.assignment_mode)
             .finish_non_exhaustive()
     }
 }
 
 impl SuperKMeansClusterer {
-    /// Defaults: [`DEFAULT_TARGET_LEAF_SIZE`], automatic training sample (`None`), no memory limit.
+    /// Defaults: [`DEFAULT_TARGET_LEAF_SIZE`], automatic training sample (`None`), no memory limit,
+    /// [`AssignmentMode::Exact`].
     pub fn new() -> Self {
         let mut config = HierarchicalSuperKMeansConfig::default();
         config.base.suppress_warnings = true;
@@ -145,8 +143,20 @@ impl SuperKMeansClusterer {
             config,
             training_sample_ratio: None,
             memory_limit: None,
-            assigner: Arc::new(Mutex::new(None)),
+            assignment_mode: AssignmentMode::Exact,
         }
+    }
+
+    /// Configures whether vector assignment searches all fine centroids exactly or routes
+    /// through the meso hierarchy.
+    pub fn with_assignment_mode(mut self, mode: AssignmentMode) -> Self {
+        self.assignment_mode = mode;
+        self
+    }
+
+    /// Returns the configured [`AssignmentMode`].
+    pub fn assignment_mode(&self) -> AssignmentMode {
+        self.assignment_mode
     }
 
     /// Target vectors per clustering leaf on the full dataset. Training scales this by the
@@ -247,26 +257,20 @@ impl SuperKMeansClusterer {
         budget_rows.max(1)
     }
 
-    /// The assigner for `(dim, angular)`, built on first use and kept for the next batch.
-    fn assigner(&self, dim: usize, angular: bool) -> Arc<HierarchicalSuperKMeans> {
-        let mut cached = self
-            .assigner
-            .lock()
-            .expect("SuperKMeans assigner mutex poisoned");
-        match cached.as_ref() {
-            Some(assigner) if assigner.dim == dim && assigner.angular == angular => {
-                Arc::clone(&assigner.kmeans)
-            }
-            _ => {
-                let mut config = self.config.clone();
-                config.base.angular = angular;
-                let kmeans = Arc::new(HierarchicalSuperKMeans::with_config(dim, config));
-                *cached = Some(Assigner {
-                    dim,
-                    angular,
-                    kmeans: Arc::clone(&kmeans),
-                });
-                kmeans
+    fn hierarchical_assigner<'a>(
+        &self,
+        centroids: &'a IvfCentroids,
+    ) -> Option<HierarchicalAssigner<'a>> {
+        match self.assignment_mode {
+            AssignmentMode::Exact => None,
+            AssignmentMode::Approximate { .. } => {
+                let (meso, offsets) = centroids.hierarchy()?;
+                let fine = centroids.as_f32();
+                Some(HierarchicalAssigner::new(
+                    Matrix::new(&meso.values, meso.rows, meso.dims),
+                    Matrix::new(&fine.values, fine.rows, fine.dims),
+                    offsets,
+                ))
             }
         }
     }
@@ -337,6 +341,9 @@ impl IvfClusterer for SuperKMeansClusterer {
             .max()
             .unwrap_or(0);
         let mut centroids = Vec::new();
+        let mut meso_centroids = Vec::with_capacity(meso.n_meso() * dim);
+        let mut meso_offsets = Vec::with_capacity(meso.n_meso() + 1);
+        meso_offsets.push(0);
         match kept {
             // Every row is still decoded: regroup them in place by meso cluster, no reads.
             Some(mut kept) if kept.rows == num_rows && num_rows + largest_meso <= budget_rows => {
@@ -346,11 +353,14 @@ impl IvfClusterer for SuperKMeansClusterer {
                         return Err(TantivyError::Cancelled);
                     }
                     let rows = meso.offsets[m]..meso.offsets[m + 1];
-                    let fine = kmeans.train_meso_cluster(
+                    let fine = kmeans.train_meso_cluster(&mut Matrix::new(
                         &kept.values[rows.start * dim..rows.end * dim],
                         rows.len(),
-                    );
+                        dim,
+                    ));
+                    meso_centroids.extend_from_slice(&fine.meso_centroid);
                     centroids.extend_from_slice(&fine.centroids);
+                    meso_offsets.push(centroids.len() / dim);
                 }
             }
             // Otherwise free the kept rows and load consecutive meso clusters as one group per
@@ -369,11 +379,14 @@ impl IvfClusterer for SuperKMeansClusterer {
                             return Err(TantivyError::Cancelled);
                         }
                         let rows = meso.offsets[m] - group_start..meso.offsets[m + 1] - group_start;
-                        let fine = kmeans.train_meso_cluster(
+                        let fine = kmeans.train_meso_cluster(&mut Matrix::new(
                             &group.values[rows.start * dim..rows.end * dim],
                             rows.len(),
-                        );
+                            dim,
+                        ));
+                        meso_centroids.extend_from_slice(&fine.meso_centroid);
                         centroids.extend_from_slice(&fine.centroids);
+                        meso_offsets.push(centroids.len() / dim);
                     }
                     start = end;
                 }
@@ -386,11 +399,21 @@ impl IvfClusterer for SuperKMeansClusterer {
                 centroids.len()
             )));
         }
-        Ok(IvfCentroids::F32(IvfMatrix {
+        let fine_matrix = IvfMatrix {
             rows: centroids.len() / dim,
             values: centroids,
             dims: dim,
-        }))
+        };
+        let meso_matrix = IvfMatrix {
+            rows: meso_centroids.len() / dim,
+            values: meso_centroids,
+            dims: dim,
+        };
+        Ok(IvfCentroids::f32_hierarchical(
+            fine_matrix,
+            meso_matrix,
+            meso_offsets,
+        ))
     }
 
     fn assign(
@@ -400,17 +423,20 @@ impl IvfClusterer for SuperKMeansClusterer {
         centroids: &IvfCentroids,
     ) -> crate::Result<Vec<u32>> {
         let mut assignments = Vec::with_capacity(source.num_rows());
-        let kmeans = self.assigner(options.dim(), options.metric().clusters_by_angle());
-        let IvfCentroids::F32(centroids) = centroids;
+        let fine = centroids.as_f32();
+        let hierarchical = self.hierarchical_assigner(centroids);
+        let fine_matrix = Matrix::new(&fine.values, fine.rows, fine.dims);
         for_each_batch(
             source,
             self.budget_rows(options),
             |IvfTrainingVectors::F32(batch)| {
-                assignments.extend(kmeans.assign(
-                    &batch.matrix.values,
-                    centroids.values.as_slice(),
-                    batch.matrix.rows,
-                ));
+                let vectors =
+                    Matrix::new(&batch.matrix.values, batch.matrix.rows, batch.matrix.dims);
+                let batch_assignments = match &hierarchical {
+                    Some(assigner) => assigner.assign(vectors, self.assignment_mode),
+                    None => superkmeans::assign(vectors, fine_matrix),
+                };
+                assignments.extend(batch_assignments);
             },
         )?;
         Ok(assignments)
@@ -427,23 +453,45 @@ impl IvfClusterer for SuperKMeansClusterer {
         lambda: f32,
     ) -> crate::Result<Vec<(u32, Option<u32>)>> {
         let mut pairs = Vec::with_capacity(source.num_rows());
-        let IvfCentroids::F32(centroids) = centroids;
-        let soar = SoarAssigner::with_candidates(
-            Matrix::new(&centroids.values, centroids.rows, centroids.dims),
-            lambda,
-            2,
-            SOAR_CANDIDATES,
-        );
+        let fine = centroids.as_f32();
         let batch_rows = self.budget_rows(options);
-        for_each_batch(source, batch_rows, |IvfTrainingVectors::F32(batch)| {
-            let (primary, secondary) = soar.assign(&batch.matrix.values, batch.matrix.rows);
-            pairs.extend(
-                primary
-                    .into_iter()
-                    .zip(secondary)
-                    .map(|(first, second)| (first, (second != u32::MAX).then_some(second))),
+        if let Some(assigner) = self.hierarchical_assigner(centroids) {
+            for_each_batch(source, batch_rows, |IvfTrainingVectors::F32(batch)| {
+                let (primary, secondary) = assigner.assign_soar(
+                    Matrix::new(&batch.matrix.values, batch.matrix.rows, batch.matrix.dims),
+                    self.assignment_mode,
+                    lambda,
+                    2,
+                    SOAR_CANDIDATES,
+                );
+                pairs.extend(
+                    primary
+                        .into_iter()
+                        .zip(secondary)
+                        .map(|(first, second)| (first, (second != u32::MAX).then_some(second))),
+                );
+            })?;
+        } else {
+            let soar = SoarAssigner::with_candidates(
+                Matrix::new(&fine.values, fine.rows, fine.dims),
+                lambda,
+                2,
+                SOAR_CANDIDATES,
             );
-        })?;
+            for_each_batch(source, batch_rows, |IvfTrainingVectors::F32(batch)| {
+                let (primary, secondary) = soar.assign(Matrix::new(
+                    &batch.matrix.values,
+                    batch.matrix.rows,
+                    batch.matrix.dims,
+                ));
+                pairs.extend(
+                    primary
+                        .into_iter()
+                        .zip(secondary)
+                        .map(|(first, second)| (first, (second != u32::MAX).then_some(second))),
+                );
+            })?;
+        }
         Ok(pairs)
     }
 
@@ -455,7 +503,7 @@ impl IvfClusterer for SuperKMeansClusterer {
         lambda: Option<f32>,
         candidates: &(dyn Fn(&[f32]) -> Result<Vec<IvfAssignmentCandidate>> + Sync),
     ) -> Result<Vec<(u32, Option<u32>)>> {
-        let IvfCentroids::F32(matrix) = centroids;
+        let matrix = centroids.as_f32();
         let mut pairs = Vec::with_capacity(source.num_rows());
         let batch_rows = self.budget_rows(options);
         for start in (0..source.num_rows()).step_by(batch_rows) {
@@ -481,6 +529,10 @@ impl IvfClusterer for SuperKMeansClusterer {
         Ok(pairs)
     }
 
+    fn uses_router_shortlist(&self) -> bool {
+        false
+    }
+
     /// Reads each row once: every batch of the memory budget is assigned as [`Self::assign`],
     /// [`Self::assign_pairs`] or [`Self::assign_routed`] assigns it, then handed to `sink` before
     /// the next read.
@@ -494,18 +546,29 @@ impl IvfClusterer for SuperKMeansClusterer {
         sink: &mut dyn FnMut(AssignedBatch<'_>) -> Result<()>,
     ) -> Result<()> {
         let dim = options.dim();
-        let IvfCentroids::F32(matrix) = centroids;
+        let matrix = centroids.as_f32();
         let assigner = match (candidates, lambda) {
             (Some(candidates), lambda) => BatchAssigner::Routed { candidates, lambda },
-            (None, Some(lambda)) => BatchAssigner::Soar(SoarAssigner::with_candidates(
-                Matrix::new(&matrix.values, matrix.rows, matrix.dims),
-                lambda,
-                2,
-                SOAR_CANDIDATES,
-            )),
-            (None, None) => {
-                BatchAssigner::Nearest(self.assigner(dim, options.metric().clusters_by_angle()))
-            }
+            (None, Some(lambda)) => match self.hierarchical_assigner(centroids) {
+                Some(assigner) => BatchAssigner::HierarchicalSoar {
+                    assigner,
+                    mode: self.assignment_mode,
+                    lambda,
+                },
+                None => BatchAssigner::Soar(SoarAssigner::with_candidates(
+                    Matrix::new(&matrix.values, matrix.rows, matrix.dims),
+                    lambda,
+                    2,
+                    SOAR_CANDIDATES,
+                )),
+            },
+            (None, None) => match self.hierarchical_assigner(centroids) {
+                Some(assigner) => BatchAssigner::HierarchicalNearest {
+                    assigner,
+                    mode: self.assignment_mode,
+                },
+                None => BatchAssigner::Nearest,
+            },
         };
         let num_rows = source.num_rows();
         let batch_rows = self.budget_rows(options);
@@ -529,10 +592,21 @@ impl IvfClusterer for SuperKMeansClusterer {
 
 /// How [`SuperKMeansClusterer::assign_batches`] assigns one batch.
 enum BatchAssigner<'a> {
-    /// The nearest centroid, as [`SuperKMeansClusterer::assign`].
-    Nearest(Arc<HierarchicalSuperKMeans>),
-    /// The nearest centroid and its SOAR secondary, as [`SuperKMeansClusterer::assign_pairs`].
+    /// Exact nearest centroid, as [`SuperKMeansClusterer::assign`].
+    Nearest,
+    /// Exact nearest centroid and its SOAR secondary, as [`SuperKMeansClusterer::assign_pairs`].
     Soar(SoarAssigner<'a>),
+    /// Approximate nearest centroid via SuperKMeans's meso hierarchy.
+    HierarchicalNearest {
+        assigner: HierarchicalAssigner<'a>,
+        mode: AssignmentMode,
+    },
+    /// Approximate SOAR primary + secondary via SuperKMeans's meso hierarchy.
+    HierarchicalSoar {
+        assigner: HierarchicalAssigner<'a>,
+        mode: AssignmentMode,
+        lambda: f32,
+    },
     /// Through the router's shortlist, as [`SuperKMeansClusterer::assign_routed`].
     Routed {
         candidates: AssignmentShortlist<'a>,
@@ -546,14 +620,35 @@ impl BatchAssigner<'_> {
         batch: &IvfMatrix<f32>,
         centroids: &IvfMatrix<f32>,
     ) -> Result<Vec<(u32, Option<u32>)>> {
+        let vectors = Matrix::new(&batch.values, batch.rows, batch.dims);
         match self {
-            BatchAssigner::Nearest(kmeans) => Ok(kmeans
-                .assign(&batch.values, centroids.values.as_slice(), batch.rows)
+            BatchAssigner::Nearest => Ok(superkmeans::assign(
+                vectors,
+                Matrix::new(&centroids.values, centroids.rows, centroids.dims),
+            )
+            .into_iter()
+            .map(|cluster| (cluster, None))
+            .collect()),
+            BatchAssigner::Soar(soar) => {
+                let (primary, secondary) = soar.assign(vectors);
+                Ok(primary
+                    .into_iter()
+                    .zip(secondary)
+                    .map(|(first, second)| (first, (second != u32::MAX).then_some(second)))
+                    .collect())
+            }
+            BatchAssigner::HierarchicalNearest { assigner, mode } => Ok(assigner
+                .assign(vectors, *mode)
                 .into_iter()
                 .map(|cluster| (cluster, None))
                 .collect()),
-            BatchAssigner::Soar(soar) => {
-                let (primary, secondary) = soar.assign(&batch.values, batch.rows);
+            BatchAssigner::HierarchicalSoar {
+                assigner,
+                mode,
+                lambda,
+            } => {
+                let (primary, secondary) =
+                    assigner.assign_soar(vectors, *mode, *lambda, 2, SOAR_CANDIDATES);
                 Ok(primary
                     .into_iter()
                     .zip(secondary)
@@ -757,7 +852,7 @@ mod tests {
             let router = RouterKind::QuantizedStacked
                 .build(&options, &mut centroids)
                 .unwrap();
-            let IvfCentroids::F32(matrix) = &centroids;
+            let matrix = centroids.as_f32();
             let mut source = VecSource::new(vectors.clone(), DIM);
             let mut warmup = VecSource::new(vectors[..WARMUP_ROWS * DIM].to_vec(), DIM);
             clusterer
@@ -850,7 +945,7 @@ mod tests {
             .with_memory_limit(batch_rows * options.bytes_per_vector());
         let ratio = clusterer.training_sample_ratio(&options, source.num_rows());
         let centroids = clusterer.train(&options, &mut source, ratio).unwrap();
-        let IvfCentroids::F32(matrix) = &centroids;
+        let matrix = centroids.as_f32();
         assert!(matrix.rows > ASSIGNMENT_CANDIDATES);
         for (i, value) in source.values.iter_mut().enumerate() {
             *value += ((i * 7 % 31) as f32 - 15.0) * 0.03;
@@ -896,7 +991,7 @@ mod tests {
             rows: n.div_ceil(40),
             dims: dim,
         });
-        let IvfCentroids::F32(matrix) = &centroids;
+        let matrix = centroids.as_f32();
         let shortlist = |vector: &[f32]| -> crate::Result<Vec<IvfAssignmentCandidate>> {
             Ok((0..matrix.rows as u32)
                 .map(|id| IvfAssignmentCandidate {
@@ -974,7 +1069,7 @@ mod tests {
                 let ratio = clusterer.training_sample_ratio(&options, source.num_rows());
                 let mut centroids = clusterer.train(&options, &mut source, ratio).unwrap();
                 let router = kind.build(&options, &mut centroids).unwrap();
-                let IvfCentroids::F32(matrix) = &centroids;
+                let matrix = centroids.as_f32();
                 for (i, value) in source.values.iter_mut().enumerate() {
                     *value += ((i * 7 % 31) as f32 - 15.0) * 0.03;
                 }
@@ -1181,8 +1276,7 @@ mod tests {
     fn train(clusterer: &SuperKMeansClusterer, source: &mut VecSource) -> IvfMatrix<f32> {
         let options = VectorOptions::new(source.dim, Metric::L2);
         let ratio = clusterer.training_sample_ratio(&options, source.num_rows());
-        let IvfCentroids::F32(centroids) = clusterer.train(&options, source, ratio).unwrap();
-        centroids
+        clusterer.train(&options, source, ratio).unwrap().into_f32()
     }
 
     #[test]
@@ -1447,5 +1541,105 @@ mod tests {
         assert_eq!(ratio, 1.0);
         assert_eq!(clusterer.config.target_leaf_size, 20);
         assert_eq!(clusterer.training_target_leaf_size(ratio), 20);
+    }
+
+    #[test]
+    fn approximate_assignment_uses_meso_hierarchy_across_routers_and_modes() {
+        let (n, dim) = (4_000, 16);
+        let options = VectorOptions::new(dim, Metric::L2);
+        let values = blobs(n, dim);
+        let exact_clusterer = SuperKMeansClusterer::new()
+            .with_target_leaf_size(20)
+            .with_memory_limit(128 * options.bytes_per_vector())
+            .with_assignment_mode(AssignmentMode::Exact);
+        let mut source = VecSource::new(values.clone(), dim);
+        let ratio = exact_clusterer.training_sample_ratio(&options, source.num_rows());
+        let trained = exact_clusterer.train(&options, &mut source, ratio).unwrap();
+        let (meso, offsets) = trained
+            .hierarchy()
+            .expect("trained centroids keep meso tree");
+        let fine = trained.as_f32();
+        assert!(meso.rows >= 2);
+        assert_eq!(offsets.len(), meso.rows + 1);
+        assert_eq!(offsets[0], 0);
+        assert_eq!(*offsets.last().unwrap(), fine.rows);
+
+        for kind in [
+            RouterKind::Exact,
+            RouterKind::Stacked,
+            RouterKind::QuantizedStacked,
+        ] {
+            let mut centroids = trained.clone();
+            let _ = kind.build(&options, &mut centroids).unwrap();
+            let (meso, offsets) = centroids
+                .hierarchy()
+                .expect("router build keeps aligned meso tree");
+            assert_eq!(offsets.len(), meso.rows + 1);
+            assert_eq!(offsets[0], 0);
+            assert_eq!(*offsets.last().unwrap(), centroids.as_f32().rows);
+
+            let full_probe =
+                exact_clusterer
+                    .clone()
+                    .with_assignment_mode(AssignmentMode::Approximate {
+                        meso_probe_fraction: 1.0,
+                    });
+            let approx = exact_clusterer
+                .clone()
+                .with_assignment_mode(AssignmentMode::approximate());
+
+            let mut src_exact = VecSource::new(values.clone(), dim);
+            let mut src_full = VecSource::new(values.clone(), dim);
+            let mut src_approx = VecSource::new(values.clone(), dim);
+
+            let exact_ids = exact_clusterer
+                .assign(&options, &mut src_exact, &centroids)
+                .unwrap();
+            let full_ids = full_probe
+                .assign(&options, &mut src_full, &centroids)
+                .unwrap();
+            let approx_ids = approx
+                .assign(&options, &mut src_approx, &centroids)
+                .unwrap();
+            assert_eq!(full_ids, exact_ids, "{kind:?} full-probe nearest");
+            assert_eq!(approx_ids.len(), n);
+            assert!(approx_ids
+                .iter()
+                .all(|&id| (id as usize) < centroids.as_f32().rows));
+
+            let exact_pairs = exact_clusterer
+                .assign_pairs(&options, &mut src_exact, &centroids, 2.0)
+                .unwrap();
+            let full_pairs = full_probe
+                .assign_pairs(&options, &mut src_full, &centroids, 2.0)
+                .unwrap();
+            let approx_pairs = approx
+                .assign_pairs(&options, &mut src_approx, &centroids, 2.0)
+                .unwrap();
+            assert_eq!(full_pairs, exact_pairs, "{kind:?} full-probe SOAR");
+            assert_eq!(approx_pairs.len(), n);
+            for (row, &(primary, secondary)) in approx_pairs.iter().enumerate() {
+                assert_eq!(primary, approx_ids[row], "{kind:?} row {row}");
+                let second = secondary.expect("secondary present");
+                assert_ne!(second, primary);
+                assert!((second as usize) < centroids.as_f32().rows);
+            }
+
+            let mut batch_pairs = Vec::with_capacity(n);
+            approx
+                .assign_batches(
+                    &options,
+                    &mut src_approx,
+                    &centroids,
+                    Some(2.0),
+                    None,
+                    &mut |batch| {
+                        batch_pairs.extend_from_slice(batch.pairs);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(batch_pairs, approx_pairs, "{kind:?} assign_batches SOAR");
+        }
     }
 }
