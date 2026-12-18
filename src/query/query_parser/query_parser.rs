@@ -353,7 +353,7 @@ impl QueryParser {
     /// is not a valid query.
     pub fn parse_query(&self, query: &str) -> Result<Box<dyn Query>, QueryParserError> {
         let logical_ast = self.parse_query_to_logical_ast(query)?;
-        Ok(convert_to_query(&self.fuzzy, logical_ast))
+        Ok(convert_to_query(&self.fuzzy, logical_ast, &self.schema))
     }
 
     /// Parse a query leniently
@@ -366,7 +366,10 @@ impl QueryParser {
     /// In case it encountered such issues, they are reported as a Vec of errors.
     pub fn parse_query_lenient(&self, query: &str) -> (Box<dyn Query>, Vec<QueryParserError>) {
         let (logical_ast, errors) = self.parse_query_to_logical_ast_lenient(query);
-        (convert_to_query(&self.fuzzy, logical_ast), errors)
+        (
+            convert_to_query(&self.fuzzy, logical_ast, &self.schema),
+            errors,
+        )
     }
 
     /// Build a query from an already parsed user input AST
@@ -382,7 +385,7 @@ impl QueryParser {
         if !err.is_empty() {
             return Err(err.swap_remove(0));
         }
-        Ok(convert_to_query(&self.fuzzy, logical_ast))
+        Ok(convert_to_query(&self.fuzzy, logical_ast, &self.schema))
     }
 
     /// Build leniently a query from an already parsed user input AST.
@@ -393,7 +396,10 @@ impl QueryParser {
         user_input_ast: UserInputAst,
     ) -> (Box<dyn Query>, Vec<QueryParserError>) {
         let (logical_ast, errors) = self.compute_logical_ast_lenient(user_input_ast);
-        (convert_to_query(&self.fuzzy, logical_ast), errors)
+        (
+            convert_to_query(&self.fuzzy, logical_ast, &self.schema),
+            errors,
+        )
     }
 
     /// Parse the user query into an AST.
@@ -452,28 +458,35 @@ impl QueryParser {
     ) -> Result<Term, QueryParserError> {
         if let FieldType::JsonObject(json_options) = self.schema.get_field_entry(field).field_type()
         {
-            if !json_options.is_fast() {
+            if !json_options.is_fast_for_path(json_path) {
                 return self.compute_set_term(field, json_path, phrase);
             }
             let mut term =
                 Term::from_field_json_path(field, json_path, json_options.is_expand_dots_enabled());
-            if let Some(JsonLeafType::Str { fast_tokenizer, .. }) =
-                resolve_json_leaf_type(json_options, &term)
-            {
-                if let Some(tokenizer_name) = fast_tokenizer
+            let tokenizer_name = match resolve_json_leaf_type(json_options, &term) {
+                Some(JsonLeafType::Str { fast_tokenizer, .. }) => fast_tokenizer
                     .as_deref()
-                    .or(json_options.get_fast_field_tokenizer_name())
-                {
-                    return self.compute_json_text_term(
-                        term,
-                        phrase,
-                        tokenizer_name,
-                        &self.fast_field_tokenizer_manager,
-                    );
+                    .or(json_options.get_fast_field_tokenizer_name()),
+                Some(_) => return self.compute_set_term(field, json_path, phrase),
+                None => {
+                    if let Some(term) =
+                        convert_to_fast_value_and_append_to_json_term(&term, phrase, false)
+                    {
+                        return Ok(term);
+                    }
+                    json_options.inferred_fast_field_tokenizer_name()
                 }
-                term.append_type_and_str(phrase);
-                return Ok(term);
+            };
+            if let Some(tokenizer_name) = tokenizer_name {
+                return self.compute_json_text_term(
+                    term,
+                    phrase,
+                    tokenizer_name,
+                    &self.fast_field_tokenizer_manager,
+                );
             }
+            term.append_type_and_str(phrase);
+            return Ok(term);
         }
         self.compute_set_term(field, json_path, phrase)
     }
@@ -941,6 +954,14 @@ impl QueryParser {
                     // we failed to parse something. Either way, there is no point emitting it
                     return (None, errors);
                 }
+                if let FieldType::JsonObject(options) =
+                    self.schema.get_field_entry(field).field_type()
+                {
+                    if let Err(error) = RangeQuery::validate_json_range(options, &lower, &upper) {
+                        errors.push(QueryParserError::UnsupportedQuery(error.to_string()));
+                        return (None, errors);
+                    }
+                }
                 let logical_ast =
                     LogicalAst::Leaf(Box::new(LogicalLiteral::Range { lower, upper }));
                 (Some(logical_ast), errors)
@@ -964,10 +985,18 @@ impl QueryParser {
                 let logical_ast = LogicalAst::Leaf(Box::new(LogicalLiteral::Set { elements }));
                 (Some(logical_ast), errors)
             }
-            UserInputLeaf::Exists { field } => (
-                Some(LogicalAst::Leaf(Box::new(LogicalLiteral::Exists { field }))),
-                Vec::new(),
-            ),
+            UserInputLeaf::Exists { field } => {
+                if self.schema.find_field(&field).is_some_and(|(field, _)| {
+                    self.schema.get_field_entry(field).field_type().is_json()
+                }) {
+                    try_tuple!(ExistsQuery::for_field(field.clone(), &self.schema)
+                        .map_err(|error| QueryParserError::UnsupportedQuery(error.to_string())));
+                }
+                (
+                    Some(LogicalAst::Leaf(Box::new(LogicalLiteral::Exists { field }))),
+                    Vec::new(),
+                )
+            }
             UserInputLeaf::Regex { field, pattern } => {
                 if !self.regexes_allowed {
                     return (
@@ -1020,6 +1049,7 @@ impl QueryParser {
 fn convert_literal_to_query(
     fuzzy: &FxHashMap<Field, Fuzzy>,
     logical_literal: LogicalLiteral,
+    schema: &Schema,
 ) -> Box<dyn Query> {
     match logical_literal {
         LogicalLiteral::Term(term) => {
@@ -1058,7 +1088,10 @@ fn convert_literal_to_query(
         LogicalLiteral::Regex { pattern, field } => {
             Box::new(RegexQuery::from_regex(pattern, field))
         }
-        LogicalLiteral::Exists { field } => Box::new(ExistsQuery::new(field, true)),
+        LogicalLiteral::Exists { field } => Box::new(
+            ExistsQuery::for_field(field.clone(), schema)
+                .unwrap_or_else(|_| ExistsQuery::new(field, true)),
+        ),
     }
 }
 
@@ -1257,12 +1290,16 @@ fn typed_json_term(
     Ok(term)
 }
 
-fn convert_to_query(fuzzy: &FxHashMap<Field, Fuzzy>, logical_ast: LogicalAst) -> Box<dyn Query> {
+fn convert_to_query(
+    fuzzy: &FxHashMap<Field, Fuzzy>,
+    logical_ast: LogicalAst,
+    schema: &Schema,
+) -> Box<dyn Query> {
     match trim_ast(logical_ast) {
         Some(LogicalAst::Clause(trimmed_clause)) => {
             let occur_subqueries = trimmed_clause
                 .into_iter()
-                .map(|(occur, subquery)| (occur, convert_to_query(fuzzy, subquery)))
+                .map(|(occur, subquery)| (occur, convert_to_query(fuzzy, subquery, schema)))
                 .collect::<Vec<_>>();
             assert!(
                 !occur_subqueries.is_empty(),
@@ -1271,10 +1308,10 @@ fn convert_to_query(fuzzy: &FxHashMap<Field, Fuzzy>, logical_ast: LogicalAst) ->
             Box::new(BooleanQuery::new(occur_subqueries))
         }
         Some(LogicalAst::Leaf(trimmed_logical_literal)) => {
-            convert_literal_to_query(fuzzy, *trimmed_logical_literal)
+            convert_literal_to_query(fuzzy, *trimmed_logical_literal, schema)
         }
         Some(LogicalAst::Boost(ast, boost)) => {
-            let query = convert_to_query(fuzzy, *ast);
+            let query = convert_to_query(fuzzy, *ast, schema);
             let boosted_query = BoostQuery::new(query, boost);
             Box::new(boosted_query)
         }
