@@ -229,7 +229,7 @@ mod tests {
             start as usize..end as usize,
             &mut expected,
         );
-        assert_eq!(actual.candidates, expected.candidates);
+        assert!(actual.candidates().eq(expected.candidates()));
         let (start, end) = opened.level.offsets[0];
         let (start, end) = (start as usize, end as usize);
         assert_eq!(

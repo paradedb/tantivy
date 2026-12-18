@@ -796,7 +796,7 @@ mod tests {
                 .unwrap();
             clusterer
                 .assign_routed(&options, &mut warmup, &centroids, Some(2.0), &|x| {
-                    router.assignment_candidates_with(x, candidates, beam, rerank)
+                    router.assignment_candidates_with(x, matrix, candidates, beam, rerank)
                 })
                 .unwrap();
             for iteration in 0..ITERATIONS {
@@ -811,7 +811,7 @@ mod tests {
                     let start = Instant::now();
                     let pairs = clusterer
                         .assign_routed(&options, source, &centroids, Some(2.0), &|x| {
-                            router.assignment_candidates_with(x, candidates, beam, rerank)
+                            router.assignment_candidates_with(x, matrix, candidates, beam, rerank)
                         })
                         .unwrap();
                     (start.elapsed().as_secs_f64(), pairs)
@@ -1014,7 +1014,7 @@ mod tests {
                     .unwrap();
                 let routed = clusterer
                     .assign_routed(&options, &mut source, &centroids, Some(2.0), &|v| {
-                        router.assignment_candidates_with(v, matrix.rows, 1.0, 1.0)
+                        router.assignment_candidates_with(v, matrix, matrix.rows, 1.0, 1.0)
                     })
                     .unwrap();
                 const RELATIVE_COST_TOLERANCE: f64 = 1e-6;
@@ -1064,7 +1064,7 @@ mod tests {
                 }
                 let primary = clusterer
                     .assign_routed(&options, &mut source, &centroids, None, &|v| {
-                        router.assignment_candidates(v)
+                        router.assignment_candidates(v, matrix)
                     })
                     .unwrap();
                 assert!(primary

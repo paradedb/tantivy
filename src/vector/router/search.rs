@@ -1,5 +1,7 @@
 //! Level traversal and precision-stage composition over data-only vector sources.
 
+use std::marker::PhantomData;
+
 use super::arena::{HeldRows, VectorArena};
 use super::candidate::Candidate;
 #[cfg(test)]
@@ -11,20 +13,23 @@ use crate::vector::distance::{l2_squared_bytes_each, l2_squared_each, Similarity
 use crate::vector::search::prepared::VectorQuery;
 use crate::vector::VectorElement;
 
-/// Reused output and representation-specific scratch for one scoring batch.
-pub(crate) struct ScoreBuffer<I> {
-    pub(crate) candidates: Vec<Candidate<I>>,
+/// The scores of one batch of consecutive rows, and scratch to make them in, both reused.
+#[derive(Default)]
+pub(crate) struct ScoreBuffer {
+    /// The row of the first score.
+    pub(crate) first: usize,
     pub(crate) similarities: Vec<Similarity>,
     pub(crate) estimates: Vec<f32>,
 }
 
-impl<I> Default for ScoreBuffer<I> {
-    fn default() -> Self {
-        Self {
-            candidates: Vec::new(),
-            similarities: Vec::new(),
-            estimates: Vec::new(),
-        }
+impl ScoreBuffer {
+    /// The scored rows, in order.
+    pub(crate) fn candidates(&self) -> impl Iterator<Item = Candidate<ClusterId>> + '_ {
+        let rows = self.first..;
+        rows.zip(&self.similarities).map(|(row, &sim)| Candidate {
+            node: ClusterId::from(row),
+            sim,
+        })
     }
 }
 
@@ -113,7 +118,7 @@ pub(crate) fn rank_vectors<S: VectorSource, T: VectorElement>(
         0..source.num_vectors(query.widened().len()),
         &mut buffer,
     );
-    let scored = buffer.candidates.len();
+    let scored = buffer.similarities.len();
     stats.members_scored = scored;
     stats.leaf_members_scored = scored;
     if approximate {
@@ -124,7 +129,7 @@ pub(crate) fn rank_vectors<S: VectorSource, T: VectorElement>(
     }
     let mut retained =
         TopCandidates::new(capacity(source, query.widened().len(), k, output, policy));
-    for candidate in buffer.candidates {
+    for candidate in buffer.candidates() {
         retained.offer(candidate);
     }
     let ranked = finish(source, query, retained, k, output, &mut stats);
@@ -158,7 +163,7 @@ pub(crate) fn probe_clusters<S: VectorSource, T: VectorElement>(
             start as usize..end as usize,
             &mut buffer,
         );
-        let scored = buffer.candidates.len();
+        let scored = buffer.similarities.len();
         stats.members_scored += scored;
         stats.leaf_members_scored += scored;
         stats.lists_scanned += 1;
@@ -168,7 +173,7 @@ pub(crate) fn probe_clusters<S: VectorSource, T: VectorElement>(
         } else {
             stats.leaf_exact_scored += scored;
         }
-        for candidate in buffer.candidates.drain(..) {
+        for candidate in buffer.candidates() {
             result.offer(candidate);
         }
         if aps && stop.observe(result.worst_when_full()) {
@@ -179,6 +184,7 @@ pub(crate) fn probe_clusters<S: VectorSource, T: VectorElement>(
 }
 
 /// Single-segment entry point into the same layer walk used by global routing.
+#[cfg(any(test, feature = "unstable"))]
 pub(crate) fn search<S: VectorSource, T: VectorElement>(
     level: &StackedIvf<S>,
     query: &VectorQuery<T>,
@@ -186,13 +192,21 @@ pub(crate) fn search<S: VectorSource, T: VectorElement>(
     policy: SearchPolicy,
     output: OutputPrecision,
 ) -> (Vec<Candidate<ClusterId>>, StackedSearchStats) {
-    let ranked = super::stacked::search::StackedRouting::Segment(level).search(
-        query,
-        k,
-        policy,
-        output,
-        super::stacked::search::TopK,
-    );
+    search_held(level, None, query, k, policy, output)
+}
+
+/// The single-segment layer walk global routing also runs. A caller that holds the final members'
+/// raw rows, `rows`, and goes on to read them has the exact scores taken from there.
+pub(crate) fn search_held<S: VectorSource, T: VectorElement>(
+    level: &StackedIvf<S>,
+    rows: Option<&[f32]>,
+    query: &VectorQuery<T>,
+    k: usize,
+    policy: SearchPolicy,
+    output: OutputPrecision,
+) -> (Vec<Candidate<ClusterId>>, StackedSearchStats) {
+    let routing = super::stacked::search::StackedRouting::Segment { index: level, rows };
+    let ranked = routing.search(query, k, policy, output, super::stacked::search::TopK);
     let candidates = ranked
         .candidates
         .into_iter()
@@ -204,33 +218,146 @@ pub(crate) fn search<S: VectorSource, T: VectorElement>(
     (candidates, ranked.stats[0])
 }
 
+/// A node [`TopCandidates`] packs beneath its similarity: the packed integers order as the nodes.
+pub(crate) trait PackedNode: Copy {
+    /// The node as an integer of at most [`NODE_BITS`] bits.
+    fn pack(self) -> u128;
+    fn unpack(packed: u128) -> Self;
+}
+
+/// The bits of a packed candidate beneath its similarity.
+const NODE_BITS: u32 = 96;
+
+impl PackedNode for u32 {
+    #[inline]
+    fn pack(self) -> u128 {
+        u128::from(self)
+    }
+
+    #[inline]
+    fn unpack(packed: u128) -> Self {
+        packed as u32
+    }
+}
+
+impl PackedNode for ClusterId {
+    #[inline]
+    fn pack(self) -> u128 {
+        self.0.pack()
+    }
+
+    #[inline]
+    fn unpack(packed: u128) -> Self {
+        ClusterId(u32::unpack(packed))
+    }
+}
+
+/// A row of a segment.
+impl PackedNode for (usize, u32) {
+    #[inline]
+    fn pack(self) -> u128 {
+        u128::from(self.0 as u64) << 32 | self.1.pack()
+    }
+
+    #[inline]
+    fn unpack(packed: u128) -> Self {
+        ((packed >> 32) as u64 as usize, u32::unpack(packed))
+    }
+}
+
+/// An integer that orders as [`f32::total_cmp`] orders `sim`.
+#[inline]
+fn sim_bits(sim: Similarity) -> u32 {
+    flip_negative(sim.score().to_bits()) ^ 1 << 31
+}
+
+/// Flips all but the sign of a float's bits if it is negative, which orders them as signed
+/// integers. Flipping twice gives them back.
+#[inline]
+fn flip_negative(bits: u32) -> u32 {
+    bits ^ ((bits as i32 >> 31) as u32 >> 1)
+}
+
+#[inline]
+fn pack<I: PackedNode>(candidate: Candidate<I>) -> u128 {
+    u128::from(sim_bits(candidate.sim)) << NODE_BITS | candidate.node.pack()
+}
+
+#[inline]
+fn unpack<I: PackedNode>(packed: u128) -> Candidate<I> {
+    let bits = flip_negative((packed >> NODE_BITS) as u32 ^ 1 << 31);
+    Candidate {
+        sim: Similarity::new(f32::from_bits(bits)),
+        node: I::unpack(packed & ((1 << NODE_BITS) - 1)),
+    }
+}
+
 /// Deterministic bounded retention, independent of precision and storage: the `capacity` greatest
 /// candidates offered.
 ///
-/// Candidates gather in `kept` past the capacity, and one selection drops the rest once there are
-/// twice as many, so an offer costs a comparison and at times a push.
-pub(crate) struct TopCandidates<I: Ord> {
+/// Offers gather until there are two capacities of them, and a selection then drops the lesser
+/// half, so an offer costs the same however large the capacity. A candidate is one integer that
+/// orders as the candidate does, so that comparing two takes no branch.
+pub(crate) struct TopCandidates<I> {
     capacity: usize,
-    kept: Vec<Candidate<I>>,
+    kept: Vec<u128>,
     /// The least of a full retention: what an offer has to exceed.
-    floor: Option<Candidate<I>>,
+    floor: Option<u128>,
+    node: PhantomData<I>,
 }
 
-impl<I: Copy + Ord> TopCandidates<I> {
+impl<I: PackedNode> TopCandidates<I> {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             capacity,
             kept: Vec::with_capacity(capacity.min(1024)),
             floor: None,
+            node: PhantomData,
         }
     }
 
     #[inline]
     pub(crate) fn offer(&mut self, candidate: Candidate<I>) {
+        let candidate = pack(candidate);
         if self.capacity == 0 || self.floor.is_some_and(|floor| candidate <= floor) {
             return;
         }
         self.kept.push(candidate);
+        self.settle_when_doubled();
+    }
+
+    /// Offers the rows of `scores`, each as `node` names it.
+    pub(crate) fn offer_batch(&mut self, scores: &ScoreBuffer, node: impl Fn(u32) -> I) {
+        if self.capacity == 0 {
+            return;
+        }
+        let mut rows = scores.first as u32..;
+        let mut rest = scores.similarities.as_slice();
+        while !rest.is_empty() {
+            let from = self.kept.len();
+            let room = self.capacity.saturating_mul(2) - from;
+            let (offered, later) = rest.split_at(room.min(rest.len()));
+            // Every row is written, and the next over it unless it ranks with the floor or above,
+            // so no branch depends on a score.
+            let floor = self.floor.map_or(0, |floor| (floor >> NODE_BITS) as u32);
+            self.kept.resize(from + offered.len(), 0);
+            let free = &mut self.kept[from..];
+            let mut taken = 0;
+            for (&sim, row) in offered.iter().zip(&mut rows) {
+                free[taken] = pack(Candidate {
+                    sim,
+                    node: node(row),
+                });
+                taken += usize::from(sim_bits(sim) >= floor);
+            }
+            self.kept.truncate(from + taken);
+            self.settle_when_doubled();
+            rest = later;
+        }
+    }
+
+    #[inline]
+    fn settle_when_doubled(&mut self) {
         if self.kept.len() >= self.capacity.saturating_mul(2) {
             self.settle();
         }
@@ -250,20 +377,20 @@ impl<I: Copy + Ord> TopCandidates<I> {
 
     pub(crate) fn worst_when_full(&mut self) -> Option<Similarity> {
         self.settle();
-        self.floor.map(|floor| floor.sim)
+        self.floor.map(|floor| unpack::<I>(floor).sim)
     }
 
     pub(crate) fn into_sorted(mut self) -> Vec<Candidate<I>> {
         self.settle();
         self.kept.sort_unstable_by(|a, b| b.cmp(a));
-        self.kept
+        self.kept.into_iter().map(unpack).collect()
     }
 
     /// Retention does not require ordering when another precision stage will
     /// rescore these identities and choose the final order.
     pub(crate) fn into_unordered(mut self) -> Vec<Candidate<I>> {
         self.settle();
-        self.kept
+        self.kept.into_iter().map(unpack).collect()
     }
 }
 
@@ -401,28 +528,45 @@ mod tests {
         /// Few distinct scores and nodes force ties and repeats.
         #[test]
         fn top_candidates_are_the_head_of_the_descending_sort(
-            raw in proptest::collection::vec((0u8..6, 0u32..8), 0..200),
+            raw in proptest::collection::vec((0usize..10, 0u32..8), 0..200),
             capacity in 0usize..40,
             ask_every in 1usize..20,
+            batched in proptest::bool::ANY,
         ) {
+            const SCORES: [f32; 10] = [
+                -f32::NAN, f32::NEG_INFINITY, -2.0, -f32::MIN_POSITIVE, -0.0,
+                0.0, 1.5, 2.0, f32::INFINITY, f32::NAN,
+            ];
             let mut best = TopCandidates::new(capacity);
             let mut offered = Vec::new();
-            for (at, &(score, node)) in raw.iter().enumerate() {
-                let candidate = Candidate {
-                    sim: Similarity::new(f32::from(score) - 2.0),
-                    node,
-                };
-                best.offer(candidate);
-                offered.push(candidate);
+            for offers in raw.chunks(ask_every) {
+                let sims = offers.iter().map(|&(score, _)| Similarity::new(SCORES[score]));
+                let nodes = offers.iter().map(|&(_, row)| (row as usize % 3, row));
+                let candidates = sims.clone().zip(nodes);
+                let candidates: Vec<_> =
+                    candidates.map(|(sim, node)| Candidate { sim, node }).collect();
+                if batched {
+                    let scores = ScoreBuffer {
+                        first: 5,
+                        similarities: sims.collect(),
+                        estimates: Vec::new(),
+                    };
+                    best.offer_batch(&scores, |row| candidates[row as usize - 5].node);
+                } else {
+                    candidates.iter().for_each(|&candidate| best.offer(candidate));
+                }
+                offered.extend(candidates);
                 offered.sort_by(|a, b| b.cmp(a));
                 offered.truncate(capacity);
-                if at % ask_every == 0 {
-                    let full = offered.len() == capacity;
-                    let worst = offered.last().filter(|_| full).map(|worst| worst.sim);
-                    proptest::prop_assert_eq!(best.worst_when_full(), worst);
-                }
+                let full = capacity > 0 && offered.len() == capacity;
+                let worst = offered.last().filter(|_| full).map(|worst| worst.sim);
+                let bits = |sim: Option<Similarity>| sim.map(|sim| sim.score().to_bits());
+                proptest::prop_assert_eq!(bits(best.worst_when_full()), bits(worst));
             }
-            proptest::prop_assert_eq!(best.into_sorted(), offered);
+            let bits = |candidates: Vec<Candidate<(usize, u32)>>| -> Vec<_> {
+                candidates.iter().map(|c| (c.sim.score().to_bits(), c.node)).collect()
+            };
+            proptest::prop_assert_eq!(bits(best.into_sorted()), bits(offered));
         }
     }
 
