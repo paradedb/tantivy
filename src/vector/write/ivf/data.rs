@@ -14,6 +14,7 @@ use super::{AssignedVector, FieldMerge, IvfBuildTimings};
 use crate::directory::{CompositeWrite, WritePtr};
 use crate::indexer::segment_updater::CancelSentinel;
 use crate::vector::distance::maybe_normalize_bytes;
+use crate::vector::limits::COLUMN_WRITE_BYTES;
 use crate::vector::storage::blocks::{
     block_len, column_range, pad, write_metadata, BlockOffsetsWriter,
 };
@@ -210,7 +211,7 @@ impl BlockWriter<'_, '_> {
             pad(self.data, padding)?;
             self.timings.pad_bytes += padding;
             assert_eq!(bufs[idx].len(), col.len());
-            for chunk in bufs[idx].chunks(1 << 20) {
+            for chunk in bufs[idx].chunks(COLUMN_WRITE_BYTES) {
                 if self.cancel.wants_cancel() {
                     return Err(TantivyError::Cancelled);
                 }

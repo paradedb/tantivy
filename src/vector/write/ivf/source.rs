@@ -8,13 +8,11 @@ use crate::indexer::segment_updater::CancelSentinel;
 use crate::vector::clustering::{
     decode_row_into, IvfMatrix, IvfTrainingBatch, IvfTrainingVectors, VectorSource,
 };
+use crate::vector::limits::{rows_within, ROW_BATCH_BYTES};
 use crate::vector::storage::quantized::ReadScratch;
 use crate::vector::storage::reader::VectorIndexReader;
 use crate::vector::write::RowAddress;
 use crate::{DocId, TantivyError};
-
-/// Rows per planned read, bounding the raw bytes held while they decode.
-const PLANNED_READ_ROWS: usize = 4_096;
 
 /// Merge rows scanned in source storage order.
 pub(super) struct MergeVectorSource<'a> {
@@ -103,7 +101,7 @@ impl RowReader<'_> {
             let (run, rest) = remaining.split_at(run_len);
             remaining = rest;
             let reader = &self.readers[segment_ord as usize];
-            for chunk in run.chunks(PLANNED_READ_ROWS) {
+            for chunk in run.chunks(rows_within(ROW_BATCH_BYTES, dim * size_of::<f32>())) {
                 if self.cancel.wants_cancel() {
                     return Err(TantivyError::Cancelled);
                 }

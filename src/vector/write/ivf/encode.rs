@@ -20,6 +20,7 @@ use crate::indexer::segment_updater::CancelSentinel;
 use crate::schema::VectorOptions;
 use crate::vector::clustering::{decode_row_append, encode_vector, AssignedBatch, IvfCentroids};
 use crate::vector::distance::{maybe_normalize_bytes, normalize_f32_inplace, NormalizeOutcome};
+use crate::vector::limits::{DECODE_BUDGET_BYTES, ENCODE_TILE_BYTES};
 use crate::vector::storage::metadata::{Slot, SlotType, VectorColMetadata};
 use crate::vector::write::RowAddress;
 use crate::vector::{VectorElement, VectorQuantizationConfig};
@@ -54,11 +55,7 @@ pub(super) fn encode_centroids(
     Ok(centroid_bytes)
 }
 
-/// Bytes the quantized encode holds at once: decoded row copies being encoded, and encoded records
-/// not yet spilled, half each.
-const GROUP_DECODED_BYTES: usize = 256 << 20;
-
-/// Test override of [`GROUP_DECODED_BYTES`]; 0 keeps the constant. The split into chunks and runs
+/// Test override of [`DECODE_BUDGET_BYTES`]; 0 keeps the constant. The split into chunks and runs
 /// never changes a written byte, so a test may set it while other tests merge.
 #[cfg(test)]
 pub(super) static GROUP_DECODED_BYTES_FOR_TESTS: std::sync::atomic::AtomicUsize =
@@ -72,10 +69,10 @@ fn group_decoded_bytes() -> usize {
             return bytes;
         }
     }
-    GROUP_DECODED_BYTES
+    DECODE_BUDGET_BYTES
 }
 
-/// Rows one encode tile holds: about 1 MiB of decoded rows and encode scratch.
+/// Rows one encode tile holds: [`ENCODE_TILE_BYTES`] of decoded rows and encode scratch.
 pub(super) fn encode_tile_rows(
     opts: &VectorOptions,
     quantization: Option<&VectorQuantizationConfig>,
@@ -83,7 +80,7 @@ pub(super) fn encode_tile_rows(
     let row_bytes = opts.bytes_per_vector();
     let fixed_scratch = row_bytes + opts.dim() + opts.dim().div_ceil(64) * 8;
     let per_row_scratch = 2 * row_bytes + quantization.map_or(0, |c| c.bytes_per_row()) + 16;
-    (1usize << 20)
+    ENCODE_TILE_BYTES
         .saturating_sub(fixed_scratch)
         .checked_div(per_row_scratch)
         .unwrap_or(0)
@@ -98,7 +95,7 @@ pub(super) fn encode_tile_rows(
 ///
 /// Each batch is walked in chunks on the calling thread; a chunk's row copies are grouped by
 /// cluster and encoded on the pool, one prepared centroid per (chunk, cluster) group. A chunk's
-/// copies and the records not yet spilled stay within [`GROUP_DECODED_BYTES`].
+/// copies and the records not yet spilled stay within [`DECODE_BUDGET_BYTES`].
 pub(super) struct RowEncoder<'a> {
     spec: EncodeSpec<'a>,
     /// Most row copies one chunk holds decoded.
@@ -416,5 +413,20 @@ fn write_encoded_fields(records: &mut [u8], spec: &EncodeSpec, batch: &EncodedBa
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::Metric;
+
+    /// A tile's decoded rows stay within its bytes at 4,096 dimensions, and a tile holds a row.
+    #[test]
+    fn an_encode_tile_stays_within_its_bytes() {
+        let opts = VectorOptions::new(4_096, Metric::L2);
+        let rows = encode_tile_rows(&opts, None);
+        assert!(rows >= 1);
+        assert!(rows * 2 * opts.bytes_per_vector() <= ENCODE_TILE_BYTES);
     }
 }

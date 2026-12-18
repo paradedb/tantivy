@@ -11,17 +11,12 @@ use std::collections::BinaryHeap;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
 use crate::directory::{Directory, TempFilePtr};
+use crate::vector::limits::{RUN_READ_BYTES, RUN_WRITE_BYTES};
 use crate::vector::storage::metadata::{Slot, SlotType};
 use crate::DocId;
 
 /// Bytes of a record before its slot bytes: cluster, document, primary flag.
 const RECORD_HEADER: usize = 9;
-
-/// Most bytes one spilled run buffers while the merge reads it.
-const RUN_READ_BYTES: usize = 256 << 10;
-
-/// Most bytes buffered while a run is written.
-const RUN_WRITE_BYTES: usize = 1 << 20;
 
 /// Bookkeeping per buffered record while it is sorted: its key and position.
 pub(super) const RECORD_SORT_BYTES: usize = 16;

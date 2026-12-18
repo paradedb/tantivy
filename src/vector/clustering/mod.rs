@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use crate::schema::VectorOptions;
+use crate::vector::limits::{rows_within, ROW_BATCH_BYTES};
 use crate::vector::VectorElement;
 use crate::{DocId, Result, TantivyError};
 
@@ -37,9 +38,6 @@ pub struct AssignedBatch<'a> {
     /// Primary and optional second cluster per row.
     pub pairs: &'a [(u32, Option<u32>)],
 }
-
-/// Rows per batch the default [`IvfClusterer::assign_batches`] reads back.
-const ASSIGNED_BATCH_ROWS: usize = 4_096;
 
 pub trait IvfClusterer: Send + Sync + 'static {
     /// Fraction of `num_rows` vectors sampled for training, in `(0, 1]`.
@@ -122,8 +120,9 @@ pub trait IvfClusterer: Send + Sync + 'static {
                 pairs.len()
             )));
         }
-        for start in (0..num_rows).step_by(ASSIGNED_BATCH_ROWS) {
-            let end = (start + ASSIGNED_BATCH_ROWS).min(num_rows);
+        let batch_rows = rows_within(ROW_BATCH_BYTES, options.bytes_per_vector());
+        for start in (0..num_rows).step_by(batch_rows) {
+            let end = (start + batch_rows).min(num_rows);
             let IvfTrainingVectors::F32(batch) = source.read_range(start..end)?;
             sink(AssignedBatch {
                 rows: start..end,
