@@ -18,6 +18,7 @@ use crate::vector::distance::{
     admit, maybe_normalize_bytes, normalize_row_with_norm_squared, row_norm_squared, InvalidVector,
     MAX_NORM_SQUARED,
 };
+use crate::vector::limits::{rows_within, COPIED_BYTES};
 use crate::vector::quantization::VectorNormPolicy;
 use crate::vector::storage::blocks::{
     align_up, block_align, pad, write_metadata, BlockOffsetsWriter,
@@ -412,8 +413,9 @@ pub(crate) enum RowBytes {
 
 /// Streams the rows of `source_rows`, in target document order, into `rows_w` as one flat entry:
 /// metadata, row groups of [`FLAT_ROWS_PER_BLOCK`] rows and the block offsets, each row's bytes as
-/// `row_bytes` says. Row groups stream without knowing the final vector count. Returns the target
-/// documents with a row, ascending.
+/// `row_bytes` says. Rows that follow each other in their source block are read and written
+/// together, up to [`COPIED_BYTES`]. Row groups stream without knowing the final vector count.
+/// Returns the target documents with a row, ascending.
 pub(crate) fn write_flat_rows<W: Write>(
     rows_w: &mut CountingWriter<W>,
     opts: &VectorOptions,
@@ -423,28 +425,46 @@ pub(crate) fn write_flat_rows<W: Write>(
     cancel: &dyn CancelSentinel,
 ) -> crate::Result<Vec<DocId>> {
     let normalize = row_bytes == RowBytes::Normalized && opts.needs_normalization();
-    let mut normalized = Vec::new();
+    let stride = opts.bytes_per_vector();
+    let most = rows_within(COPIED_BYTES, stride);
+    // A write copies from memory in hand: handed a mapped file's pages, the system call maps each
+    // one as it reaches it.
+    let mut rows = Vec::new();
     let mut entry = FlatEntryWriter::start(rows_w, opts)?;
     let mut present: Vec<DocId> = Vec::new();
-    for (target_doc_id, source) in source_rows.iter().enumerate() {
+    let mut sources = source_rows
+        .iter()
+        .enumerate()
+        .filter_map(|(doc, source)| Some((doc as DocId, (*source)?)))
+        .peekable();
+    while let Some((doc, first)) = sources.next() {
         if cancel.wants_cancel() {
             return Err(TantivyError::Cancelled);
         }
-        let Some(source) = source else {
-            continue;
+        present.push(doc);
+        let mut run = 1;
+        let follows = |source: &RowAddress, run: usize| {
+            let (at, from) = (source.block_address, first.block_address);
+            source.segment_ord == first.segment_ord
+                && at.block == from.block
+                && at.row as usize == from.row as usize + run
         };
-        let bytes =
-            readers[source.segment_ord as usize].vector_bytes_for_row(source.block_address)?;
-        let row: &[u8] = if normalize {
-            normalized.clear();
-            normalized.extend_from_slice(&bytes);
-            maybe_normalize_bytes(opts, &mut normalized);
-            &normalized
-        } else {
-            &bytes
-        };
-        present.push(target_doc_id as DocId);
-        entry.push_rows(rows_w, row)?;
+        while run < most {
+            let Some((doc, _)) = sources.next_if(|(_, source)| follows(source, run)) else {
+                break;
+            };
+            present.push(doc);
+            run += 1;
+        }
+        let reader = &readers[first.segment_ord as usize];
+        rows.clear();
+        rows.extend_from_slice(&reader.vector_bytes_for_rows(first.block_address, run)?);
+        if normalize {
+            for row in rows.chunks_exact_mut(stride) {
+                maybe_normalize_bytes(opts, row);
+            }
+        }
+        entry.push_rows(rows_w, &rows)?;
     }
     entry.finish(rows_w)?;
     rows_w.flush()?;

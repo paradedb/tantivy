@@ -815,20 +815,30 @@ impl VectorIndexReader {
     /// Reads one full-precision vector at a block-local row of the blocks that hold the rows:
     /// `ExactRows` for quantized clustered storage, the Data blocks otherwise.
     pub fn vector_bytes_for_row(&self, address: BlockAddress) -> crate::Result<OwnedBytes> {
+        self.vector_bytes_for_rows(address, 1)
+    }
+
+    /// Reads `count` full-precision vectors that follow each other in a block, from the one at
+    /// `first`, as one range of the blocks [`Self::vector_bytes_for_row`] reads.
+    pub(crate) fn vector_bytes_for_rows(
+        &self,
+        first: BlockAddress,
+        count: usize,
+    ) -> crate::Result<OwnedBytes> {
         let blocks = self.full_precision_blocks();
-        let (block, row) = (address.block as usize, address.row as usize);
+        let (block, row) = (first.block as usize, first.row as usize);
         if block >= blocks.num_blocks() {
             return Err(TantivyError::InvalidArgument(
                 "vector block is out of bounds".into(),
             ));
         }
         let view = blocks.block(block)?;
-        if row >= view.num_rows() {
+        if count > view.num_rows() || row > view.num_rows() - count {
             return Err(TantivyError::InvalidArgument(
                 "vector row is out of bounds".into(),
             ));
         }
-        view.read_column(0, row..row + 1)
+        view.read_column(0, row..row + count)
     }
 
     /// The full-precision row at `(cluster, row)` of a clustered field, whose document is `doc`:

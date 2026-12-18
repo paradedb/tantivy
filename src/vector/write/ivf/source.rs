@@ -8,13 +8,11 @@ use crate::indexer::segment_updater::CancelSentinel;
 use crate::vector::clustering::{
     decode_row_into, IvfMatrix, IvfTrainingBatch, IvfTrainingVectors, VectorSource,
 };
+use crate::vector::limits::{rows_within, ROW_BATCH_BYTES};
 use crate::vector::storage::quantized::ReadScratch;
 use crate::vector::storage::reader::VectorIndexReader;
 use crate::vector::write::RowAddress;
 use crate::{DocId, TantivyError};
-
-/// Rows per planned read, bounding the raw bytes held while they decode.
-const PLANNED_READ_ROWS: usize = 4_096;
 
 /// Merge rows scanned in source storage order.
 pub(super) struct MergeVectorSource<'a> {
@@ -44,6 +42,19 @@ impl<'a> MergeVectorSource<'a> {
     }
 }
 
+impl<'a> MergeVectorSource<'a> {
+    /// The rows in `range` of scan order.
+    fn requested(&self, range: Range<usize>) -> crate::Result<&'a [(RowAddress, DocId)]> {
+        let rows = self.rows;
+        rows.get(range.clone()).ok_or_else(|| {
+            TantivyError::InvalidArgument(format!(
+                "vector source range {range:?} is out of bounds for {} rows",
+                rows.len()
+            ))
+        })
+    }
+}
+
 /// Reads requested rows in storage order and decodes each into its request slot.
 struct RowReader<'a> {
     readers: &'a [Arc<VectorIndexReader>],
@@ -62,7 +73,7 @@ impl RowReader<'_> {
         }
         let mut values = vec![0.0; requested.len() * self.dim];
         let mut doc_ids = vec![0; requested.len()];
-        self.decode(requested, &mut values, &mut doc_ids)?;
+        self.decode(requested, &mut values, Some(&mut doc_ids))?;
         Ok(IvfTrainingVectors::F32(IvfTrainingBatch {
             doc_ids,
             matrix: IvfMatrix {
@@ -73,18 +84,20 @@ impl RowReader<'_> {
         }))
     }
 
-    /// Fills `values` (`requested.len() * dim`) and `doc_ids` (`requested.len()`) in request
-    /// order. Each segment's rows are fetched ascending through planned reads, so a request of
-    /// scattered positions costs one forward pass per segment.
+    /// Fills `values` (`requested.len() * dim`) and, when given, `doc_ids` (`requested.len()`) in
+    /// request order. Each segment's rows are fetched ascending through planned reads, so a request
+    /// of scattered positions costs one forward pass per segment.
     fn decode(
         &mut self,
         requested: &[(RowAddress, DocId)],
         values: &mut [f32],
-        doc_ids: &mut [DocId],
+        mut doc_ids: Option<&mut [DocId]>,
     ) -> crate::Result<()> {
         let dim = self.dim;
         debug_assert_eq!(values.len(), requested.len() * dim);
-        debug_assert_eq!(doc_ids.len(), requested.len());
+        if let Some(doc_ids) = &doc_ids {
+            debug_assert_eq!(doc_ids.len(), requested.len());
+        }
         let address = |slot: u32| requested[slot as usize].0;
         let _reading = stages::reading();
         stages::full_rows(requested.iter().map(|(from, _)| {
@@ -106,7 +119,7 @@ impl RowReader<'_> {
             let (run, rest) = remaining.split_at(run_len);
             remaining = rest;
             let reader = &self.readers[segment_ord as usize];
-            for chunk in run.chunks(PLANNED_READ_ROWS) {
+            for chunk in run.chunks(rows_within(ROW_BATCH_BYTES, dim * size_of::<f32>())) {
                 if self.cancel.wants_cancel() {
                     return Err(TantivyError::Cancelled);
                 }
@@ -125,7 +138,9 @@ impl RowReader<'_> {
                     {
                         let slot = slot as usize;
                         decode_row_into::<f32>(bytes, &mut values[slot * dim..(slot + 1) * dim])?;
-                        doc_ids[slot] = requested[slot].1;
+                        if let Some(doc_ids) = doc_ids.as_deref_mut() {
+                            doc_ids[slot] = requested[slot].1;
+                        }
                     }
                 }
             }
@@ -140,15 +155,21 @@ impl VectorSource for MergeVectorSource<'_> {
     }
 
     fn read_range(&mut self, range: Range<usize>) -> crate::Result<IvfTrainingVectors> {
-        let Some(requested) = self.rows.get(range.clone()) else {
-            return Err(TantivyError::InvalidArgument(format!(
-                "vector source range {range:?} is out of bounds for {} rows",
-                self.rows.len()
-            )));
-        };
+        let requested = self.requested(range)?;
         let batch = self.reader.load(requested)?;
         self.reads += requested.len();
         Ok(batch)
+    }
+
+    fn read_range_into(&mut self, range: Range<usize>, values: &mut Vec<f32>) -> crate::Result<()> {
+        let requested = self.requested(range)?;
+        if self.wants_cancel() {
+            return Err(TantivyError::Cancelled);
+        }
+        values.resize(requested.len() * self.reader.dim, 0.0);
+        self.reader.decode(requested, values, None)?;
+        self.reads += requested.len();
+        Ok(())
     }
 
     fn read_rows(&mut self, rows: &[u32]) -> crate::Result<IvfTrainingVectors> {

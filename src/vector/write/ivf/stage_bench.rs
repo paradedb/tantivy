@@ -14,6 +14,7 @@ use super::records::{RecordLayout, RecordRuns};
 use super::stages::{self, Stage};
 use super::train::Trained;
 use super::*;
+use crate::directory::{Directory, ManagedDirectory};
 use crate::index::{Index, Segment, SegmentId};
 use crate::indexer::doc_id_mapping::SegmentDocIdMapping;
 use crate::indexer::merger::IndexMerger;
@@ -523,8 +524,8 @@ struct Output {
 }
 
 impl Output {
-    fn create(directory: &dyn Directory, name: &'static str) -> crate::Result<Output> {
-        let mut file = directory.open_write(Path::new(name))?;
+    fn create(directory: &ManagedDirectory, name: &'static str) -> crate::Result<Output> {
+        let mut file = directory.open_write_with(Path::new(name), write_hashed_on_pool)?;
         write_vector_header(&mut file)?;
         Ok(Output {
             name,
