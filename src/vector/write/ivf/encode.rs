@@ -248,28 +248,37 @@ impl<'a> RowEncoder<'a> {
         self.primaries += range.len();
         self.total += self.copies.len();
 
-        let spill_start = Instant::now();
-        let in_spill = stages::enter(Stage::RecordSpill);
-        let records = self.runs.append(self.copies.len())?;
-        drop(in_spill);
-        self.spill += spill_start.elapsed();
         stages::tally(Tally::RowsEncoded, self.copies.len() as u64);
-
-        let encode_start = Instant::now();
         let spec = &self.spec;
-        self.values.clear();
-        self.values.resize(self.copies.len() * spec.dim, 0.0);
-        let groups = cluster_groups(&self.copies, &mut self.values, records, spec);
         let vectors = &batch.vectors.values[..];
-        groups.into_par_iter().try_for_each_init(
-            || EncodeWorkspace {
-                centroid: Vec::with_capacity(spec.dim),
-                prepared: PreparedCentroidWorkspace::new(Arc::clone(&spec.plan)),
-                batch: BatchEncodeWorkspace::with_capacity(spec.dim, spec.tile_rows, &spec.specs),
-            },
-            |workspace, group| group.encode(spec, vectors, docs, workspace),
-        )?;
-        self.encode += encode_start.elapsed();
+        let mut rest = &self.copies[..];
+        while !rest.is_empty() {
+            let spill_start = Instant::now();
+            let in_spill = stages::enter(Stage::RecordSpill);
+            let records = self.runs.append(rest.len())?;
+            drop(in_spill);
+            self.spill += spill_start.elapsed();
+
+            let encode_start = Instant::now();
+            let (copies, after) = rest.split_at(records.len() / spec.layout.len);
+            self.values.clear();
+            self.values.resize(copies.len() * spec.dim, 0.0);
+            let groups = cluster_groups(copies, &mut self.values, records, spec);
+            groups.into_par_iter().try_for_each_init(
+                || EncodeWorkspace {
+                    centroid: Vec::with_capacity(spec.dim),
+                    prepared: PreparedCentroidWorkspace::new(Arc::clone(&spec.plan)),
+                    batch: BatchEncodeWorkspace::with_capacity(
+                        spec.dim,
+                        spec.tile_rows,
+                        &spec.specs,
+                    ),
+                },
+                |workspace, group| group.encode(spec, vectors, docs, workspace),
+            )?;
+            self.encode += encode_start.elapsed();
+            rest = after;
+        }
         Ok(())
     }
 }
