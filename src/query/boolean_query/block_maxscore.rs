@@ -2,7 +2,7 @@ use common::TinySet;
 
 use crate::docset::{fill_all_candidates_mask, ProbeCost, SeekDangerResult};
 use crate::query::term_query::TermScorer;
-use crate::query::Scorer;
+use crate::query::{Bm25Pruning, Scorer};
 use crate::{DocId, DocSet, Score, TERMINATED};
 
 // Benchmarks favored 8192-doc windows to reduce bound setup work.
@@ -83,6 +83,7 @@ pub(super) fn block_maxscore_filtered<F: DocSet + ?Sized>(
     // Keep bounds conservative relative to rounding in the collector's f32 scores.
     let rounding = 1.0 + (scorers.len() + 1) as f64 * Score::EPSILON as f64;
     let mut inner_threshold = compute_inner_threshold(threshold, filter_boost);
+    Bm25Pruning::record(|p| p.block_maxscore = true);
     let mut terms: Vec<_> = scorers
         .into_iter()
         .map(|scorer| Term {
