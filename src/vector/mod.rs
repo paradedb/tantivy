@@ -95,6 +95,7 @@ mod collector;
 mod distance;
 mod element;
 mod filter;
+mod limits;
 mod params;
 pub(crate) mod quantization;
 #[cfg(any(test, feature = "unstable"))]
