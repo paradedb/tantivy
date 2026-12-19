@@ -667,6 +667,16 @@ impl<B: SubAggBuffer> SegmentAggregationCollector for SegmentFilterCollector<B> 
         Ok(())
     }
 
+    fn collected_counts(&self, parent_bucket_id: Option<BucketId>, counts: &mut Vec<u64>) -> bool {
+        let bucket = parent_bucket_id.and_then(|id| self.parent_buckets.get(id as usize));
+        counts.push(bucket.map_or(0, |bucket| bucket.doc_count));
+        self.sub_aggregations.as_ref().is_none_or(|sub_aggs| {
+            sub_aggs
+                .sub_agg_collector()
+                .collected_counts(bucket.map(|bucket| bucket.bucket_id), counts)
+        })
+    }
+
     fn prepare_max_bucket(
         &mut self,
         max_bucket: BucketId,
@@ -710,7 +720,7 @@ mod tests {
     use super::*;
     use crate::aggregation::agg_req::Aggregations;
     use crate::aggregation::agg_result::AggregationResults;
-    use crate::aggregation::{AggContextParams, AggregationCollector};
+    use crate::aggregation::{AggContextParams, AggregationCollector, CountProgress};
     use crate::query::{AllQuery, TermQuery};
     use crate::schema::{IndexRecordOption, Schema, Term, FAST, INDEXED, TEXT};
     use crate::{doc, Index, IndexWriter};
@@ -961,6 +971,282 @@ mod tests {
 
         assert_agg_results!(&result, expected);
         Ok(())
+    }
+
+    #[test]
+    fn test_row_count_is_exact_up_to_its_limit() -> crate::Result<()> {
+        // Four documents in two segments. A count compared with its limit per segment
+        // would call the first two "eq".
+        let index = create_standard_test_index()?;
+        let searcher = index.reader()?.searcher();
+        let agg = json!({
+            "below": { "count": { "up_to": 2 } },
+            "one_over": { "count": { "up_to": 3 } },
+            "at": { "count": { "up_to": 4 } },
+            "above": { "count": { "up_to": 10 } }
+        });
+        let collector = create_collector(&index, serde_json::from_value(agg)?)?;
+        let result = searcher.search(&AllQuery, &collector)?;
+        assert_agg_results!(
+            &result,
+            json!({
+                "below": { "value": 2, "relation": "gte" },
+                "one_over": { "value": 3, "relation": "gte" },
+                "at": { "value": 4, "relation": "eq" },
+                "above": { "value": 4, "relation": "eq" }
+            })
+        );
+
+        let written = serde_json::to_value(&result)?;
+        let read_back: AggregationResults = serde_json::from_value(written.clone())?;
+        assert_eq!(serde_json::to_value(&read_back)?, written);
+        Ok(())
+    }
+
+    #[test]
+    fn test_row_count_of_no_documents_is_an_exact_zero() -> crate::Result<()> {
+        let index = create_standard_test_index()?;
+        let category = index.schema().get_field("category").unwrap();
+        let no_match = TermQuery::new(
+            Term::from_field_text(category, "furniture"),
+            IndexRecordOption::Basic,
+        );
+        let agg = json!({ "n": { "count": { "up_to": 10 } } });
+        let collector = create_collector(&index, serde_json::from_value(agg)?)?;
+        let result = index.reader()?.searcher().search(&no_match, &collector)?;
+        assert_agg_results!(&result, json!({ "n": { "value": 0, "relation": "eq" } }));
+        Ok(())
+    }
+
+    #[test]
+    fn test_row_count_under_a_bucket_counts_the_bucket() -> crate::Result<()> {
+        let index = create_standard_test_index()?;
+        let agg = json!({
+            "electronics": {
+                "filter": "category:electronics",
+                "aggs": { "n": { "count": { "up_to": 1 } } }
+            }
+        });
+        let collector = create_collector(&index, serde_json::from_value(agg)?)?;
+        let result = index.reader()?.searcher().search(&AllQuery, &collector)?;
+        assert_agg_results!(
+            &result,
+            json!({ "electronics": { "doc_count": 2, "n": { "value": 1, "relation": "gte" } } })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_row_count_rejects_what_it_cannot_honor() -> crate::Result<()> {
+        for (count, reason) in [
+            (json!({}), "`count` needs `up_to`"),
+            (json!({ "up_to": 0 }), "at least 1, not 0"),
+            (json!({ "up_to": -1 }), "at least 1, not -1"),
+            (json!({ "up_to": 1.5 }), "at least 1, not 1.5"),
+            (json!({ "up_to": "many" }), "at least 1, not \"many\""),
+            (
+                json!({ "up_to": 10, "field": "price" }),
+                "does not take \"field\"",
+            ),
+        ] {
+            let error = serde_json::from_value::<Aggregations>(json!({ "n": { "count": count } }))
+                .unwrap_err();
+            assert!(error.to_string().contains(reason), "{count}: {error}");
+        }
+
+        let with_sub_aggregation = serde_json::from_value::<Aggregations>(json!({
+            "n": { "count": { "up_to": 10 }, "aggs": { "avg": { "avg": { "field": "price" } } } }
+        }));
+        assert!(with_sub_aggregation.is_err());
+
+        // Buckets are trimmed before a count has a value to order them by.
+        for terms in [
+            json!({ "terms": { "field": "category", "order": { "n": "desc" } } }),
+            json!({ "multi_terms": {
+                "terms": [{ "field": "category" }, { "field": "brand" }],
+                "order": { "n": "asc" }
+            } }),
+        ] {
+            let mut ordered_by_count = terms.clone();
+            ordered_by_count["aggs"] = json!({ "n": { "count": { "up_to": 10 } } });
+            let error = serde_json::from_value::<Aggregations>(json!({ "t": ordered_by_count }))
+                .unwrap_err();
+            assert!(error.to_string().contains("order by `_count`"), "{error}");
+
+            let mut ordered_by_avg = terms;
+            ordered_by_avg["aggs"] = json!({ "n": { "avg": { "field": "price" } } });
+            assert!(serde_json::from_value::<Aggregations>(json!({ "t": ordered_by_avg })).is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_count_progress_cover_a_row_count() -> crate::Result<()> {
+        let (result, totals) = search_with_count_progress(json!({
+            "capped": { "count": { "up_to": 2 } },
+            "electronics": {
+                "filter": "category:electronics",
+                "aggs": { "n": { "count": { "up_to": 10 } } }
+            }
+        }))?;
+        assert_agg_results!(
+            &result,
+            json!({
+                "capped": { "value": 2, "relation": "gte" },
+                "electronics": { "doc_count": 2, "n": { "value": 2, "relation": "eq" } }
+            })
+        );
+        assert_eq!(totals, vec![4, 2, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_count_progress_is_reached_once_every_row_count_is_above_its_limit() {
+        let progress =
+            |request: Value| CountProgress::of(&serde_json::from_value(request).unwrap()).unwrap();
+        // A filter has no limit: its count under it has.
+        let both = progress(json!({
+            "a": { "count": { "up_to": 2 } },
+            "b": { "filter": "*", "aggs": { "n": { "count": { "up_to": 4 } } } }
+        }));
+        both.add(0, 3);
+        both.add(1, 5);
+        both.add(2, 4);
+        assert!(!both.all_reached());
+        both.add(2, 1);
+        assert!(both.all_reached());
+    }
+
+    fn search_with_count_progress(agg: Value) -> crate::Result<(AggregationResults, Vec<u64>)> {
+        let index = create_standard_test_index()?;
+        let collector = AggregationCollector::from_aggs(
+            serde_json::from_value(agg)?,
+            AggContextParams::new(Default::default(), index.tokenizers().clone()),
+        );
+        let result = index.reader()?.searcher().search(&AllQuery, &collector)?;
+        Ok((result, collector.count_progress().unwrap().collected()))
+    }
+
+    #[test]
+    fn test_count_progress_add_up_over_segments() -> crate::Result<()> {
+        let (result, totals) = search_with_count_progress(json!({
+            "electronics": {
+                "filter": "category:electronics",
+                "aggs": {
+                    "in_stock": {
+                        "filter": "in_stock:true",
+                        "aggs": { "n": { "count": { "up_to": 10 } } }
+                    }
+                }
+            },
+            "in_stock": {
+                "filter": "in_stock:true",
+                "aggs": { "n": { "count": { "up_to": 10 } } }
+            },
+            "rows": { "count": { "up_to": 10 } }
+        }))?;
+
+        assert_agg_results!(
+            &result,
+            json!({
+                "electronics": {
+                    "doc_count": 2,
+                    "in_stock": { "doc_count": 2, "n": { "value": 2, "relation": "eq" } }
+                },
+                "in_stock": { "doc_count": 3, "n": { "value": 3, "relation": "eq" } },
+                "rows": { "value": 4, "relation": "eq" }
+            })
+        );
+        // One total per filter and row count, each the sum over both segments, in name
+        // order: `electronics`, its `in_stock` and the `n` of that, the outer `in_stock`
+        // and its `n`, then `rows`.
+        assert_eq!(totals, vec![2, 2, 2, 3, 3, 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_count_progress_report_an_empty_filter_as_zero() -> crate::Result<()> {
+        // The first segment holds one electronics document, so `clothing` and the
+        // filter under it are empty there. `all` still has to report that segment.
+        let (result, totals) = search_with_count_progress(json!({
+            "all": { "count": { "up_to": 10 } },
+            "clothing": {
+                "filter": "category:clothing",
+                "aggs": { "out_of_stock": { "count": { "up_to": 10 } } }
+            }
+        }))?;
+
+        assert_agg_results!(
+            &result,
+            json!({
+                "all": { "value": 4, "relation": "eq" },
+                "clothing": {
+                    "doc_count": 1,
+                    "out_of_stock": { "value": 1, "relation": "eq" }
+                }
+            })
+        );
+        assert_eq!(totals, vec![4, 1, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_count_progress_report_documents_collected_one_by_one() -> crate::Result<()> {
+        use crate::collector::{Collector, SegmentCollector};
+
+        let mut schema_builder = Schema::builder();
+        let price = schema_builder.add_u64_field("price", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        for value in 0..5000u64 {
+            writer.add_document(doc!(price => value))?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+
+        let collector = AggregationCollector::from_aggs(
+            serde_json::from_value(json!({ "all": { "count": { "up_to": 10 } } }))?,
+            AggContextParams::new(Default::default(), index.tokenizers().clone()),
+        );
+        let progress = collector.count_progress().unwrap().clone();
+        // A collector that takes scores beside this one feeds it a document at a time.
+        let mut segment_collector = collector.for_segment(0, searcher.segment_reader(0))?;
+        for doc in 0..5000 {
+            segment_collector.collect(doc, 1.0);
+        }
+        assert_eq!(progress.collected(), vec![4096]);
+        segment_collector.harvest()?;
+        assert_eq!(progress.collected(), vec![5000]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_count_progress_needs_a_row_count_among_filters_alone() {
+        let request = json!({
+            "electronics": {
+                "filter": "category:electronics",
+                "aggs": { "avg_price": { "avg": { "field": "price" } } }
+            }
+        });
+        assert!(CountProgress::of(&serde_json::from_value(request).unwrap()).is_none());
+        let filters = json!({ "all": { "filter": "*" } });
+        assert!(CountProgress::of(&serde_json::from_value(filters).unwrap()).is_none());
+    }
+
+    #[test]
+    fn test_count_progress_is_not_kept_beside_a_filter_asked_for_its_own_count() {
+        // Stopping at the row count's limit would cut the count of `electronics` short.
+        for electronics in [
+            json!({ "filter": "category:electronics" }),
+            json!({ "filter": "*", "aggs": { "all": { "filter": "category:electronics" } } }),
+        ] {
+            let request = json!({
+                "capped": { "count": { "up_to": 2 } },
+                "electronics": electronics
+            });
+            assert!(CountProgress::of(&serde_json::from_value(request).unwrap()).is_none());
+        }
     }
 
     #[test]

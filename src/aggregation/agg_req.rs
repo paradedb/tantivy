@@ -32,13 +32,14 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use super::bucket::{
-    CompositeAggregation, DateHistogramAggregationReq, FilterAggregation, HistogramAggregation,
-    MultiTermsAggregation, RangeAggregation, TermsAggregation,
+    get_agg_name_and_property, CompositeAggregation, DateHistogramAggregationReq,
+    FilterAggregation, HistogramAggregation, MultiTermsAggregation, OrderTarget, RangeAggregation,
+    TermsAggregation,
 };
 use super::metric::{
     AverageAggregation, CardinalityAggregationReq, CountAggregation, ExtendedStatsAggregation,
-    MaxAggregation, MinAggregation, PercentilesAggregationReq, StatsAggregation, SumAggregation,
-    TopHitsAggregationReq,
+    MaxAggregation, MinAggregation, PercentilesAggregationReq, RowCountAggregation,
+    StatsAggregation, SumAggregation, TopHitsAggregationReq,
 };
 
 /// The top-level aggregation request structure, which contains [`Aggregation`] and their user
@@ -83,6 +84,19 @@ impl TryFrom<AggregationForDeserialization> for Aggregation {
             sub_aggregation,
         } = value;
         let agg: AggregationVariants = serde_json::from_value(aggs_remaining_json)?;
+        if matches!(agg, AggregationVariants::RowCount(_)) && !sub_aggregation.is_empty() {
+            return Err(serde::de::Error::custom(
+                "`count` takes no sub-aggregations",
+            ));
+        }
+        if let Some(name) = agg.order_target_sub_aggregation() {
+            let target = sub_aggregation.get(name).map(|target| &target.agg);
+            if matches!(target, Some(AggregationVariants::RowCount(_))) {
+                return Err(serde::de::Error::custom(format!(
+                    "cannot order by the `count` aggregation {name:?}: order by `_count` instead"
+                )));
+            }
+        }
         Ok(Aggregation {
             agg,
             sub_aggregation,
@@ -240,6 +254,9 @@ pub enum AggregationVariants {
     /// Computes an estimate of the number of unique values
     #[serde(rename = "cardinality")]
     Cardinality(CardinalityAggregationReq),
+    /// Counts the documents, exactly up to a limit.
+    #[serde(rename = "count")]
+    RowCount(RowCountAggregation),
 }
 
 impl AggregationVariants {
@@ -251,6 +268,7 @@ impl AggregationVariants {
             AggregationVariants::Histogram(histogram) => vec![histogram.field.as_str()],
             AggregationVariants::DateHistogram(histogram) => vec![histogram.field.as_str()],
             AggregationVariants::Filter(filter) => filter.get_fast_field_names(),
+            AggregationVariants::RowCount(_) => Vec::new(),
             AggregationVariants::Composite(composite) => composite
                 .sources
                 .iter()
@@ -269,6 +287,34 @@ impl AggregationVariants {
             AggregationVariants::Percentiles(per) => vec![per.field_name()],
             AggregationVariants::TopHits(top_hits) => top_hits.field_names(),
             AggregationVariants::Cardinality(per) => vec![per.field_name()],
+        }
+    }
+
+    /// The sub-aggregation this aggregation orders its buckets by, if it orders by one.
+    fn order_target_sub_aggregation(&self) -> Option<&str> {
+        let order = match self {
+            AggregationVariants::Terms(terms) => terms.order.as_ref(),
+            AggregationVariants::MultiTerms(multi_terms) => multi_terms.order.as_ref(),
+            AggregationVariants::Range(_)
+            | AggregationVariants::Histogram(_)
+            | AggregationVariants::DateHistogram(_)
+            | AggregationVariants::Filter(_)
+            | AggregationVariants::Composite(_)
+            | AggregationVariants::Average(_)
+            | AggregationVariants::Count(_)
+            | AggregationVariants::Max(_)
+            | AggregationVariants::Min(_)
+            | AggregationVariants::Stats(_)
+            | AggregationVariants::ExtendedStats(_)
+            | AggregationVariants::Sum(_)
+            | AggregationVariants::Percentiles(_)
+            | AggregationVariants::TopHits(_)
+            | AggregationVariants::Cardinality(_)
+            | AggregationVariants::RowCount(_) => None,
+        }?;
+        match &order.target {
+            OrderTarget::SubAggregation(path) => Some(get_agg_name_and_property(path).0),
+            OrderTarget::Key | OrderTarget::Count => None,
         }
     }
 
