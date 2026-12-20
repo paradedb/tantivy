@@ -1,10 +1,14 @@
 //! Distance kernels for the flat vector index.
 //!
 //! Each kernel uses a chunked-scalar accumulator pattern: an array of
-//! `LANES` independent f32 accumulators with no loop-carried dependency.
-//! LLVM's autovectorizer turns this into AVX2 / AVX-512 / NEON FMA loops
-//! on the platforms that support them, without any explicit `std::arch`
-//! intrinsics.
+//! `LANES` independent f32 accumulators with no loop-carried dependency,
+//! which LLVM vectorizes. Multiplies and adds stay separate steps, never
+//! fused, so every target computes the same bits.
+//!
+//! The kernels that score one vector against several rows at once
+//! ([`l2_squared_many`], [`dot_many`], [`l2_squared_bytes_many`]) are
+//! written with NEON intrinsics on arm64. They keep the same lanes and add
+//! in the same order, so their scores are bit-identical too.
 //!
 //! `LANES = 16` matches the f32 width of an AVX-512 register
 //! (`512 bits / sizeof::<f32>() == 16`), and is a multiple of the AVX2
@@ -238,8 +242,8 @@ mod neon {
     }
 }
 
-/// Hands `each` every item of `rows` with its squared distance from `one`'s vector, in order:
-/// `four` and `one` score that many rows at once.
+/// Hands `each` every item of `rows` with its score, in order: `four` scores four rows at once,
+/// and `one` scores each row left over.
 #[inline]
 fn score_each<I, R>(
     rows: impl IntoIterator<Item = (I, R)>,
