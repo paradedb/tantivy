@@ -3,7 +3,8 @@
 //! A build is captured by naming a directory with [`capture_into`]: at each stage's boundary the
 //! merge then writes what the stage starts from, as arrays, with a digest of them. [`StageBench`]
 //! opens the same source segments without merging and runs a [`Unit`] from those arrays on the
-//! merge's own code, then checks what it left against the next boundary's digest.
+//! merge's own code. Train and Blocks then check what they left against the digest of the next
+//! boundary; the other units are timed and not checked.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -125,7 +126,8 @@ fn capture(name: &str, save: impl FnOnce(&mut Arrays) -> io::Result<()>) -> crat
     Ok(())
 }
 
-/// Keeps the encoded records the assign stage ends with.
+/// Keeps the encoded records the assign stage ends with, for the Blocks unit to start from. They
+/// count toward no digest: the Assign unit is not checked.
 pub(super) fn capture_records(mut runs: RecordRuns) -> io::Result<RecordRuns> {
     let kept = capture("records", |out| runs.save(out));
     kept.map_err(|error| io::Error::other(error.to_string()))?;
@@ -432,6 +434,7 @@ impl<'a> StageBench<'a> {
                     RowBytes::Normalized,
                     merge.ctx.cancel,
                 )?;
+                stages::full_rows(source_rows.iter().flatten().copied());
                 drop(in_exact);
                 let in_close = stages::enter(Stage::CloseVec);
                 out.write.close()?;

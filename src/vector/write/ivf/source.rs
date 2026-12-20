@@ -87,10 +87,7 @@ impl RowReader<'_> {
         debug_assert_eq!(doc_ids.len(), requested.len());
         let address = |slot: u32| requested[slot as usize].0;
         let _reading = stages::reading();
-        stages::full_rows(requested.iter().map(|(from, _)| {
-            let at = from.block_address;
-            (from.segment_ord, at.block, at.row)
-        }));
+        stages::full_rows(requested.iter().map(|&(from, _)| from));
         self.order.clear();
         self.order.extend(0..requested.len() as u32);
         self.order.sort_unstable_by_key(|&slot| address(slot));

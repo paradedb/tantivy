@@ -7,6 +7,8 @@
 //! clock runs.
 #![cfg_attr(not(feature = "unstable"), allow(dead_code))]
 
+use crate::vector::write::RowAddress;
+
 /// A stage of a merge, in the order a build runs them. The stages outside the vector step are
 /// named by the bench from the merge's phase callback; what follows the vector step is charged to
 /// [`Stage::VectorRest`].
@@ -92,7 +94,7 @@ mod clock {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    use super::{Stage, Tally};
+    use super::{RowAddress, Stage, Tally};
 
     pub const STAGES: usize = Stage::CloseCentroids as usize + 1;
     pub const TALLIES: usize = Tally::Units as usize + 1;
@@ -278,22 +280,27 @@ mod clock {
     }
 
     /// The rows read since the watch began; `None` while nothing watches.
-    static SEEN: Mutex<Option<HashSet<(u32, u32, u32)>>> = Mutex::new(None);
+    static SEEN: Mutex<Option<HashSet<RowAddress>>> = Mutex::new(None);
 
     /// Starts or stops telling rows read again from rows read once. It slows every read down.
     pub fn watch_rereads(on: bool) {
         *SEEN.lock().unwrap() = on.then(HashSet::new);
     }
 
-    /// Counts full-precision rows read, each as (segment, block, row).
-    pub(crate) fn full_rows(rows: impl ExactSizeIterator<Item = (u32, u32, u32)>) {
+    /// Counts the full-precision rows at `rows` as read.
+    pub(crate) fn full_rows(rows: impl IntoIterator<Item = RowAddress>) {
         if !running() {
             return;
         }
-        tally(Tally::FullRows, rows.len() as u64);
-        if let Some(seen) = SEEN.lock().unwrap().as_mut() {
-            let again = rows.filter(|&row| !seen.insert(row)).count();
-            tally(Tally::RereadRows, again as u64);
+        let mut seen = SEEN.lock().unwrap();
+        let (mut read, mut again) = (0, 0);
+        for row in rows {
+            read += 1;
+            again += seen.as_mut().map_or(0, |seen| u64::from(!seen.insert(row)));
+        }
+        tally(Tally::FullRows, read);
+        if seen.is_some() {
+            tally(Tally::RereadRows, again);
         }
     }
 
@@ -331,7 +338,7 @@ pub(crate) fn reading() -> InStage {
 
 #[cfg(not(feature = "unstable"))]
 #[inline(always)]
-pub(crate) fn full_rows(_: impl ExactSizeIterator<Item = (u32, u32, u32)>) {}
+pub(crate) fn full_rows(_: impl IntoIterator<Item = RowAddress>) {}
 
 #[cfg(not(feature = "unstable"))]
 #[inline(always)]

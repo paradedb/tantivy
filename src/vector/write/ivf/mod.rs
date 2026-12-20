@@ -395,6 +395,7 @@ pub(crate) fn merge_ivf(
                             RowBytes::Normalized,
                             ctx.cancel,
                         )?;
+                        stages::full_rows(source_rows.iter().flatten().copied());
                         timings.exact_reads += present.len();
                         timings.vec_bytes += vec_write.written_bytes() - entry_start;
                         timings.exact += exact_start.elapsed();
