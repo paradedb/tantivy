@@ -69,6 +69,10 @@ impl Dataset for SourceDataset<'_> {
         Pool::Of(training_pool()).pipeline(&mut reads, work)
     }
 
+    fn n_rows(&mut self) -> Option<usize> {
+        Some(self.source.num_rows())
+    }
+
     /// Copies the rows from the kept ones when they are every row, else reads them by themselves.
     fn read_rows(&mut self, rows: &[u32], out: &mut [f32]) -> crate::Result<bool> {
         let dim = self.kept.dims;
@@ -1564,7 +1568,8 @@ mod tests {
             .iter()
             .filter(|range| range.start == kept)
             .count();
-        assert!(passes > 1, "meso step should replay the streamed rows");
+        let iters_meso = HierarchicalSuperKMeansConfig::default().iters_meso as usize;
+        assert_eq!(passes, iters_meso, "one pass per meso iteration");
         assert!(source.row_reads > 1, "{} row reads", source.row_reads);
     }
 
