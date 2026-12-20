@@ -7,8 +7,10 @@
 //!
 //! The kernels that score one vector against several rows at once
 //! ([`l2_squared_many`], [`dot_many`], [`l2_squared_bytes_many`]) are
-//! written with NEON intrinsics on arm64. They keep the same lanes and add
-//! in the same order, so their scores are bit-identical too.
+//! written with NEON intrinsics on arm64, and with AVX2 or AVX-512 on
+//! x86-64 CPUs that have them. They keep the same lanes, add in the same
+//! order and reduce the lanes in one function, so their scores are
+//! bit-identical too.
 //!
 //! `LANES = 16` matches the f32 width of an AVX-512 register
 //! (`512 bits / sizeof::<f32>() == 16`), and is a multiple of the AVX2
@@ -167,6 +169,32 @@ pub fn l2_squared_bytes_many<const N: usize>(query: &[f32], docs: [&[u8]; N]) ->
     docs.map(|doc| l2_squared_bytes(query, doc))
 }
 
+/// A row's score from the [`LANES`] sums of a multi-row kernel, reduced as [`l2_squared`] (`L2`)
+/// and [`dot`] reduce theirs: the lanes in order, then each value from `whole` on.
+///
+/// # Safety
+///
+/// `b` points at `a.len()` readable values, of any alignment.
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    target_arch = "x86_64"
+))]
+#[inline]
+unsafe fn finish<const L2: bool>(
+    lanes: &[f32; LANES],
+    a: &[f32],
+    b: *const f32,
+    whole: usize,
+) -> f32 {
+    let mut score: f32 = lanes.iter().sum();
+    for (at, &x) in a.iter().enumerate().skip(whole) {
+        // SAFETY: `at < a.len()`, the values the caller guarantees behind `b`.
+        let y = unsafe { b.add(at).read_unaligned() };
+        score += if L2 { (x - y) * (x - y) } else { x * y };
+    }
+    score
+}
+
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon {
     use std::arch::aarch64::*;
@@ -243,13 +271,8 @@ mod neon {
                 // SAFETY: the chunk holds four values. NEON is enabled as above.
                 unsafe { vst1q_f32(lanes.as_mut_ptr(), sums) };
             }
-            let mut score: f32 = lanes.iter().sum();
-            for (at, &x) in a.iter().enumerate().skip(whole) {
-                // SAFETY: `at < a.len()`, the values the caller guarantees behind each of `b`.
-                let y = unsafe { b[of].add(at).read_unaligned() };
-                score += if L2 { (x - y) * (x - y) } else { x * y };
-            }
-            score
+            // SAFETY: the caller guarantees `a.len()` values behind each of `b`.
+            unsafe { super::finish::<L2>(&lanes, a, b[of], whole) }
         })
     }
 }
@@ -266,9 +289,9 @@ mod x86 {
 
     use quant::cpu::{tier, Tier};
 
-    use super::LANES;
     #[cfg(doc)]
     use super::{dot, l2_squared};
+    use super::{finish, LANES};
 
     /// Floats per AVX2 register.
     const AVX2_LANES: usize = 8;
@@ -403,27 +426,6 @@ mod x86 {
             *score = unsafe { finish::<L2>(&lanes, a, b, whole) };
         }
         scores
-    }
-
-    /// A row's score from its lane sums: the lanes in order, then each value from `whole` on.
-    ///
-    /// # Safety
-    ///
-    /// `b` points at `a.len()` readable values, of any alignment.
-    #[inline]
-    unsafe fn finish<const L2: bool>(
-        lanes: &[f32; LANES],
-        a: &[f32],
-        b: *const f32,
-        whole: usize,
-    ) -> f32 {
-        let mut score: f32 = lanes.iter().sum();
-        for (at, &x) in a.iter().enumerate().skip(whole) {
-            // SAFETY: `at < a.len()`, the values the caller guarantees behind `b`.
-            let y = unsafe { b.add(at).read_unaligned() };
-            score += if L2 { (x - y) * (x - y) } else { x * y };
-        }
-        score
     }
 }
 
