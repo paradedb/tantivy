@@ -224,10 +224,12 @@ impl fmt::Debug for SuperKMeansClusterer {
 
 impl SuperKMeansClusterer {
     /// Defaults: [`DEFAULT_TARGET_LEAF_SIZE`], automatic training sample (`None`), no memory limit.
+    ///
+    /// Every index holds one, so it starts no thread: its models compute on [`training_pool`],
+    /// which starts when one first trains or assigns.
     pub fn new() -> Self {
         let mut config = HierarchicalSuperKMeansConfig::default();
         config.base.suppress_warnings = true;
-        config.base.parallelism = Parallelism::Pool(Arc::clone(training_pool()));
         config.target_leaf_size = DEFAULT_TARGET_LEAF_SIZE;
         Self {
             config,
@@ -314,14 +316,21 @@ impl SuperKMeansClusterer {
             .max(1.0) as usize
     }
 
+    /// The config of a model that clusters angularly or not, computing on [`training_pool`].
+    fn model_config(&self, angular: bool) -> HierarchicalSuperKMeansConfig {
+        let mut config = self.config.clone();
+        config.base.angular = angular;
+        config.base.parallelism = Parallelism::Pool(Arc::clone(training_pool()));
+        config
+    }
+
     /// Config for HierarchicalSuperKMeans, with leaf size scaled by `training_sample_ratio`.
     fn training_config(
         &self,
         angular: bool,
         training_sample_ratio: f32,
     ) -> HierarchicalSuperKMeansConfig {
-        let mut config = self.config.clone();
-        config.base.angular = angular;
+        let mut config = self.model_config(angular);
         config.target_leaf_size = self.training_target_leaf_size(training_sample_ratio);
         config
     }
@@ -356,8 +365,7 @@ impl SuperKMeansClusterer {
                 Arc::clone(&assigner.kmeans)
             }
             _ => {
-                let mut config = self.config.clone();
-                config.base.angular = angular;
+                let config = self.model_config(angular);
                 let kmeans = Arc::new(HierarchicalSuperKMeans::with_config(dim, config));
                 *cached = Some(Assigner {
                     dim,
@@ -1400,6 +1408,38 @@ mod tests {
         let ratio = clusterer.training_sample_ratio(&options, source.num_rows());
         let IvfCentroids::F32(centroids) = clusterer.train(&options, source, ratio).unwrap();
         centroids
+    }
+
+    /// An index holds a clusterer from the moment it opens, with or without a vector field, and
+    /// starts no thread for it: the training pool starts with the first training. Run in a process
+    /// of its own, since any test before it in this one may have trained.
+    #[test]
+    fn the_training_pool_starts_with_the_first_training() {
+        const ALONE: &str = "TANTIVY_TEST_TRAINING_POOL_ALONE";
+        if env::var_os(ALONE).is_none() {
+            let test = concat!(
+                module_path!(),
+                "::the_training_pool_starts_with_the_first_training"
+            );
+            let name = test.split_once("::").expect("a crate path").1;
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args([name, "--exact", "--test-threads=1"])
+                .env(ALONE, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "the test failed in a process of its own");
+            return;
+        }
+        let mut schema = crate::schema::Schema::builder();
+        schema.add_text_field("title", crate::schema::TEXT);
+        let index = crate::Index::create_in_ram(schema.build());
+        let _reopened = crate::Index::open(index.directory().clone()).unwrap();
+        assert!(!crate::vector::pool::training_pool_started());
+
+        let (n, dim) = (2_000, 16);
+        let mut source = VecSource::new(blobs(n, dim), dim);
+        train(&SuperKMeansClusterer::new(), &mut source);
+        assert!(crate::vector::pool::training_pool_started());
     }
 
     #[test]

@@ -6,14 +6,24 @@
 
 use std::sync::{Arc, OnceLock};
 
+/// The pool behind [`training_pool`], once a build asked for it.
+static TRAINING_POOL: OnceLock<Arc<rayon::ThreadPool>> = OnceLock::new();
+
 /// The pool every superkmeans-rs model of a build computes on, started on first use with rayon's
 /// default width. A model holds the pool it computes on, and the global pool cannot be lent.
+///
+/// Starting it starts all its threads, so only a training or an assignment asks for it.
 pub(crate) fn training_pool() -> &'static Arc<rayon::ThreadPool> {
-    static POOL: OnceLock<Arc<rayon::ThreadPool>> = OnceLock::new();
-    POOL.get_or_init(|| {
+    TRAINING_POOL.get_or_init(|| {
         let pool = rayon::ThreadPoolBuilder::new().build();
         Arc::new(pool.expect("failed to start the IVF training pool"))
     })
+}
+
+/// Whether [`training_pool`] has started.
+#[cfg(test)]
+pub(crate) fn training_pool_started() -> bool {
+    TRAINING_POOL.get().is_some()
 }
 
 /// The rayon pool a build computes on.
