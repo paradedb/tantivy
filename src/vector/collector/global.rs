@@ -538,6 +538,7 @@ where
             let adaptive = self.collector.probe_params.adaptive_probing.is_some();
             self.shared.rate = Some(RateApsState::new(adaptive));
         }
+        self.hint_lookups(&clusters);
         self.filter_routed(&clusters)?;
         let indexes = self.vectors.iter().filter_map(|reader| reader.index());
         let every_cluster = indexes.map(|index| index.num_clusters()).sum();
@@ -565,6 +566,7 @@ where
             // accepted hits and the work already charged to the shared search budget.
             window = window.saturating_mul(2).min(every_cluster);
             clusters = self.rank(window)?;
+            self.hint_lookups(&clusters);
         }
     }
 
@@ -721,6 +723,15 @@ where
             segment.scan = Some((self.open_scan)(i, pending)?);
         }
         Ok(())
+    }
+
+    /// Hints the reads that find `clusters` in their files.
+    fn hint_lookups(&self, clusters: &[RankedCluster]) {
+        let mut ahead = self.collector.probe_params.prefetch.look_ahead();
+        ahead.hint_all(clusters.len(), |at| {
+            let (i, cluster) = clusters[at];
+            self.vectors[i].prefetch_lookup(cluster.node as usize)
+        });
     }
 
     /// Hints the reads of the cluster at `position` of `clusters` and of those after it, of

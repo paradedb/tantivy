@@ -1,5 +1,9 @@
 //! How far ahead of a scan storage is hinted, in clusters.
 
+use std::ops::Range;
+
+use crate::vector::params::StepRunner;
+
 /// Items found at hand in a row before a look-ahead that never started I/O leaves items out.
 ///
 /// Policy constant: a check of cached data costs on the order of a microsecond, and a cold read
@@ -36,6 +40,10 @@ pub(crate) struct LookAhead {
     rest: usize,
     /// Items still to leave out before the next check.
     resting: usize,
+    /// Takes the hints of one step together.
+    batch: StepRunner,
+    /// Whether a step hints as far as its limit allows, whatever the distance.
+    whole_steps: bool,
 }
 
 impl LookAhead {
@@ -47,7 +55,28 @@ impl LookAhead {
             at_hand_to_rest: AT_HAND_TO_REST,
             rest: 0,
             resting: 0,
+            batch: StepRunner::default(),
+            whole_steps: false,
         }
+    }
+
+    /// Has a step hint every item up to its limit, whatever the distance, and only once the walk
+    /// has reached an item that is not hinted. The caller's limit bounds the reads. With no limit
+    /// the walk waits for storage once.
+    pub(crate) fn with_whole_steps(mut self) -> Self {
+        self.whole_steps = true;
+        self
+    }
+
+    /// Whether a step hints as far as its limit allows.
+    pub(crate) fn whole_steps(&self) -> bool {
+        self.enabled() && self.whole_steps
+    }
+
+    /// Gives the hints of each step to `batch`.
+    pub(crate) fn with_batch(mut self, batch: StepRunner) -> Self {
+        self.batch = batch;
+        self
     }
 
     /// Whether any item is ever hinted.
@@ -72,6 +101,14 @@ impl LookAhead {
         if !self.enabled() {
             return;
         }
+        if self.whole_steps {
+            let end = len.min((current + 1).saturating_add(limit));
+            if *hinted <= current {
+                *hinted = end;
+                self.hint_items(current..end, hint);
+            }
+            return;
+        }
         let first = (*hinted).max(current);
         let end = len.min((current + 1).saturating_add(self.distance.min(limit)));
         if first >= end {
@@ -85,21 +122,62 @@ impl LookAhead {
             return;
         }
         let mut started = false;
-        for item in first..end {
-            started |= hint(item);
-        }
+        self.batch.run(|| {
+            for item in first..end {
+                started |= hint(item);
+            }
+        });
         if started {
             self.distance = (2 * self.distance).min(self.max);
-            self.at_hand = 0;
-            self.at_hand_to_rest = AT_HAND_TO_REST_AFTER_IO;
-            self.rest = 0;
+            self.found_cold();
         } else {
             self.distance = (self.distance - 1).max(1);
-            self.at_hand += end - first;
-            if self.at_hand >= self.at_hand_to_rest {
-                self.rest = (2 * self.rest + 1).min(MAX_REST);
-                self.resting = self.rest;
+            self.found_at_hand(end - first);
+        }
+    }
+
+    /// Hints `len` items the scan reads next, whatever the distance, as one batch. Leaves items out
+    /// while everything is at hand.
+    pub(crate) fn hint_all(&mut self, len: usize, hint: impl FnMut(usize) -> bool) {
+        if self.enabled() {
+            self.hint_items(0..len, hint);
+        }
+    }
+
+    /// Hints `items` as one batch. Rests between items as [`Self::advance`] does between steps,
+    /// but checks the last one, and hints what it left out before a check that starts I/O. Up to
+    /// [`MAX_REST`] cold items before a check that finds its item at hand are read without a hint.
+    fn hint_items(&mut self, items: Range<usize>, mut hint: impl FnMut(usize) -> bool) {
+        let mut next = items.start;
+        self.batch.run(|| {
+            while next < items.end {
+                let checked = (next + std::mem::take(&mut self.resting)).min(items.end - 1);
+                if hint(checked) {
+                    for left_out in next..checked {
+                        hint(left_out);
+                    }
+                    self.found_cold();
+                } else {
+                    self.found_at_hand(1);
+                }
+                next = checked + 1;
             }
+        });
+    }
+
+    /// Notes hints that started I/O.
+    fn found_cold(&mut self) {
+        self.at_hand = 0;
+        self.at_hand_to_rest = AT_HAND_TO_REST_AFTER_IO;
+        self.rest = 0;
+    }
+
+    /// Notes `items` more in a row at hand, and rests after enough of them.
+    fn found_at_hand(&mut self, items: usize) {
+        self.at_hand += items;
+        if self.at_hand >= self.at_hand_to_rest {
+            self.rest = (2 * self.rest + 1).min(MAX_REST);
+            self.resting = self.rest;
         }
     }
 }
@@ -187,6 +265,61 @@ mod tests {
         let gap = hinted.windows(2).position(|pair| pair[1] > pair[0] + 1);
         // The first step hints two items, and I/O for one of them.
         assert_eq!(gap, Some(AT_HAND_TO_REST_AFTER_IO + 1), "{hinted:?}");
+    }
+
+    /// The items hinted at each step of a walk that hints whole steps.
+    fn walk_whole(
+        len: usize,
+        limit: impl Fn(usize) -> usize,
+        cold: impl Fn(usize) -> bool,
+    ) -> Vec<Vec<usize>> {
+        let mut ahead = LookAhead::new(8).with_whole_steps();
+        let mut cursor = 0;
+        (0..len)
+            .map(|current| {
+                let mut hinted = Vec::new();
+                ahead.advance(&mut cursor, current, len, limit(current), |item| {
+                    hinted.push(item);
+                    cold(item)
+                });
+                hinted
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_whole_step_hints_up_to_its_limit_at_once() {
+        let steps = walk_whole(1000, |_| usize::MAX, |_| true);
+        assert_eq!(steps[0], (0..1000).collect::<Vec<_>>());
+        assert!(steps[1..].iter().all(Vec::is_empty));
+        // The next step starts at the first item that is not hinted, not before.
+        let steps = walk_whole(100, |_| 9, |_| true);
+        for (current, step) in steps.iter().enumerate() {
+            let expected = if current % 10 == 0 { 10 } else { 0 };
+            assert_eq!(step.len(), expected, "{current}");
+        }
+    }
+
+    #[test]
+    fn a_whole_step_rests_over_cached_items_and_misses_few_cold_ones() {
+        let cached = walk_whole(10_000, |_| usize::MAX, |_| false).concat();
+        assert!(cached.len() < 10_000 / MAX_REST + 2 * AT_HAND_TO_REST);
+        assert_eq!(cached.last(), Some(&9_999));
+        // Cached at first, then cold: also what the rest left out before the first cold check.
+        for cold_from in [1, 17, 500, 999] {
+            let hinted = walk_whole(1000, |_| usize::MAX, |item| item >= cold_from).concat();
+            for cold in cold_from..1000 {
+                assert!(hinted.contains(&cold), "{cold} of {cold_from}..");
+            }
+        }
+        // A cold run among cached items: one shorter than a rest can be missed, a longer one not.
+        for length in 1..100 {
+            let run = 500..500 + length;
+            let hinted = walk_whole(1000, |_| usize::MAX, |item| run.contains(&item)).concat();
+            let missed = run.clone().filter(|cold| !hinted.contains(cold)).count();
+            assert!(missed <= MAX_REST, "{missed} of {length}");
+            assert!(missed == 0 || length <= MAX_REST, "{missed} of {length}");
+        }
     }
 
     #[test]

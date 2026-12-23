@@ -312,12 +312,14 @@ fn block_meta_range(block_id: usize) -> Range<usize> {
 impl BlockwiseLinearV2Reader {
     #[inline(always)]
     fn block_meta(&self, block_id: usize) -> BlockMeta {
-        let entry = self
-            .footer
-            .slice(block_meta_range(block_id))
-            .read_bytes()
-            .expect("failed to read block meta");
-        parse_block_meta(&entry)
+        self.try_block_meta(block_id)
+            .expect("failed to read block meta")
+    }
+
+    #[inline(always)]
+    fn try_block_meta(&self, block_id: usize) -> io::Result<BlockMeta> {
+        let entry = self.footer.slice(block_meta_range(block_id)).read_bytes()?;
+        Ok(parse_block_meta(&entry))
     }
 }
 
@@ -350,21 +352,25 @@ impl ColumnValues for BlockwiseLinearV2Reader {
     }
 
     /// The metadata of every block is hinted before any is read, which finding the blocks' data
-    /// takes.
-    fn prefetch(&self, indexes: &[u32]) {
+    /// takes. A block whose metadata does not read is not hinted: reading its values reports the
+    /// error.
+    fn prefetch(&self, indexes: &[u32]) -> bool {
         let mut blocks: Vec<usize> = indexes
             .iter()
             .map(|&idx| (idx / BLOCK_SIZE) as usize)
             .collect();
         blocks.sort_unstable();
         blocks.dedup();
+        let mut started = false;
         for &block in &blocks {
-            self.footer.prefetch(block_meta_range(block));
+            started |= self.footer.prefetch(block_meta_range(block));
         }
         for &block in &blocks {
-            let data = self.block_meta(block).data_byte_range(self.data.len());
-            self.data.prefetch(data);
+            if let Ok(meta) = self.try_block_meta(block) {
+                started |= self.data.prefetch(meta.data_byte_range(self.data.len()));
+            }
         }
+        started
     }
 
     fn get_row_ids_for_value_range(

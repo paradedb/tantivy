@@ -124,6 +124,11 @@ impl UnpositionedScorer {
         self.scorer.seek_danger_batch(docs, mask)
     }
 
+    /// Hints the reads that testing `docs` would make, following the [`DocSet::prefetch`] contract.
+    pub fn prefetch(&self, docs: &[DocId]) -> bool {
+        self.scorer.prefetch(docs)
+    }
+
     /// Returns `true` if the scorer is known to have no matches in `[start, end]`, following the
     /// [`DocSet::is_empty_in_range`] contract.
     #[inline]

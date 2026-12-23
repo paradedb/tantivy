@@ -256,6 +256,10 @@ impl<T: Send + Sync + PartialOrd + Copy + Debug + 'static> DocSet for RangeDocSe
         }
     }
 
+    fn prefetch(&self, docs: &[DocId]) -> bool {
+        self.column.prefetch_first_vals(docs)
+    }
+
     fn size_hint(&self) -> u32 {
         // TODO: Implement a better size hint
         self.column.num_docs() / 10

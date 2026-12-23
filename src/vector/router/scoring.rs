@@ -40,6 +40,14 @@ impl RouterQueries {
     }
 }
 
+/// The bytes [`score_initial`] reads for each row.
+pub(crate) fn initial_row_bytes<S: VectorSource>(source: &S, dim: usize) -> usize {
+    match source.compressed() {
+        Some((codes, _)) => codes.row_bytes(),
+        None => dim * std::mem::size_of::<f32>(),
+    }
+}
+
 /// Hints the rows [`score_initial`] reads. Returns whether storage started any I/O.
 pub(crate) fn prefetch_initial<S: VectorSource>(
     source: &S,

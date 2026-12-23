@@ -11,7 +11,7 @@ use crate::query::all_query::AllScorer;
 use crate::query::boost_query::BoostScorer;
 use crate::query::explanation::does_not_match;
 use crate::query::{BitSetDocSet, EnableScoring, Explanation, Query, Scorer, Weight};
-use crate::schema::Type;
+use crate::schema::{Schema, Type};
 use crate::{DocId, Score, TantivyError};
 
 /// Query that matches all documents with a non-null value in the specified
@@ -102,6 +102,11 @@ impl Weight for FastFieldExistsWeight {
     fn uses_fast_fields(&self) -> bool {
         true
     }
+
+    fn fast_field_names(&self, _schema: &Schema, visit: &mut dyn FnMut(&str)) {
+        visit(&self.field_name)
+    }
+
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
         let fast_field_reader = reader.fast_fields();
         let mut column_handles = fast_field_reader.dynamic_column_handles(&self.field_name)?;

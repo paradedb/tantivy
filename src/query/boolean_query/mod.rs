@@ -20,7 +20,8 @@ mod tests {
     use crate::collector::{Count, TopDocs};
     use crate::query::term_query::TermScorer;
     use crate::query::{
-        AllScorer, EmptyScorer, EnableScoring, Intersection, Occur, Query, QueryParser, RangeQuery,
+        AllScorer, BoostQuery, ConstScoreQuery, EmptyScorer, EnableScoring, ExistsQuery,
+        FastFieldTermSetQuery, Intersection, Occur, Query, QueryParser, RangeQuery,
         RequiredOptionalScorer, Scorer, SumCombiner, TermQuery,
     };
     use crate::schema::*;
@@ -28,6 +29,36 @@ mod tests {
         assert_nearly_equals, DocAddress, DocId, Index, IndexWriter, Score, Searcher,
         SegmentReader, TERMINATED,
     };
+
+    /// A filter names every fast field it reads, through the queries that wrap others.
+    #[test]
+    fn weights_name_the_fast_fields_they_open() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let text = schema_builder.add_text_field("text", TEXT);
+        let price = schema_builder.add_u64_field("price", FAST);
+        let tag = schema_builder.add_u64_field("tag", FAST);
+        schema_builder.add_u64_field("stock", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let searcher = index.reader()?.searcher();
+        let lower = Bound::Included(Term::from_field_u64(price, 3));
+        let range: Box<dyn Query> = Box::new(RangeQuery::new(lower, Bound::Unbounded));
+        let tags = [1, 2].map(|value| Term::from_field_u64(tag, value));
+        let tags: Box<dyn Query> = Box::new(FastFieldTermSetQuery::new(tags));
+        let word = TermQuery::new(Term::from_field_text(text, "a"), IndexRecordOption::Basic);
+        let query = BooleanQuery::intersection(vec![
+            Box::new(ConstScoreQuery::new(range, 1.0)),
+            Box::new(BoostQuery::new(tags, 2.0)),
+            Box::new(BooleanQuery::union(vec![
+                Box::new(ExistsQuery::new("stock".to_string(), false)),
+                Box::new(word),
+            ])),
+        ]);
+        let weight = query.weight(EnableScoring::disabled_from_searcher(&searcher))?;
+        let mut names = Vec::new();
+        weight.fast_field_names(searcher.schema(), &mut |name| names.push(name.to_string()));
+        assert_eq!(names, ["price", "tag", "stock"]);
+        Ok(())
+    }
 
     fn aux_test_helper() -> crate::Result<(Index, Field)> {
         let mut schema_builder = Schema::builder();

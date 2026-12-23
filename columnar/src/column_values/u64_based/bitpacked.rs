@@ -107,6 +107,21 @@ impl<const NUM_BITS: u8> ColumnValues for BitpackedReader<NUM_BITS> {
         self.stats.min_value + self.stats.gcd.get() * self.unpack_val(doc)
     }
 
+    fn prefetch(&self, indexes: &[u32]) -> bool {
+        let unpacker = self.unpacker();
+        let mut blocks: Vec<usize> = indexes.iter().map(|&idx| unpacker.block_num(idx)).collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        let mut started = false;
+        for block in blocks {
+            // A column of one value has no blocks, and a loaded block is not read again.
+            if self.blocks.get(block).is_some_and(|b| b.get().is_none()) {
+                started |= self.data.prefetch(unpacker.block(block, self.data.len()));
+            }
+        }
+        started
+    }
+
     fn get_range(&self, start: u64, output: &mut [u64]) {
         debug_assert!(start <= u64::from(self.stats.num_rows));
         debug_assert!(output.len() as u64 <= u64::from(self.stats.num_rows) - start);
@@ -288,13 +303,18 @@ pub(super) fn load<T: MonotonicallyMappableToU64>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use common::file_slice::FileHandle;
+
     use super::*;
     use crate::column_values::monotonic_mapping::{
         StrictlyMonotonicMappingInverter, StrictlyMonotonicMappingToInternal,
     };
     use crate::column_values::u64_based::tests::create_and_validate;
     use crate::column_values::{
-        CodecType, monotonic_map_column, serialize_u64_based_column_values,
+        CodecType, load_u64_based_column_values, monotonic_map_column,
+        serialize_u64_based_column_values,
     };
 
     #[test]
@@ -322,6 +342,60 @@ mod tests {
             );
         }
         assert_eq!(reader.get_val(99_999), values[99_999]);
+    }
+
+    /// A file that logs its reads and hints.
+    #[derive(Debug, Default)]
+    struct LoggedFile {
+        bytes: Vec<u8>,
+        reads: Mutex<Vec<Range<usize>>>,
+        hints: Mutex<Vec<Range<usize>>>,
+    }
+
+    impl HasLen for LoggedFile {
+        fn len(&self) -> usize {
+            self.bytes.len()
+        }
+    }
+
+    impl FileHandle for LoggedFile {
+        fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+            self.reads.lock().unwrap().push(range.clone());
+            Ok(OwnedBytes::new(self.bytes[range].to_vec()))
+        }
+
+        fn prefetch(&self, range: Range<usize>) -> bool {
+            self.hints.lock().unwrap().push(range);
+            true
+        }
+    }
+
+    #[test]
+    fn prefetch_hints_each_block_once() {
+        let vals: Vec<u64> = (0..100_000u64).map(|i| i * 7919 % 1000).collect();
+        let mut bytes = Vec::new();
+        serialize_u64_based_column_values(&&vals[..], &[CodecType::Bitpacked], &mut bytes).unwrap();
+        let file = Arc::new(LoggedFile {
+            bytes,
+            ..Default::default()
+        });
+        let column = load_u64_based_column_values::<u64>(FileSlice::new(file.clone())).unwrap();
+        file.reads.lock().unwrap().clear();
+        let rows = [3, 9, 60_000, 99_999];
+        column.prefetch(&rows);
+        let hints = std::mem::take(&mut *file.hints.lock().unwrap());
+        assert_eq!(hints.len(), 3, "{hints:?}");
+        let mut cache = ColumnValueCache::default();
+        for row in rows {
+            assert_eq!(
+                column.get_val_with_cache(row, &mut cache),
+                vals[row as usize]
+            );
+        }
+        assert_eq!(*file.reads.lock().unwrap(), hints);
+        column.get_val(3);
+        column.prefetch(&rows);
+        assert_eq!(*file.hints.lock().unwrap(), hints[1..]);
     }
 
     #[test]

@@ -562,6 +562,14 @@ impl<TDocSet: DocSet, TOtherDocSet: DocSet> DocSet for Intersection<TDocSet, TOt
         SeekDangerResult::Found
     }
 
+    fn prefetch(&self, docs: &[DocId]) -> bool {
+        let mut started = self.left.prefetch(docs) | self.right.prefetch(docs);
+        for docset in &self.others {
+            started |= docset.prefetch(docs);
+        }
+        started
+    }
+
     fn seek_danger_batch(&mut self, docs: &[DocId], mask: &mut [TinySet]) -> DocId {
         if docs.is_empty() {
             return 0;
@@ -1030,6 +1038,14 @@ impl DocSet for BatchFilteredScorer {
         self.positioned = true;
         self.next_inner_seek = self.next_inner_seek.max(target.saturating_add(1));
         SeekDangerResult::Found
+    }
+
+    fn prefetch(&self, docs: &[DocId]) -> bool {
+        let mut started = self.inner.prefetch(docs);
+        for filter in &self.batch_filters {
+            started |= filter.prefetch(docs);
+        }
+        started
     }
 
     fn seek_danger_batch(&mut self, docs: &[DocId], mask: &mut [TinySet]) -> DocId {

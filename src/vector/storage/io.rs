@@ -298,6 +298,14 @@ pub(crate) mod test_support {
     struct ColdPages {
         pages: HashMap<(PathBuf, usize), Page>,
         waits: usize,
+        /// Whether the thread runs a step in [`ColdDirectory::passes`], whose reads fail where
+        /// they would wait, and whether one failed.
+        in_passes: bool,
+        failed: bool,
+        /// Hints given for each file.
+        hints: HashMap<PathBuf, usize>,
+        /// Pages read outside such a step before anything asked for them.
+        unhinted: usize,
     }
 
     impl ColdPages {
@@ -339,6 +347,51 @@ pub(crate) mod test_support {
         pub(crate) fn waits() -> usize {
             COLD.with_borrow(|cold| cold.waits)
         }
+
+        /// How many pages were read before anything asked for them since the last eviction.
+        pub(crate) fn unhinted() -> usize {
+            COLD.with_borrow(|cold| cold.unhinted)
+        }
+
+        /// How many pages of the files whose names end in `ext` were asked for since then.
+        pub(crate) fn asked(ext: &str) -> usize {
+            COLD.with_borrow(|cold| {
+                let files = cold.pages.keys().map(|(path, _)| path.to_string_lossy());
+                files.filter(|path| path.ends_with(ext)).count()
+            })
+        }
+
+        /// How many hints the files whose names end in `ext` took since then.
+        pub(crate) fn hints(ext: &str) -> usize {
+            COLD.with_borrow(|cold| {
+                let files = cold.hints.iter();
+                let files = files.filter(|(path, _)| path.to_string_lossy().ends_with(ext));
+                files.map(|(_, hints)| hints).sum()
+            })
+        }
+
+        /// Runs `step` until none of its reads fails, waiting once between two runs. A step inside
+        /// another's is part of it.
+        pub(crate) fn passes(step: &mut dyn FnMut()) {
+            if COLD.with_borrow(|cold| cold.in_passes) {
+                return step();
+            }
+            for run in 0.. {
+                assert!(run < 32, "the step never ends");
+                COLD.with_borrow_mut(|cold| (cold.in_passes, cold.failed) = (true, false));
+                step();
+                let failed = COLD.with_borrow_mut(|cold| {
+                    cold.in_passes = false;
+                    if cold.failed {
+                        cold.wait();
+                    }
+                    cold.failed
+                });
+                if !failed {
+                    return;
+                }
+            }
+        }
     }
 
     #[derive(Debug)]
@@ -362,21 +415,34 @@ pub(crate) mod test_support {
 
     impl FileHandle for ColdFile {
         fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
-            COLD.with_borrow_mut(|cold| {
-                let mut waits = false;
+            let fails = COLD.with_borrow_mut(|cold| {
+                let (mut waits, mut unhinted) = (false, 0);
                 for page in self.pages(range.clone()) {
                     waits |= cold.pages.get(&page) != Some(&Page::InMemory);
-                    cold.pages.entry(page).or_insert(Page::Asked);
+                    cold.pages.entry(page).or_insert_with(|| {
+                        unhinted += 1;
+                        Page::Asked
+                    });
                 }
+                if waits && cold.in_passes {
+                    cold.failed = true;
+                    return true;
+                }
+                cold.unhinted += unhinted;
                 if waits {
                     cold.wait();
                 }
+                false
             });
+            if fails {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             self.inner.read_bytes(range)
         }
 
         fn prefetch(&self, range: Range<usize>) -> bool {
             COLD.with_borrow_mut(|cold| {
+                *cold.hints.entry(self.path.clone()).or_default() += 1;
                 let mut started = false;
                 for page in self.pages(range) {
                     cold.pages.entry(page).or_insert_with(|| {

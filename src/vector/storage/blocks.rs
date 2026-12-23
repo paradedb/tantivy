@@ -247,6 +247,10 @@ impl BlockOffsets {
         }
         Ok((start as usize..end as usize, count as usize))
     }
+    /// Hints the read of `block`'s entry. Returns whether storage started any I/O.
+    fn prefetch(&self, block: usize) -> bool {
+        block < self.num_blocks && self.offsets_slice.prefetch(block * 16..block * 16 + 24)
+    }
     pub(crate) fn num_rows_in(&self, block: usize) -> crate::Result<usize> {
         Ok(self.read(block)?.1)
     }
@@ -370,6 +374,11 @@ impl Blocks {
     }
     pub(crate) fn num_rows(&self) -> usize {
         self.offsets.num_rows()
+    }
+
+    /// Hints the lookup that [`Self::block`] makes for block `b`.
+    pub(crate) fn prefetch_lookup(&self, b: usize) -> bool {
+        self.offsets.prefetch(b)
     }
 
     pub(crate) fn block(&self, b: usize) -> crate::Result<Block<'_>> {

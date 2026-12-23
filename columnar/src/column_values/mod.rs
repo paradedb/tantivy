@@ -76,8 +76,11 @@ pub trait ColumnValues<T: PartialOrd = u64>: Send + Sync + DowncastSync {
     }
 
     /// Hints the reads that fetching the values at `indexes` would make, for a codec that reads its
-    /// blocks from storage one by one. The other codecs hint nothing.
-    fn prefetch(&self, _indexes: &[u32]) {}
+    /// blocks from storage one by one. The other codecs hint nothing. Returns whether
+    /// storage started any I/O.
+    fn prefetch(&self, _indexes: &[u32]) -> bool {
+        false
+    }
 
     /// Allows to push down multiple fetch calls, to avoid dynamic dispatch overhead.
     ///
@@ -236,7 +239,7 @@ impl<T: Copy + PartialOrd + Debug + 'static> ColumnValues<T> for Arc<dyn ColumnV
         self.as_ref().get_pair(idx)
     }
 
-    fn prefetch(&self, indexes: &[u32]) {
+    fn prefetch(&self, indexes: &[u32]) -> bool {
         self.as_ref().prefetch(indexes)
     }
 

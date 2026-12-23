@@ -64,6 +64,48 @@ pub struct ProbeParams {
 pub struct Prefetch {
     /// The most clusters hinted ahead of the one being read; zero hints nothing.
     pub clusters: usize,
+    /// Runs a step once. The backend may hold the hints the step gives, to send neighbouring
+    /// ranges as one request; it sends them before it returns, and before a read made within the
+    /// step that has to wait for storage.
+    pub batch: StepRunner,
+    /// Runs a step whose reads follow from one another, over many segments. The backend may hint
+    /// a read in the step that would wait for storage and fail it instead; it then runs the step
+    /// again until no read fails so. The step then waits as often as its longest chain of reads
+    /// is long, however many segments it covers.
+    pub passes: StepRunner,
+}
+
+/// How a backend runs a step that hints: [`Prefetch::batch`] and [`Prefetch::passes`] say what it
+/// may do with the step. The default runs it once and sends each hint as it comes.
+#[derive(Clone, Copy)]
+pub struct StepRunner(fn(&mut dyn FnMut()));
+
+impl StepRunner {
+    pub fn new(run: fn(&mut dyn FnMut())) -> Self {
+        Self(run)
+    }
+
+    pub(crate) fn run(self, mut step: impl FnMut()) {
+        (self.0)(&mut step)
+    }
+}
+
+impl Default for StepRunner {
+    fn default() -> Self {
+        Self(|step| step())
+    }
+}
+
+impl PartialEq for StepRunner {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
+}
+
+impl std::fmt::Debug for StepRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StepRunner(..)")
+    }
 }
 
 impl Prefetch {
@@ -74,7 +116,12 @@ impl Prefetch {
 
     /// A look-ahead of up to `clusters` items.
     pub(crate) fn look_ahead(self) -> LookAhead {
-        LookAhead::new(self.clusters)
+        LookAhead::new(self.clusters).with_batch(self.batch)
+    }
+
+    /// The look-ahead of routing, which hints each of its steps as a whole.
+    pub(crate) fn router_look_ahead(self) -> LookAhead {
+        self.look_ahead().with_whole_steps()
     }
 }
 

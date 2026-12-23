@@ -19,7 +19,7 @@ use crate::query::{
     AllScorer, CandidateHint, ConstScorer, EmptyScorer, EnableScoring, Explanation, Query, Scorer,
     UnpositionedScorer, Weight,
 };
-use crate::schema::{Type, ValueBytes};
+use crate::schema::{Schema, Type, ValueBytes};
 use crate::{DocId, DocSet, Order, Result, Score, TantivyError, Term};
 
 #[derive(Clone, Debug)]
@@ -298,6 +298,12 @@ impl FastFieldRangeWeight {
 impl Weight for FastFieldRangeWeight {
     fn uses_fast_fields(&self) -> bool {
         true
+    }
+
+    fn fast_field_names(&self, schema: &Schema, visit: &mut dyn FnMut(&str)) {
+        if let Some(term) = self.bounds.get_inner() {
+            visit(&term.get_full_path(schema));
+        }
     }
 
     fn scorer_for_candidates_unpositioned(

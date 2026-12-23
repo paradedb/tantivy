@@ -5,6 +5,7 @@ use super::Scorer;
 use crate::docset::{SeekDangerResult, COLLECT_BLOCK_BUFFER_LEN};
 use crate::index::SegmentReader;
 use crate::query::Explanation;
+use crate::schema::Schema;
 use crate::{DocId, DocSet, Score, TERMINATED};
 
 /// Iterates through all of the documents and scores matched by the DocSet
@@ -109,6 +110,12 @@ pub trait Weight: Send + Sync + 'static {
     fn uses_fast_fields(&self) -> bool {
         false
     }
+
+    /// Passes the name of each fast field its scorers open to `visit`, for a caller that opens
+    /// them ahead for many segments at once. Naming too few or too many costs time, never results:
+    /// a JSON path is named without the type its scorers read, and an exists filter names a JSON
+    /// field without its paths. Default: names none.
+    fn fast_field_names(&self, _schema: &Schema, _visit: &mut dyn FnMut(&str)) {}
 
     /// Returns the scorer for the given segment.
     ///

@@ -22,6 +22,7 @@ use crate::query::{
     ExcludedDocSet, ExclusionSet, Explanation, Occur, RequiredOptionalScorer, Scorer,
     UnpositionedScorer, Weight,
 };
+use crate::schema::Schema;
 use crate::{DocId, Score, TERMINATED};
 
 fn intersect_scorers(
@@ -1214,6 +1215,12 @@ impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombin
         self.per_occur_weights
             .iter()
             .any(|(_, weight)| weight.uses_fast_fields())
+    }
+
+    fn fast_field_names(&self, schema: &Schema, visit: &mut dyn FnMut(&str)) {
+        for (_, weight) in self.per_occur_weights.iter() {
+            weight.fast_field_names(schema, visit);
+        }
     }
 
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
