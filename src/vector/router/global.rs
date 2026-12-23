@@ -78,7 +78,7 @@ impl GlobalRanking {
             },
             OutputPrecision::Exact,
             AllScored::default(),
-            params.prefetch.look_ahead(),
+            params.prefetch.router_look_ahead(),
         );
         leaves.extend(ranking.candidates.into_iter().map(|candidate| {
             (
@@ -716,8 +716,9 @@ mod tests {
         }
     }
 
-    /// Hints change neither the ranking nor its reads. Over cold storage the walk hints exactly
-    /// what it reads, each range ahead of its read, with and without the early stop.
+    /// Hints change neither the ranking nor its reads. Over cold storage every read is hinted
+    /// ahead, the walk waits a few times however long it is, and past what it reads it asks for no
+    /// more than it refines, with and without the early stop.
     #[test]
     fn hints_name_the_reads_of_every_level_and_change_nothing() -> crate::Result<()> {
         let dim = 16;
@@ -755,19 +756,33 @@ mod tests {
                 }
                 let routers: Vec<_> = routers.iter().map(Some).collect();
                 let query = VectorQuery::new(Metric::L2, Arc::new(vec![0.3; dim])).unwrap();
-                for (k, aps) in [(10, true), (10, false), (200, true), (200, false)] {
-                    let case = format!("{kind} cold {cold} k {k} aps {aps}");
+                // A partition's centroid puts a level above the stored ones.
+                let partition = [vec![0.2; dim], vec![0.4; dim]];
+                let partition = partition.each_ref().map(|centroid| Some(&centroid[..]));
+                for (k, aps, partitions) in [
+                    (10, true, &[][..]),
+                    (10, false, &[]),
+                    (200, true, &[]),
+                    (200, false, &[]),
+                    (10, true, &partition),
+                    (200, false, &partition),
+                ] {
+                    let levels = 1 + partitions.len().min(1);
+                    let case = format!("{kind} cold {cold} k {k} aps {aps} levels {levels}");
                     let rank = |clusters| {
                         accesses.lock().unwrap().clear();
                         let ranking = GlobalRanking::from(
                             &routers,
-                            &[],
+                            partitions,
                             &query,
                             RoutingParams {
                                 k,
                                 aps,
                                 rerank_factor: 2.0,
-                                prefetch: Prefetch { clusters },
+                                prefetch: Prefetch {
+                                    clusters,
+                                    ..Default::default()
+                                },
                                 ..Default::default()
                             },
                             &mut [StageTotals::default(), StageTotals::default()],
@@ -781,20 +796,33 @@ mod tests {
                     assert!(plain.iter().all(|access| !access.2), "{case}");
                     let reads: Vec<_> = traced.iter().filter(|a| !a.2).cloned().collect();
                     assert_eq!(reads, plain, "{case}");
-                    let hints: Vec<_> = traced.iter().enumerate().filter(|(_, a)| a.2).collect();
-                    assert!(!hints.is_empty(), "{case}");
-                    for (at, (file, range, _)) in &hints {
-                        let read = (*file, range.clone(), false);
+                    if !cold {
+                        let hints = traced.len() - reads.len();
+                        // Long enough for the look-ahead to rest over cached data.
+                        assert!(k < 200 || hints < reads.len(), "{case}: {hints} hints");
+                        continue;
+                    }
+                    for (at, (file, range, _)) in traced.iter().enumerate().filter(|(_, a)| !a.2) {
+                        let hint = (*file, range.clone(), true);
                         assert!(
-                            traced[at + 1..].contains(&read),
-                            "{case}: {range:?} is never read"
+                            traced[..at].contains(&hint),
+                            "{case}: {range:?} is not hinted"
                         );
                     }
-                    if cold {
-                        assert_eq!(hints.len(), reads.len(), "{case}");
-                    } else if k == 200 {
-                        // Long enough for the look-ahead to rest over cached data.
-                        assert!(hints.len() < reads.len(), "{case}");
+                    // A read right after hints is one that waits.
+                    let waits = traced.windows(2).filter(|w| w[0].2 && !w[1].2).count();
+                    let bytes = |hint: bool| -> usize {
+                        let taken = traced.iter().filter(|access| access.2 == hint);
+                        taken.map(|(_, range, _)| range.len()).sum()
+                    };
+                    if aps {
+                        let refined = 2 * k * dim * std::mem::size_of::<f32>();
+                        assert!(waits <= 8, "{case}: {waits} waits");
+                        assert!(bytes(true) <= 2 * bytes(false) + 2 * refined, "{case}");
+                    } else {
+                        // One for each level that is read, and one for the centroids it refines.
+                        assert!(waits <= 4, "{case}: {waits} waits");
+                        assert_eq!(bytes(true), bytes(false), "{case}");
                     }
                 }
             }

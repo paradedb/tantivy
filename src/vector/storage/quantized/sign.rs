@@ -136,6 +136,11 @@ impl SignVectors {
         Ok(batch)
     }
 
+    /// The bytes [`Self::read`] takes for each row: its code, its coefficient and its norm.
+    pub(crate) fn row_bytes(&self) -> usize {
+        self.dim.div_ceil(64) * 8 + 2 * std::mem::size_of::<f32>()
+    }
+
     /// Hints the ranges [`Self::read`] takes for `rows`. Returns whether storage started any I/O.
     pub(crate) fn prefetch(&self, rows: Range<usize>) -> bool {
         let SignStorage::File {

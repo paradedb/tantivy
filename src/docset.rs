@@ -570,6 +570,13 @@ pub trait DocSet: Send {
         count
     }
 
+    /// Hints the reads that testing `docs`, ascending, with [`DocSet::seek_danger`] or
+    /// [`DocSet::seek_danger_batch`] would make, for a `DocSet` that reads its values from storage
+    /// as it goes. Returns whether storage started any I/O. The others hint nothing.
+    fn prefetch(&self, _docs: &[DocId]) -> bool {
+        false
+    }
+
     /// Returns the count of documents, deleted or not.
     /// Calling this method consumes the `DocSet`.
     ///
@@ -620,6 +627,10 @@ impl DocSet for &mut dyn DocSet {
 
     fn seek_danger_batch(&mut self, docs: &[DocId], mask: &mut [TinySet]) -> DocId {
         (**self).seek_danger_batch(docs, mask)
+    }
+
+    fn prefetch(&self, docs: &[DocId]) -> bool {
+        (**self).prefetch(docs)
     }
 
     fn fill_buffer(&mut self, buffer: &mut [DocId; COLLECT_BLOCK_BUFFER_LEN]) -> usize {
@@ -682,6 +693,10 @@ impl<TDocSet: DocSet + ?Sized> DocSet for Box<TDocSet> {
     fn seek_danger_batch(&mut self, docs: &[DocId], mask: &mut [TinySet]) -> DocId {
         let unboxed: &mut TDocSet = self.borrow_mut();
         unboxed.seek_danger_batch(docs, mask)
+    }
+
+    fn prefetch(&self, docs: &[DocId]) -> bool {
+        (**self).prefetch(docs)
     }
 
     fn fill_buffer(&mut self, buffer: &mut [DocId; COLLECT_BLOCK_BUFFER_LEN]) -> usize {

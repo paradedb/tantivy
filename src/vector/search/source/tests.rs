@@ -1,28 +1,29 @@
 //! Router source tests: cluster admission and work accounting, with no scan.
 
-use std::ops::Range;
+use std::ops::{Bound, Range};
 
 use common::BitSet;
 
 use crate::collector::{Collector, TopDocs};
-use crate::query::{AllQuery, EnableScoring, Query};
+use crate::query::{AllQuery, EnableScoring, Query, RangeQuery};
 use crate::schema::{Metric, VectorDType};
 use crate::vector::diagnostics::VectorStorageFormat;
 use crate::vector::filter::{DocFilter, GatedRows, RowGate};
 use crate::vector::params::{
-    LocatedPath, Prefetch, ProbeParams, Selectivity, DEFAULT_FIXED_PROBE_COST_ROWS,
+    LocatedPath, Prefetch, ProbeParams, Selectivity, StepRunner, DEFAULT_FIXED_PROBE_COST_ROWS,
 };
 use crate::vector::search::cluster_source::ClusterSource;
 use crate::vector::search::segment::plan::ScanInput;
 use crate::vector::search::source::controller::ProbeTermination;
 use crate::vector::search::source::router::{RouterClusters, RouterReport};
 use crate::vector::storage::io::test_support::ColdDirectory;
+use crate::vector::storage::reader::{prefetch_fast_fields, prefetch_vector_index};
 use crate::vector::test_support::{
     first_segment, DocsWeight, Fixture, FixtureSpec, Lcg, SegmentRun,
 };
 use crate::vector::tests::{exhaustive_params, routed_exhaustive_params, TestVectorIndex};
 use crate::vector::{PostFilterStage, RouterKind, VectorFilterStrategy, VectorSegment};
-use crate::{DocAddress, DocId, Index, Score};
+use crate::{DocAddress, DocId, Index, Score, Term};
 
 // --- Driver ---
 
@@ -490,6 +491,15 @@ fn row_gate_bookkeeping() -> crate::Result<()> {
 
 // --- Look-ahead ---
 
+/// Hints up to `clusters` clusters ahead, over [`ColdDirectory`] in passes.
+fn prefetching(clusters: usize) -> Prefetch {
+    Prefetch {
+        clusters,
+        passes: StepRunner::new(ColdDirectory::passes),
+        ..Default::default()
+    }
+}
+
 /// A search's hits, its reads of the vector file, and its hints, each after a number of reads.
 struct Traced {
     hits: Vec<(Score, DocAddress)>,
@@ -594,7 +604,7 @@ fn hints_announce_reads_and_change_nothing() -> crate::Result<()> {
                 let params = ProbeParams {
                     max_probe: 9,
                     filter_strategy: Some(strategy),
-                    prefetch: Prefetch { clusters },
+                    prefetch: prefetching(clusters),
                     ..routed_exhaustive_params(16)
                 };
                 traced_search(&fixture, filter, &query, params, shared)
@@ -626,7 +636,7 @@ fn hints_announce_reads_and_change_nothing() -> crate::Result<()> {
                 }
             }
 
-            // The hints of the probe name a cluster's opening reads; the rest are of rows in hand.
+            // The hints of the probe name a cluster's opening reads; those of rows in hand follow.
             let mut opening_hints = Vec::new();
             let mut opened = 0;
             for (docs, band) in ranges.docs.iter().zip(&ranges.bands) {
@@ -649,8 +659,10 @@ fn hints_announce_reads_and_change_nothing() -> crate::Result<()> {
             // Every opened cluster is hinted, once.
             assert_eq!(opening_hints.len(), opened, "{case}");
             let mut later = on.hints.clone();
+            later.retain(|(_, range)| !ranges.block_offsets.contains(range));
+            let found = later.len();
             later.retain(|(_, range)| !opening_hints.contains(range));
-            assert_eq!(later.len() + opening_hints.len(), on.hints.len(), "{case}");
+            assert_eq!(later.len() + opening_hints.len(), found, "{case}");
             let exact = ranges.exact.clone().unwrap();
             let (rows, layers): (Vec<_>, Vec<_>) =
                 (later.into_iter()).partition(|(_, range)| exact.contains(&range.start));
@@ -688,7 +700,7 @@ fn located_hints_name_the_planned_reads() -> crate::Result<()> {
             let params = ProbeParams {
                 exact_plan,
                 located: LocatedPath::MaxSelectivity(Selectivity::new(1.0).unwrap()),
-                prefetch: Prefetch { clusters },
+                prefetch: prefetching(clusters),
                 ..exhaustive_params(16)
             };
             traced_search(&fixture, &fixture.filter("rare"), &query, params, shared)
@@ -711,6 +723,17 @@ fn located_hints_name_the_planned_reads() -> crate::Result<()> {
 
 // --- Storage waits ---
 
+/// A key per document in no order, so its column is stored in blocks a filter reads one by one.
+fn scattered_key(ordinal: usize) -> Option<u64> {
+    Some(ordinal as u64 * 7919 % 10_007)
+}
+
+/// Matches the documents whose [`scattered_key`] is in the upper half, by its column.
+fn upper_half(index: &Index) -> crate::Result<RangeQuery> {
+    let half = Term::from_field_u64(index.schema().get_field("group")?, 5_003);
+    Ok(RangeQuery::new(Bound::Included(half), Bound::Unbounded))
+}
+
 /// Searches every segment of `fixture` with nothing in memory. Returns the hits and how often the
 /// search waited for storage.
 fn cold_search(
@@ -723,14 +746,23 @@ fn cold_search(
     let searcher = index.reader()?.searcher();
     let filter: Box<dyn Query> = match filter {
         "" => Box::new(AllQuery),
+        "column" => Box::new(upper_half(&index)?),
         label => Box::new(fixture.filter(label)),
     };
     let mut query = vec![0.01; 64];
     query[3] = 1.0;
+    let prefetch = params.prefetch;
     let builder = TopDocs::with_limit(10)
         .order_by_similarity(fixture.field, query)
         .with_probe_params(params);
     ColdDirectory::evict();
+    if prefetch.enabled() {
+        prefetch.passes.run(|| {
+            let segments = searcher.segment_readers();
+            prefetch_vector_index(segments.iter(), fixture.field, prefetch);
+            prefetch_fast_fields(segments.iter(), &["group".to_string()]);
+        });
+    }
     let fruit = if shared {
         let segments: Vec<_> = (0..)
             .zip(searcher.segment_readers())
@@ -753,6 +785,7 @@ fn a_cold_search_waits_less_with_hints() -> crate::Result<()> {
     let fixture = FixtureSpec::clustered(Metric::L2, 64, 32, 8192)
         .schedule(&[1, 2, 4])
         .label("even", |ordinal| ordinal % 2 == 0)
+        .keys(scattered_key)
         .paged()
         .build()?;
     let post = |stage| VectorFilterStrategy::Post {
@@ -767,6 +800,8 @@ fn a_cold_search_waits_less_with_hints() -> crate::Result<()> {
         ("even", pre),
         ("even", post(PostFilterStage::BeforeQuantizedScoring)),
         ("even", post(PostFilterStage::AfterQuantizedScoring)),
+        ("column", post(PostFilterStage::BeforeQuantizedScoring)),
+        ("column", post(PostFilterStage::AfterQuantizedScoring)),
     ] {
         for shared in [false, true] {
             let case = format!("{filter:?} {strategy:?} shared {shared}");
@@ -780,13 +815,50 @@ fn a_cold_search_waits_less_with_hints() -> crate::Result<()> {
                 cold_search(&fixture, filter, params, shared)
             };
             let (hits, waits) = search(Prefetch::default())?;
-            let (hinted_hits, hinted_waits) = search(Prefetch { clusters: 16 })?;
+            let (hinted_hits, hinted_waits) = search(prefetching(16))?;
             assert_eq!(hinted_hits, hits, "{case}");
             assert!(
-                hinted_waits * 2 <= waits,
+                hinted_waits * 3 <= waits,
                 "{case}: {hinted_waits} of {waits}"
             );
         }
     }
+    Ok(())
+}
+
+/// A filter over many documents costs a few hints while its column is in memory; over a cold
+/// column every document it checks is hinted.
+#[test]
+fn filter_hints_rest_over_a_column_in_memory() -> crate::Result<()> {
+    let fixture = FixtureSpec::clustered(Metric::L2, 8, 8, 32_768)
+        .keys(scattered_key)
+        .paged()
+        .build()?;
+    let index = Index::open(ColdDirectory::new(fixture.directory.clone().unwrap()))?;
+    let searcher = index.reader()?.searcher();
+    let filter = upper_half(&index)?;
+    // Each search has its own pruning threshold.
+    let search = || {
+        let strategy = VectorFilterStrategy::Post {
+            stage: PostFilterStage::BeforeQuantizedScoring,
+            estimated_selectivity: 0.5,
+        };
+        let collector = TopDocs::with_limit(100)
+            .order_by_similarity(fixture.field, vec![0.1; 8])
+            .with_probe_params(ProbeParams {
+                filter_strategy: Some(strategy),
+                prefetch: prefetching(4),
+                ..routed_exhaustive_params(8)
+            })
+            .build_for_searcher(&searcher, &filter)?;
+        crate::Result::Ok(searcher.search(&filter, &collector)?.results)
+    };
+    ColdDirectory::evict();
+    let cold_hits = search()?;
+    let cold = ColdDirectory::hints(".fast");
+    let warm_hits = search()?;
+    let warm = ColdDirectory::hints(".fast") - cold;
+    assert_eq!(warm_hits, cold_hits);
+    assert!(warm > 0 && warm * 8 < cold, "{warm} of {cold}");
     Ok(())
 }

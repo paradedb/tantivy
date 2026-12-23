@@ -864,6 +864,8 @@ where
     reader: &'a VectorIndexReader,
     /// Hints each pass's reads ahead of it; a global search swaps in the one its segments share.
     ahead: LookAhead,
+    /// Hints the late filter's checks.
+    filter_ahead: LookAhead,
 }
 
 impl<'a, T, K, C, G> SegmentScan<'a, T, K, C, G>
@@ -909,6 +911,7 @@ where
             late_filter: None,
             reader,
             ahead: config.prefetch.look_ahead(),
+            filter_ahead: config.prefetch.look_ahead(),
             exact: ExactScorer::new(
                 reader,
                 query.query,
@@ -1390,7 +1393,7 @@ where
                 if indexed.is_empty() {
                     break;
                 }
-                strategy.filter_shortlist(weight, reader, &mut indexed)?;
+                strategy.filter_shortlist(weight, reader, &mut indexed, &mut self.filter_ahead)?;
                 self.report.exact_rows += self.exact.score_candidates(
                     &indexed,
                     &mut self.scratch,

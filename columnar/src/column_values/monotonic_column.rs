@@ -75,7 +75,7 @@ where
         )
     }
 
-    fn prefetch(&self, indexes: &[u32]) {
+    fn prefetch(&self, indexes: &[u32]) -> bool {
         self.from_column.prefetch(indexes)
     }
 

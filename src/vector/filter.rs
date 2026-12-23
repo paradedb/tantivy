@@ -14,6 +14,7 @@ use crate::query::{
 };
 use crate::schema::Field;
 use crate::vector::params::Prefetch;
+use crate::vector::storage::look_ahead::LookAhead;
 use crate::vector::storage::reader::VectorIndexReader;
 use crate::vector::telemetry::enter_vector_stage;
 use crate::vector::{BlockAddress, Candidate, VectorSegment, VectorStage};
@@ -189,8 +190,8 @@ impl VectorFilterStrategy {
         }
     }
 
-    /// Resolves Post before quantized scoring from routed candidates, hinting their DocIds
-    /// ahead; other stages keep their filter.
+    /// Resolves Post before quantized scoring from routed candidates; other stages keep their
+    /// filter.
     pub(crate) fn filter_routed_clusters(
         self,
         weight: &dyn Weight,
@@ -199,21 +200,20 @@ impl VectorFilterStrategy {
         candidates: impl Iterator<Item = Candidate>,
         prefetch: Prefetch,
     ) -> Result<Option<DocFilter>> {
-        match self {
-            Self::Pre { .. }
-            | Self::Post {
-                stage: PostFilterStage::AfterQuantizedScoring,
-                ..
-            } => Ok(None),
-            Self::Post {
-                stage: PostFilterStage::BeforeQuantizedScoring,
-                ..
-            } => {
-                let _filter = enter_vector_stage(VectorStage::NonVectorSearch);
-                Self::filter_post_clusters(vectors, weight, segment, candidates.collect(), prefetch)
-                    .map(Some)
-            }
+        if !self.filters_routed_clusters() {
+            return Ok(None);
         }
+        let _filter = enter_vector_stage(VectorStage::NonVectorSearch);
+        let candidates: Vec<_> = candidates.collect();
+        let mut docs = RoutedDocs::read(
+            vectors,
+            segment.max_doc(),
+            &candidates,
+            prefetch.look_ahead(),
+        )?;
+        docs.open_filter(weight, segment)?;
+        docs.prefetch_filter(&mut prefetch.look_ahead());
+        Ok(Some(docs.matches()))
     }
 
     /// Sizes a shortlist batch to leave enough expected matches for `top_k`, with headroom.
@@ -236,6 +236,7 @@ impl VectorFilterStrategy {
         weight: &dyn Weight,
         segment: &SegmentReader,
         candidates: &mut Vec<(DocId, BlockAddress)>,
+        ahead: &mut LookAhead,
     ) -> Result<()> {
         if !matches!(
             self,
@@ -246,45 +247,9 @@ impl VectorFilterStrategy {
         ) {
             return Ok(());
         }
-        candidates.sort_unstable_by_key(|&(doc, _)| doc);
-        if candidates.is_empty() {
-            return Ok(());
-        }
-        let mut scorer = weight.scorer_for_candidates_unpositioned(
-            segment,
-            1.0,
-            CandidateHint::Estimated(candidates.len() as u32),
-        )?;
-        let lower_bound = scorer.lower_bound();
-        if lower_bound == TERMINATED {
-            candidates.clear();
-            return Ok(());
-        }
-        let mut unique_docs: Vec<DocId> = Vec::with_capacity(candidates.len());
-        for &(doc, _) in candidates.iter() {
-            if doc >= lower_bound && unique_docs.last().copied() != Some(doc) {
-                unique_docs.push(doc);
-            }
-        }
-        if unique_docs.is_empty() {
-            candidates.clear();
-            return Ok(());
-        }
-        let words = unique_docs.len().div_ceil(64);
-        let mut mask = vec![TinySet::EMPTY; words];
-        fill_all_candidates_mask(unique_docs.len(), &mut mask);
-        scorer.seek_danger_batch(&unique_docs, &mut mask);
-        let mut uniq_idx = 0usize;
-        candidates.retain(|&(doc, _)| {
-            if doc < lower_bound {
-                return false;
-            }
-            while unique_docs[uniq_idx] < doc {
-                uniq_idx += 1;
-            }
-            debug_assert_eq!(unique_docs[uniq_idx], doc);
-            mask[uniq_idx / 64].contains((uniq_idx % 64) as u32)
-        });
+        let filter = ShortlistFilter::open(weight, segment, candidates)?;
+        filter.prefetch(ahead);
+        filter.retain_matches(candidates);
         Ok(())
     }
 
@@ -389,105 +354,250 @@ impl VectorFilterStrategy {
             None => FilterMatches::Located(sparse),
         })
     }
+}
 
-    fn filter_post_clusters(
-        vectors: &VectorIndexReader,
+/// Documents whose reads are hinted together. Policy constant: hinting a scattered document looks
+/// up a column block or two, so a check of cached data costs tens of microseconds, and what a
+/// look-ahead leaves out stays a few thousand documents.
+const DOCS_PER_HINT: usize = 64;
+
+/// Hints the reads of checking `scorer` over `docs`, which are ascending.
+fn prefetch_check(scorer: &UnpositionedScorer, docs: &[DocId], ahead: &mut LookAhead) {
+    ahead.hint_all(docs.len().div_ceil(DOCS_PER_HINT), |group| {
+        let first = group * DOCS_PER_HINT;
+        scorer.prefetch(&docs[first..docs.len().min(first + DOCS_PER_HINT)])
+    });
+}
+
+/// The filter opened over a shortlist's documents, before it is checked.
+pub(crate) struct ShortlistFilter {
+    /// The shortlist's distinct documents the filter may match, ascending.
+    docs: Vec<DocId>,
+    /// `None` over an empty shortlist.
+    scorer: Option<UnpositionedScorer>,
+}
+
+impl ShortlistFilter {
+    /// Opens the filter for the documents of `candidates`, which it sorts by document.
+    pub(crate) fn open(
         weight: &dyn Weight,
         segment: &SegmentReader,
-        candidates: Vec<Candidate>,
-        prefetch: Prefetch,
-    ) -> Result<DocFilter> {
-        let mut docs = BitSet::with_max_value(0);
-        if !candidates.is_empty() {
-            docs = BitSet::with_max_value(segment.max_doc());
-            let mut scratch = Vec::new();
-            let mut ahead = prefetch.look_ahead();
-            let mut hinted = 0;
-            for (position, candidate) in candidates.iter().enumerate() {
-                ahead.advance(
-                    &mut hinted,
-                    position,
-                    candidates.len(),
-                    usize::MAX,
-                    |next| vectors.prefetch_cluster(candidates[next].node as usize, true, false),
-                );
-                vectors.read_doc_ids(candidate.node as usize, &mut scratch)?;
-                for &doc in &scratch {
-                    docs.insert(doc);
+        candidates: &mut [(DocId, BlockAddress)],
+    ) -> Result<Self> {
+        candidates.sort_unstable_by_key(|&(doc, _)| doc);
+        if candidates.is_empty() {
+            return Ok(Self {
+                docs: Vec::new(),
+                scorer: None,
+            });
+        }
+        let scorer = weight.scorer_for_candidates_unpositioned(
+            segment,
+            1.0,
+            CandidateHint::Estimated(candidates.len() as u32),
+        )?;
+        let lower_bound = scorer.lower_bound();
+        let mut docs: Vec<DocId> = Vec::new();
+        if lower_bound != TERMINATED {
+            docs.reserve(candidates.len());
+            for &(doc, _) in candidates.iter() {
+                if doc >= lower_bound && docs.last().copied() != Some(doc) {
+                    docs.push(doc);
                 }
-            }
-            drop(scratch);
-            let candidate_count = docs.len();
-            let mut scorer = weight.scorer_for_candidates_unpositioned(
-                segment,
-                1.0,
-                CandidateHint::Estimated(candidate_count as u32),
-            )?;
-            let mut lower_bound = scorer.lower_bound();
-            if lower_bound == TERMINATED {
-                docs = BitSet::with_max_value(segment.max_doc());
-                return Ok(DocFilter::Docs(Arc::new(docs)));
-            }
-            const POST_CLUSTER_BATCH_SIZE: usize = 512;
-            let mut batch: Vec<DocId> = Vec::with_capacity(POST_CLUSTER_BATCH_SIZE);
-            let mut mask = [TinySet::EMPTY; POST_CLUSTER_BATCH_SIZE / 64];
-            let flush_batch = |batch: &mut Vec<DocId>,
-                               mask: &mut [TinySet],
-                               scorer: &mut UnpositionedScorer,
-                               docs: &mut BitSet,
-                               lower_bound: &mut DocId| {
-                let words = batch.len().div_ceil(64);
-                fill_all_candidates_mask(batch.len(), &mut mask[..words]);
-                let next_bound = scorer.seek_danger_batch(batch, &mut mask[..words]);
-                for (i, &d) in batch.iter().enumerate() {
-                    if !mask[i / 64].contains((i % 64) as u32) {
-                        docs.remove(d);
-                    }
-                }
-                batch.clear();
-                *lower_bound = (*lower_bound).max(next_bound);
-            };
-            let mut bucket = docs.first_non_empty_bucket(0);
-            while let Some(current_bucket) = bucket {
-                let bucket_start = current_bucket * u64::BITS;
-                let bucket_end = bucket_start + u64::BITS;
-                if bucket_end <= lower_bound {
-                    for bit in docs.tinyset(current_bucket) {
-                        docs.remove(bucket_start + bit);
-                    }
-                    bucket = docs.first_non_empty_bucket(current_bucket + 1);
-                    continue;
-                }
-                for bit in docs.tinyset(current_bucket) {
-                    let doc = bucket_start + bit;
-                    if doc < lower_bound {
-                        docs.remove(doc);
-                        continue;
-                    }
-                    batch.push(doc);
-                    if batch.len() == POST_CLUSTER_BATCH_SIZE {
-                        flush_batch(
-                            &mut batch,
-                            &mut mask,
-                            &mut scorer,
-                            &mut docs,
-                            &mut lower_bound,
-                        );
-                    }
-                }
-                bucket = docs.first_non_empty_bucket(current_bucket + 1);
-            }
-            if !batch.is_empty() {
-                flush_batch(
-                    &mut batch,
-                    &mut mask,
-                    &mut scorer,
-                    &mut docs,
-                    &mut lower_bound,
-                );
             }
         }
-        Ok(DocFilter::Docs(Arc::new(docs)))
+        Ok(Self {
+            docs,
+            scorer: Some(scorer),
+        })
+    }
+
+    /// Hints the reads of the check.
+    pub(crate) fn prefetch(&self, ahead: &mut LookAhead) {
+        if let Some(scorer) = &self.scorer {
+            prefetch_check(scorer, &self.docs, ahead);
+        }
+    }
+
+    /// Checks the documents and retains the candidates that match. `candidates` are those the
+    /// filter was opened with.
+    pub(crate) fn retain_matches(mut self, candidates: &mut Vec<(DocId, BlockAddress)>) {
+        let (Some(&first), Some(scorer)) = (self.docs.first(), &mut self.scorer) else {
+            candidates.clear();
+            return;
+        };
+        let mut mask = vec![TinySet::EMPTY; self.docs.len().div_ceil(64)];
+        fill_all_candidates_mask(self.docs.len(), &mut mask);
+        scorer.seek_danger_batch(&self.docs, &mut mask);
+        let mut at = 0usize;
+        candidates.retain(|&(doc, _)| {
+            if doc < first {
+                return false;
+            }
+            while self.docs[at] < doc {
+                at += 1;
+            }
+            debug_assert_eq!(self.docs[at], doc);
+            mask[at / 64].contains((at % 64) as u32)
+        });
+    }
+}
+
+/// The documents of some of a segment's routed clusters, which the filter is checked against before
+/// their rows are scored.
+pub(crate) struct RoutedDocs {
+    docs: BitSet,
+    /// The opened filter; `None` before [`Self::open_filter`] and when it matches nothing.
+    scorer: Option<UnpositionedScorer>,
+}
+
+impl RoutedDocs {
+    /// Reads the DocIds of `candidates`, hinting them `ahead` of the one being read. A segment
+    /// without candidates has no documents.
+    pub(crate) fn read(
+        vectors: &VectorIndexReader,
+        max_doc: DocId,
+        candidates: &[Candidate],
+        mut ahead: LookAhead,
+    ) -> Result<Self> {
+        let mut docs = BitSet::with_max_value(if candidates.is_empty() { 0 } else { max_doc });
+        let mut scratch = Vec::new();
+        let mut hinted = 0;
+        for (position, candidate) in candidates.iter().enumerate() {
+            ahead.advance(
+                &mut hinted,
+                position,
+                candidates.len(),
+                usize::MAX,
+                |next| vectors.prefetch_cluster(candidates[next].node as usize, true, false),
+            );
+            vectors.read_doc_ids(candidate.node as usize, &mut scratch)?;
+            for &doc in &scratch {
+                docs.insert(doc);
+            }
+        }
+        Ok(Self { docs, scorer: None })
+    }
+
+    /// Opens the filter over the documents.
+    pub(crate) fn open_filter(
+        &mut self,
+        weight: &dyn Weight,
+        segment: &SegmentReader,
+    ) -> Result<()> {
+        if self.docs.max_value() == 0 {
+            return Ok(());
+        }
+        let scorer = weight.scorer_for_candidates_unpositioned(
+            segment,
+            1.0,
+            CandidateHint::Estimated(self.docs.len() as u32),
+        )?;
+        if scorer.lower_bound() == TERMINATED {
+            self.docs = BitSet::with_max_value(segment.max_doc());
+        } else {
+            self.scorer = Some(scorer);
+        }
+        Ok(())
+    }
+
+    /// Hints the reads of the check.
+    pub(crate) fn prefetch_filter(&self, ahead: &mut LookAhead) {
+        let Some(scorer) = self.scorer.as_ref().filter(|_| ahead.enabled()) else {
+            return;
+        };
+        // Ranges of 64-document words that hold at least a group's documents each: few documents of
+        // a segment may be left, and listing them all costs more than checking where they are.
+        let words = self.docs.max_value().div_ceil(64);
+        let mut groups = Vec::new();
+        let (mut first, mut held) = (0, 0);
+        for word in 0..words {
+            held += self.docs.tinyset(word).len() as usize;
+            if held >= DOCS_PER_HINT {
+                groups.push(first..word + 1);
+                (first, held) = (word + 1, 0);
+            }
+        }
+        if held > 0 {
+            groups.push(first..words);
+        }
+        let mut docs: Vec<DocId> = Vec::with_capacity(2 * DOCS_PER_HINT);
+        ahead.hint_all(groups.len(), |group| {
+            docs.clear();
+            for word in groups[group].clone() {
+                let bits = self.docs.tinyset(word).into_iter();
+                docs.extend(bits.map(|bit| word * 64 + bit));
+            }
+            scorer.prefetch(&docs)
+        });
+    }
+
+    /// Checks the documents and returns those that match.
+    pub(crate) fn matches(self) -> DocFilter {
+        const POST_CLUSTER_BATCH_SIZE: usize = 512;
+        let Self { mut docs, scorer } = self;
+        let Some(mut scorer) = scorer else {
+            return DocFilter::Docs(Arc::new(docs));
+        };
+        let mut lower_bound = scorer.lower_bound();
+        let mut batch: Vec<DocId> = Vec::with_capacity(POST_CLUSTER_BATCH_SIZE);
+        let mut mask = [TinySet::EMPTY; POST_CLUSTER_BATCH_SIZE / 64];
+        let flush_batch = |batch: &mut Vec<DocId>,
+                           mask: &mut [TinySet],
+                           scorer: &mut UnpositionedScorer,
+                           docs: &mut BitSet,
+                           lower_bound: &mut DocId| {
+            let words = batch.len().div_ceil(64);
+            fill_all_candidates_mask(batch.len(), &mut mask[..words]);
+            let next_bound = scorer.seek_danger_batch(batch, &mut mask[..words]);
+            for (i, &d) in batch.iter().enumerate() {
+                if !mask[i / 64].contains((i % 64) as u32) {
+                    docs.remove(d);
+                }
+            }
+            batch.clear();
+            *lower_bound = (*lower_bound).max(next_bound);
+        };
+        let mut bucket = docs.first_non_empty_bucket(0);
+        while let Some(current_bucket) = bucket {
+            let bucket_start = current_bucket * u64::BITS;
+            let bucket_end = bucket_start + u64::BITS;
+            if bucket_end <= lower_bound {
+                for bit in docs.tinyset(current_bucket) {
+                    docs.remove(bucket_start + bit);
+                }
+                bucket = docs.first_non_empty_bucket(current_bucket + 1);
+                continue;
+            }
+            for bit in docs.tinyset(current_bucket) {
+                let doc = bucket_start + bit;
+                if doc < lower_bound {
+                    docs.remove(doc);
+                    continue;
+                }
+                batch.push(doc);
+                if batch.len() == POST_CLUSTER_BATCH_SIZE {
+                    flush_batch(
+                        &mut batch,
+                        &mut mask,
+                        &mut scorer,
+                        &mut docs,
+                        &mut lower_bound,
+                    );
+                }
+            }
+            bucket = docs.first_non_empty_bucket(current_bucket + 1);
+        }
+        if !batch.is_empty() {
+            flush_batch(
+                &mut batch,
+                &mut mask,
+                &mut scorer,
+                &mut docs,
+                &mut lower_bound,
+            );
+        }
+        DocFilter::Docs(Arc::new(docs))
     }
 }
 

@@ -18,6 +18,7 @@ use crate::error::DataCorruption;
 use crate::fastfield::AliveBitSet;
 use crate::index::SegmentComponent;
 use crate::schema::{Field, FieldType, VectorOptions};
+use crate::vector::params::Prefetch;
 use crate::vector::storage::blocks::{Block, BlockMetadata, Blocks};
 use crate::vector::storage::centroids::ClusterIndex;
 use crate::vector::storage::header::{
@@ -478,6 +479,126 @@ impl VectorFieldReader {
             .get_or_init(|| VectorIndexReader::open(self).map(Arc::new))
             .clone()
     }
+}
+
+/// The bytes hinted at each end of a segment's router. Policy constant: a stacked router keeps the
+/// topology of its levels at the start and the codes of its top level at the end; both take a few
+/// kilobytes in a segment of ten thousand clusters.
+const ROUTER_ENDS: usize = 16 << 10;
+
+/// Hints what opening `field` in each of `segments` reads past the ends of its files, for all of
+/// the segments at once, so that opening them one by one waits for storage about once. A segment
+/// that fails to open here reports its error when it is opened.
+pub fn prefetch_vector_index<'a>(
+    segments: impl Iterator<Item = &'a SegmentReader>,
+    field: Field,
+    prefetch: Prefetch,
+) {
+    if !prefetch.enabled() {
+        return;
+    }
+    let segments: Vec<_> = segments.collect();
+    prefetch.passes.run(|| {
+        for segment in &segments {
+            prefetch_ends(&opening_entries(segment, field));
+        }
+    });
+}
+
+/// Hints the bytes each entry is paired with: so many at its start, and so many at its end.
+fn prefetch_ends(entries: &[(FileSlice, usize, usize)]) {
+    for (entry, start, end) in entries {
+        let len = entry.len();
+        entry.prefetch(0..len.min(*start));
+        entry.prefetch(len.saturating_sub(*end)..len);
+    }
+}
+
+/// Bytes hinted at the end of a file. Policy constant: what
+/// names a file's parts takes a few hundred bytes there. A longer list of parts is hinted by the
+/// read that meets it.
+const FILE_END: usize = 1 << 10;
+
+/// Bytes hinted at the start of a column. Policy constant: the codec and the statistics of its
+/// values take a few dozen bytes there.
+const COLUMN_START: usize = 64;
+
+/// Bytes hinted at the end of a column of `rows` rows. The lengths of its parts are there, after
+/// what says where each block of 512 rows is: 21 bytes a block, or 1 for 24 rows. Policy constant:
+/// at most 256 KB, which covers segments of six million rows.
+fn column_end(rows: DocId) -> usize {
+    (rows as usize / 24 + 64).min(256 << 10)
+}
+
+/// Opens the fast fields named by `columns` in each of `segments`, for a step run in
+/// [`Prefetch::passes`], and hints what finding a row's value in them reads.
+pub fn prefetch_fast_fields<'a>(
+    segments: impl Iterator<Item = &'a SegmentReader>,
+    columns: &[String],
+) {
+    for segment in segments {
+        // A column that fails to open reports its error when a scan opens it.
+        let _ = open_columns(segment, columns);
+    }
+}
+
+fn open_columns(segment: &SegmentReader, columns: &[String]) -> crate::Result<()> {
+    if columns.is_empty() {
+        return Ok(());
+    }
+    let file = segment.open_read(SegmentComponent::FastFields)?;
+    file.prefetch(file.len().saturating_sub(FILE_END)..file.len());
+    let readers = segment.try_fast_fields()?;
+    for column in columns {
+        // The columns after one that is not found yet are looked up all the same.
+        let handles = readers.dynamic_column_handles(column).unwrap_or_default();
+        for handle in handles {
+            let file = handle.file_slice();
+            let end = column_end(segment.max_doc());
+            file.prefetch(0..file.len().min(COLUMN_START));
+            file.prefetch(file.len().saturating_sub(end)..file.len());
+            let _ = handle.open();
+        }
+    }
+    Ok(())
+}
+
+/// The bytes hinted at the end of a segment's cluster data.
+/// Policy constant: 128 KB. The table of where each cluster starts is there, 16 bytes a cluster, so
+/// it covers segments of eight thousand clusters.
+const CLUSTER_OFFSETS_END: usize = 128 << 10;
+
+/// The entries of a segment's vector files that opening `field` reads the ends of, with how many
+/// bytes at the start and at the end. Hints the reads that find them.
+fn opening_entries(segment: &SegmentReader, field: Field) -> Vec<(FileSlice, usize, usize)> {
+    let composite = |ext: &str| {
+        let file = segment.open_read(SegmentComponent::Custom(ext.to_string()))?;
+        // The header is read before the footer, so both are hinted before either.
+        prefetch_ends(&[(file.clone(), 64, FILE_END)]);
+        let (_, body) = match ext {
+            VEC_EXT => read_vector_header(&file)?,
+            _ => read_centroid_header(&file)?,
+        };
+        crate::Result::Ok(CompositeFile::open(&body)?)
+    };
+    let mut entries = Vec::new();
+    // A file that fails to open may only not be at hand yet, and the other one is hinted too.
+    if let Ok(vectors) = composite(VEC_EXT) {
+        let mut add = |entry: VectorEntry, start, end| {
+            let entry = vectors.open_read_with_idx(field, entry.index());
+            entries.extend(entry.map(|entry| (entry, start, end)));
+        };
+        add(VectorEntry::Data, 64, CLUSTER_OFFSETS_END);
+        add(VectorEntry::ExactRows, 64, 64);
+        add(VectorEntry::ExactIdMap, 64, 64);
+    }
+    if let Ok(centroids) = composite(CENTROIDS_EXT) {
+        let slot = |slot: CentroidSlot| centroids.open_read_with_idx(field, slot.index());
+        entries.extend(slot(CentroidSlot::Centroids).map(|entry| (entry, 8, 8)));
+        entries.extend(slot(CentroidSlot::Router).map(|entry| (entry, ROUTER_ENDS, ROUTER_ENDS)));
+    }
+    entries.retain(|(entry, ..)| !entry.is_empty());
+    entries
 }
 
 impl VectorIndexReader {
@@ -1071,6 +1192,11 @@ impl VectorIndexReader {
         Ok(())
     }
 
+    /// Hints the read that finds `cluster` in the file, which every other read of it starts with.
+    pub(crate) fn prefetch_lookup(&self, cluster: usize) -> bool {
+        self.rows_slice.prefetch_lookup(cluster)
+    }
+
     /// Hints the reads that open `cluster`: its DocIds with `doc_ids`, and layer 0's band with
     /// `layer0`, which follows them in the block; the two together are one range. Returns whether
     /// storage started any I/O. A cluster whose address does not read is not hinted: opening it
@@ -1223,8 +1349,13 @@ mod tests {
     use super::*;
     use crate::directory::CompositeWrite;
     use crate::schema::Metric;
+    use crate::vector::params::StepRunner;
     use crate::vector::search::prepared::VectorQuery;
-    use crate::vector::storage::io::test_support::{BlockTrackedBytes, TrackedReads};
+    use crate::vector::storage::io::test_support::{
+        BlockTrackedBytes, ColdDirectory, TrackedReads, PAGE_BYTES,
+    };
+    use crate::vector::test_support::FixtureSpec;
+    use crate::Index;
 
     fn tracked_id_composite(ids: Vec<u8>, reads: &Arc<Mutex<Vec<Range<usize>>>>) -> CompositeFile {
         let mut bytes = Vec::new();
@@ -1242,6 +1373,55 @@ mod tests {
         .unwrap();
         reads.lock().unwrap().clear();
         composite
+    }
+
+    /// Opening the segments and columns after a whole-step hint waits for nothing, and the step
+    /// runs as often for many segments as for one.
+    #[test]
+    fn whole_step_opening_leaves_nothing_to_wait_for() -> crate::Result<()> {
+        let mut runs = Vec::new();
+        for segments in [1, 3] {
+            let fixture = FixtureSpec::clustered(Metric::L2, 256, 16, 2048 * segments)
+                .schedule(&[1, 4])
+                .segments(segments)
+                .replicated()
+                .paged()
+                .build()?;
+            let directory = ColdDirectory::new(fixture.directory.clone().unwrap());
+            let searcher = Index::open(directory)?.reader()?.searcher();
+            let readers = searcher.segment_readers();
+            assert_eq!(readers.len(), segments);
+            let prefetch = Prefetch {
+                clusters: 4,
+                passes: StepRunner::new(ColdDirectory::passes),
+                ..Default::default()
+            };
+            let columns = ["ordinal".to_string(), "missing".to_string()];
+            ColdDirectory::evict();
+            ColdDirectory::passes(&mut || {
+                prefetch_vector_index(readers.iter(), fixture.field, prefetch);
+                prefetch_fast_fields(readers.iter(), &columns);
+            });
+            runs.push(1 + ColdDirectory::waits());
+            // The end of the cluster data, and a few pages at the ends of the other parts.
+            let most = CLUSTER_OFFSETS_END / PAGE_BYTES + 12;
+            let asked = ColdDirectory::asked(".vec");
+            assert!(
+                asked <= most * segments,
+                "{asked} pages of {segments} segments"
+            );
+            for reader in readers {
+                let vectors = reader.vector_index(fixture.field)?;
+                assert!(vectors.has_exact_rows());
+                reader.fast_fields().u64("ordinal")?;
+            }
+            assert_eq!(ColdDirectory::unhinted(), 0, "{segments} segments");
+        }
+        assert_eq!(runs[0], runs[1]);
+        // Each run but the last is a wait: the files' ends, the entries' ends with the columns'
+        // dictionary, and the columns.
+        assert!(runs[0] <= 5, "{runs:?}");
+        Ok(())
     }
 
     // Opening reads only the tag; a lookup reads exactly its eight-byte record.

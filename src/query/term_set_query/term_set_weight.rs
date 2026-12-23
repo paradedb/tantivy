@@ -49,7 +49,7 @@ use crate::query::{
     BitSetDocSet, CandidateHint, ConstScorer, EmptyScorer, Explanation, Scorer, UnpositionedScorer,
     Weight,
 };
-use crate::schema::{Field, FieldType, DATE_TIME_PRECISION_INDEXED};
+use crate::schema::{Field, FieldType, Schema, DATE_TIME_PRECISION_INDEXED};
 use crate::termdict::TermStreamer;
 use crate::{DocId, DocSet, Score, TantivyError, Term, TERMINATED};
 
@@ -1002,6 +1002,12 @@ impl TermSetWeight {
 impl Weight for TermSetWeight {
     fn uses_fast_fields(&self) -> bool {
         self.fast_substrate != FastSubstrate::None && !self.filter.is_definitely_empty()
+    }
+
+    fn fast_field_names(&self, schema: &Schema, visit: &mut dyn FnMut(&str)) {
+        if self.uses_fast_fields() {
+            visit(schema.get_field_entry(self.field).name());
+        }
     }
 
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {

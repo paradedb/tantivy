@@ -117,11 +117,9 @@ impl<T: PartialOrd + Copy + Debug + Send + Sync + 'static> Column<T> {
     }
 
     /// Hints the reads that [`Self::first_vals`] would make for `docids`. Only a full column hints:
-    /// the others look their rows up first.
-    pub fn prefetch_first_vals(&self, docids: &[DocId]) {
-        if let ColumnIndex::Full = &self.index {
-            self.values.prefetch(docids);
-        }
+    /// the others look their rows up first. Returns whether storage started any I/O.
+    pub fn prefetch_first_vals(&self, docids: &[DocId]) -> bool {
+        matches!(&self.index, ColumnIndex::Full) && self.values.prefetch(docids)
     }
 
     /// Translates a block of docids to row_ids.

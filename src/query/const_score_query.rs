@@ -6,7 +6,7 @@ use crate::docset::{SeekDangerResult, BLOCK_NUM_TINYBITSETS, COLLECT_BLOCK_BUFFE
 use crate::query::{
     CandidateHint, EnableScoring, Explanation, Query, Scorer, UnpositionedScorer, Weight,
 };
-use crate::schema::Field;
+use crate::schema::{Field, Schema};
 use crate::{DocId, DocSet, Score, SegmentReader, TantivyError, Term};
 
 /// `ConstScoreQuery` is a wrapper over a query to provide a constant score.
@@ -88,6 +88,10 @@ impl ConstWeight {
 impl Weight for ConstWeight {
     fn uses_fast_fields(&self) -> bool {
         self.weight.uses_fast_fields()
+    }
+
+    fn fast_field_names(&self, schema: &Schema, visit: &mut dyn FnMut(&str)) {
+        self.weight.fast_field_names(schema, visit)
     }
 
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
@@ -177,6 +181,10 @@ impl<TDocSet: DocSet> DocSet for ConstScorer<TDocSet> {
 
     fn seek_danger_batch(&mut self, docs: &[DocId], mask: &mut [TinySet]) -> DocId {
         self.docset.seek_danger_batch(docs, mask)
+    }
+
+    fn prefetch(&self, docs: &[DocId]) -> bool {
+        self.docset.prefetch(docs)
     }
 
     fn is_empty_in_range(&mut self, start: DocId, end: DocId) -> bool {

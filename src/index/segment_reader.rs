@@ -728,6 +728,18 @@ impl SegmentReader {
         })
     }
 
+    /// [`Self::fast_fields`] for a caller that carries on when the segment's fast fields do not
+    /// open. A failure is not kept: the next call tries again.
+    pub(crate) fn try_fast_fields(&self) -> crate::Result<&FastFieldReaders> {
+        if self.fast_fields_readers.get().is_none() {
+            let file = self.open_read(SegmentComponent::FastFields)?;
+            let readers = FastFieldReaders::open(file, self.schema.clone())?;
+            // Another caller may have opened them in the meantime.
+            let _ = self.fast_fields_readers.set(readers);
+        }
+        Ok(self.fast_fields_readers())
+    }
+
     #[inline]
     fn fast_fields_readers(&self) -> &FastFieldReaders {
         self.fast_fields_readers.get_or_init(move || {

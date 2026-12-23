@@ -4,7 +4,9 @@ use std::ops::Range;
 use super::levels::{ClusterId, StackedIvf, StackedSearchStats};
 use crate::vector::router::arena::VectorArena;
 use crate::vector::router::candidate::Candidate;
-use crate::vector::router::scoring::{prefetch_initial, score_initial, RouterQueries};
+use crate::vector::router::scoring::{
+    initial_row_bytes, prefetch_initial, score_initial, RouterQueries,
+};
 use crate::vector::router::search::{
     contiguous_runs, lists_to_open, rerank_exact, OutputPrecision, ScoreBuffer, SearchPolicy,
     TopCandidates,
@@ -191,6 +193,11 @@ impl<S: VectorSource> RoutingLayer<'_, S> {
         score_initial(self.members(), query, queries, self.member_rows(list), out)
     }
 
+    /// The bytes [`Self::score_members`] reads for the members of cluster `list`.
+    fn member_bytes(&self, list: u32, dim: usize) -> usize {
+        self.member_rows(list).len() * initial_row_bytes(self.members(), dim)
+    }
+
     /// Hints the rows [`Self::score_members`] reads.
     fn prefetch_members(&self, list: u32, dim: usize) -> bool {
         prefetch_initial(self.members(), dim, self.member_rows(list))
@@ -328,7 +335,8 @@ impl<'a, S: VectorSource> StackedRouting<'a, S> {
     /// Descends shared layers, retaining one population across segments before refinement.
     ///
     /// `ahead` hints what each step reads next: the roots, a level's ranked lists as far as the
-    /// early stop is certain to let them be scanned, and the rows of a refinement.
+    /// early stop is certain to let them be scanned, and the rows of a refinement. When it hints
+    /// whole steps, it also hints ranked clusters past that point, up to a bound on their bytes.
     pub(crate) fn search<T: VectorElement>(
         mut self,
         query: &VectorQuery<T>,
@@ -528,6 +536,15 @@ impl<'a, S: VectorSource> StackedRouting<'a, S> {
                 .unwrap_or(0)
                 .max(1);
             let mut hinted = 0;
+            // The bytes a whole step may ask for past what the walk is certain to read. Policy
+            // constant: as many as the centroids this level refines, which are read wherever the
+            // walk ends, or as many as the steps before asked for, so a longer walk waits a
+            // logarithmic number of times.
+            let refined_bytes = match refine {
+                true => capacity * dim * std::mem::size_of::<f32>(),
+                false => 0,
+            };
+            let mut hinted_bytes = 0;
             for at in 0..lists.len() {
                 let (segment, list) = lists.at(at).node;
                 let certain = if policy.aps {
@@ -535,8 +552,22 @@ impl<'a, S: VectorSource> StackedRouting<'a, S> {
                 } else {
                     usize::MAX
                 };
+                let limit = if ahead.whole_steps() && at >= hinted {
+                    let certain = at.saturating_add(certain);
+                    let allowed = refined_bytes.max(hinted_bytes);
+                    let (mut end, mut bytes) = (at, 0);
+                    while end < lists.len() && (end < certain || bytes < allowed) {
+                        let (segment, list) = lists.at(end).node;
+                        bytes += layer_of(segment).member_bytes(list, dim);
+                        end += 1;
+                    }
+                    hinted_bytes += bytes;
+                    end - at - 1
+                } else {
+                    certain - 1
+                };
                 let approximate = self.measure(segment, || {
-                    ahead.advance(&mut hinted, at, lists.len(), certain - 1, |next| {
+                    ahead.advance(&mut hinted, at, lists.len(), limit, |next| {
                         let (segment, list) = lists.at(next).node;
                         layer_of(segment).prefetch_members(list, dim)
                     });

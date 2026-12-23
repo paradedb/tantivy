@@ -128,7 +128,7 @@ pub use filter::{
     PostFilterStage, VectorFilterStrategy, MIN_POST_FILTER_MATCHES, MIN_SHORTLIST_FILTER_MATCHES,
 };
 pub use params::{
-    AdaptiveProbeParams, LocatedPath, Prefetch, ProbeParams, Selectivity,
+    AdaptiveProbeParams, LocatedPath, Prefetch, ProbeParams, Selectivity, StepRunner,
     DEFAULT_FIXED_PROBE_COST_ROWS,
 };
 pub use quantization::{VectorQuantizationConfig, VectorQuantizationLayer};
@@ -142,6 +142,7 @@ pub use search::source::controller::{AtomicVectorWork, ProbeTermination, SharedV
 pub use stats::{DistinctStats, ProbeField, ProbeStats, ProbeSummary, ProbeValue, SegmentScanKind};
 pub use storage::blocks::BlockAddress;
 pub use storage::io::{current_vector_read_kind, VectorReadKind};
+pub use storage::reader::{prefetch_fast_fields, prefetch_vector_index};
 pub use storage::{VectorIndexReader, VectorIoStats};
 pub use telemetry::{current_vector_stage, VectorStage};
 pub use tie_break::NoTieBreak;

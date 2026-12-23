@@ -8,7 +8,7 @@ use crate::fastfield::AliveBitSet;
 use crate::query::{
     CandidateHint, EnableScoring, Explanation, Query, Scorer, UnpositionedScorer, Weight,
 };
-use crate::schema::Field;
+use crate::schema::{Field, Schema};
 use crate::{DocId, DocSet, Score, SegmentReader, Term};
 
 /// `BoostQuery` is a wrapper over a query used to boost its score.
@@ -92,6 +92,10 @@ impl Weight for BoostWeight {
         self.weight.uses_fast_fields()
     }
 
+    fn fast_field_names(&self, schema: &Schema, visit: &mut dyn FnMut(&str)) {
+        self.weight.fast_field_names(schema, visit)
+    }
+
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
         self.weight.scorer(reader, boost * self.boost)
     }
@@ -165,6 +169,10 @@ impl<S: Scorer> DocSet for BoostScorer<S> {
 
     fn seek_danger_batch(&mut self, docs: &[DocId], mask: &mut [TinySet]) -> DocId {
         self.underlying.seek_danger_batch(docs, mask)
+    }
+
+    fn prefetch(&self, docs: &[DocId]) -> bool {
+        self.underlying.prefetch(docs)
     }
 
     fn has_fast_bitset(&self) -> bool {
