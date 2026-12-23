@@ -935,24 +935,23 @@ where
         self.late_filter.is_some() && self.bound.shared_threshold().is_none()
     }
 
-    pub(crate) fn swap_topk(&mut self, top: Option<&mut TopK<G::By>>) {
-        if let Some(top) = top {
-            self.bound.swap_topk(top);
+    /// Swaps the top k, unless `topk` is `None`, and the rate the scan works against with those of
+    /// a search over several segments.
+    pub(crate) fn swap_shared(
+        &mut self,
+        topk: Option<&mut TopK<G::By>>,
+        rate: &mut Option<RateApsState>,
+    ) {
+        if let Some(topk) = topk {
+            self.bound.swap_topk(topk);
         }
+        std::mem::swap(&mut self.rate, rate);
     }
 
     /// Scores one segment: shortlists each cluster `source` supplies, narrows the shortlist one
     /// quantized layer at a time, then scores what is left exactly, the best estimates first.
     pub(crate) fn run(&mut self, source: &mut impl ClusterSource) -> crate::Result<()> {
-        let stage = enter_vector_stage(self.shortlist_stage());
-        while let Some(rows) = source.next()? {
-            let scored = self.shortlist(&rows)?;
-            source.admitted(scored)?;
-            if self.recall_reached(source.work_meter()) {
-                break;
-            }
-        }
-        drop(stage);
+        self.shortlist_all(source)?;
         self.narrow_shortlist()?;
         if best_estimates_first() {
             let best = self.refinement_candidates(self.top_n);
@@ -961,8 +960,18 @@ where
         self.score_shortlist()
     }
 
-    pub(crate) fn swap_rate(&mut self, rate: &mut Option<RateApsState>) {
-        std::mem::swap(&mut self.rate, rate);
+    /// Scores layer 0 of each cluster `source` supplies until it stops or the admission rate says
+    /// the rest hold too few of the top k.
+    pub(crate) fn shortlist_all(&mut self, source: &mut impl ClusterSource) -> crate::Result<()> {
+        let _stage = enter_vector_stage(self.shortlist_stage());
+        while let Some(rows) = source.next()? {
+            let scored = self.shortlist(&rows)?;
+            source.admitted(scored)?;
+            if self.recall_reached(source.work_meter()) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn recall_reached(&mut self, meter: &mut WorkMeter) -> bool {
