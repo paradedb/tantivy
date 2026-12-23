@@ -1,22 +1,28 @@
 //! Router source tests: cluster admission and work accounting, with no scan.
 
+use std::ops::Range;
+
 use common::BitSet;
 
-use crate::query::{AllQuery, Query};
+use crate::collector::{Collector, TopDocs};
+use crate::query::{AllQuery, EnableScoring, Query};
 use crate::schema::{Metric, VectorDType};
 use crate::vector::diagnostics::VectorStorageFormat;
 use crate::vector::filter::{DocFilter, GatedRows, RowGate};
-use crate::vector::params::{LocatedPath, ProbeParams, DEFAULT_FIXED_PROBE_COST_ROWS};
+use crate::vector::params::{
+    LocatedPath, Prefetch, ProbeParams, Selectivity, DEFAULT_FIXED_PROBE_COST_ROWS,
+};
 use crate::vector::search::cluster_source::ClusterSource;
 use crate::vector::search::segment::plan::ScanInput;
 use crate::vector::search::source::controller::ProbeTermination;
 use crate::vector::search::source::router::{RouterClusters, RouterReport};
+use crate::vector::storage::io::test_support::ColdDirectory;
 use crate::vector::test_support::{
     first_segment, DocsWeight, Fixture, FixtureSpec, Lcg, SegmentRun,
 };
 use crate::vector::tests::{exhaustive_params, routed_exhaustive_params, TestVectorIndex};
-use crate::vector::RouterKind;
-use crate::DocId;
+use crate::vector::{PostFilterStage, RouterKind, VectorFilterStrategy, VectorSegment};
+use crate::{DocAddress, DocId, Index, Score};
 
 // --- Driver ---
 
@@ -479,5 +485,308 @@ fn row_gate_bookkeeping() -> crate::Result<()> {
             Ok(())
         },
     )?;
+    Ok(())
+}
+
+// --- Look-ahead ---
+
+/// A search's hits, its reads of the vector file, and its hints, each after a number of reads.
+struct Traced {
+    hits: Vec<(Score, DocAddress)>,
+    reads: Vec<Range<usize>>,
+    hints: Vec<(usize, Range<usize>)>,
+}
+
+impl Traced {
+    /// The `hints` that no later read asks for.
+    fn unread(&self, hints: &[(usize, Range<usize>)]) -> Vec<(usize, Range<usize>)> {
+        let mut unread = hints.to_vec();
+        unread.retain(|(before, range)| !self.reads[*before..].contains(range));
+        unread
+    }
+}
+
+/// Searches `fixture` segment by segment or, with `shared`, all segments under one ranking.
+fn traced_search(
+    fixture: &Fixture,
+    filter: &dyn Query,
+    query: &[f32],
+    params: ProbeParams,
+    shared: bool,
+) -> crate::Result<Traced> {
+    let builder = TopDocs::with_limit(10)
+        .order_by_similarity(fixture.field, query.to_vec())
+        .with_probe_params(params);
+    let searcher = fixture.index.reader()?.searcher();
+    let fruit = if shared {
+        let segments: Vec<_> = (0..)
+            .zip(searcher.segment_readers())
+            .map(VectorSegment::from)
+            .collect();
+        let weight = fixture.weight(filter)?;
+        let collector = builder.build_for_segments(weight.as_ref(), &segments, |_| {})?;
+        fixture.clear_reads();
+        collector.merge_fruits(collector.collect_segments(weight.as_ref(), &segments, |_| {})?)?
+    } else {
+        let collector = builder.build_for_searcher(&searcher, filter)?;
+        fixture.clear_reads();
+        searcher.search(filter, &collector)?
+    };
+    Ok(Traced {
+        hits: fruit.results,
+        reads: fixture
+            .reads()
+            .into_iter()
+            .map(|(_, range)| range)
+            .collect(),
+        hints: fixture.hints(),
+    })
+}
+
+/// What a scan may read of a cluster before it has looked at the cluster's doc ids.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Opens {
+    Band,
+    DocIdsAndBand,
+    DocIds,
+}
+
+/// Hints precede the reads they announce, announce only reads the scan makes, never name payload a
+/// doc-id check could skip, and leave hits and payload reads as they are without hints.
+#[test]
+fn hints_announce_reads_and_change_nothing() -> crate::Result<()> {
+    let spec = || {
+        FixtureSpec::clustered(Metric::L2, 64, 16, 2048)
+            .schedule(&[1, 4])
+            .label("even", |ordinal| ordinal % 2 == 0)
+            .paged()
+    };
+    let post = |stage| VectorFilterStrategy::Post {
+        stage,
+        estimated_selectivity: 0.5,
+    };
+    let pre = VectorFilterStrategy::Pre {
+        uses_fast_fields: false,
+    };
+    let before = post(PostFilterStage::BeforeQuantizedScoring);
+    let after = post(PostFilterStage::AfterQuantizedScoring);
+    let mut query = vec![0.01; 64];
+    query[3] = 1.0;
+    for (spec, filtered, strategy, opens) in [
+        (spec(), false, pre, Opens::Band),
+        (spec().replicated(), false, pre, Opens::DocIdsAndBand),
+        (spec().deletes(&[3, 700]), false, pre, Opens::DocIds),
+        (spec(), true, pre, Opens::DocIds),
+        (spec(), true, before, Opens::DocIds),
+        (spec().replicated(), true, pre, Opens::DocIds),
+        (spec().replicated(), true, before, Opens::DocIds),
+        (spec(), true, after, Opens::Band),
+        (spec().replicated(), true, after, Opens::DocIdsAndBand),
+    ] {
+        let replicated = spec.replicated;
+        let fixture = spec.build()?;
+        let ranges = fixture.column_ranges()?;
+        let even = fixture.filter("even");
+        let filter: &dyn Query = if filtered { &even } else { &AllQuery };
+        for shared in [false, true] {
+            let case = format!("{filtered} {strategy:?} {opens:?} shared {shared}");
+            let search = |clusters| {
+                let params = ProbeParams {
+                    max_probe: 9,
+                    filter_strategy: Some(strategy),
+                    prefetch: Prefetch { clusters },
+                    ..routed_exhaustive_params(16)
+                };
+                traced_search(&fixture, filter, &query, params, shared)
+            };
+            let off = search(0)?;
+            let on = search(4)?;
+            assert!(off.hints.is_empty(), "{case}");
+            assert_eq!(on.hits, off.hits, "{case}");
+            // Placing a hint reads the cluster's block offsets ahead of time.
+            // Rows that are checked first have their DocIds read ahead of time too.
+            let payload = |traced: &Traced| {
+                let mut reads = traced.reads.clone();
+                reads.retain(|read| !ranges.block_offsets.contains(read));
+                if opens == Opens::DocIds {
+                    reads.sort_unstable_by_key(|read| (read.start, read.end));
+                }
+                reads
+            };
+            assert_eq!(payload(&on), payload(&off), "{case}");
+            // Every read of layer 0 is hinted before it is made, whatever was checked first.
+            for (at, read) in on.reads.iter().enumerate() {
+                let in_band =
+                    |band: &&Range<usize>| band.start <= read.start && read.end <= band.end;
+                if ranges.bands.iter().flatten().any(|band| in_band(&band)) {
+                    let hinted = on.hints.iter().any(|(before, hint)| {
+                        *before <= at && hint.start <= read.start && read.end <= hint.end
+                    });
+                    assert!(hinted, "{case}: {read:?}");
+                }
+            }
+
+            // The hints of the probe name a cluster's opening reads; the rest are of rows in hand.
+            let mut opening_hints = Vec::new();
+            let mut opened = 0;
+            for (docs, band) in ranges.docs.iter().zip(&ranges.bands) {
+                let (docs, band) = (docs.clone().unwrap(), band.clone().unwrap());
+                let reads = match opens {
+                    Opens::Band => vec![band],
+                    Opens::DocIds => vec![docs],
+                    Opens::DocIdsAndBand => vec![docs, band],
+                };
+                opened += usize::from(on.reads.contains(&reads[0]));
+                let hint = reads[0].start..reads[reads.len() - 1].end;
+                if let Some((before, _)) = on.hints.iter().find(|(_, range)| *range == hint) {
+                    for range in &reads {
+                        let read = on.reads.iter().position(|read| read == range);
+                        assert!(read.is_some_and(|read| read >= *before), "{case}: {hint:?}");
+                    }
+                    opening_hints.push(hint);
+                }
+            }
+            // Every opened cluster is hinted, once.
+            assert_eq!(opening_hints.len(), opened, "{case}");
+            let mut later = on.hints.clone();
+            later.retain(|(_, range)| !opening_hints.contains(range));
+            assert_eq!(later.len() + opening_hints.len(), on.hints.len(), "{case}");
+            let exact = ranges.exact.clone().unwrap();
+            let (rows, layers): (Vec<_>, Vec<_>) =
+                (later.into_iter()).partition(|(_, range)| exact.contains(&range.start));
+            assert!(!layers.is_empty(), "{case}");
+            let unread = on.unread(&layers);
+            if replicated && opens == Opens::DocIds {
+                // Between a checked cluster's hint and its turn, its rows may be scored through
+                // their copies in other clusters.
+                assert!(unread.len() * 4 < layers.len(), "{case}: {unread:?}");
+            } else {
+                assert_eq!(unread, [], "{case}");
+            }
+            // An exact score may drop a hinted row before its read; most are read.
+            assert!(!rows.is_empty(), "{case}");
+            assert!(on.unread(&rows).len() * 2 < rows.len(), "{case}: {rows:?}");
+        }
+    }
+    Ok(())
+}
+
+/// On the located path the rows are known before any cluster is read, so the hints name the
+/// planned reads.
+#[test]
+fn located_hints_name_the_planned_reads() -> crate::Result<()> {
+    let fixture = FixtureSpec::clustered(Metric::L2, 64, 16, 2048)
+        .schedule(&[1, 4])
+        .replicated()
+        .label("rare", |ordinal| ordinal % 37 == 0)
+        .paged()
+        .build()?;
+    let ranges = fixture.column_ranges()?;
+    let query = vec![0.1; 64];
+    for (exact_plan, shared) in [(false, false), (false, true), (true, false), (true, true)] {
+        let search = |clusters| {
+            let params = ProbeParams {
+                exact_plan,
+                located: LocatedPath::MaxSelectivity(Selectivity::new(1.0).unwrap()),
+                prefetch: Prefetch { clusters },
+                ..exhaustive_params(16)
+            };
+            traced_search(&fixture, &fixture.filter("rare"), &query, params, shared)
+        };
+        let (off, on) = (search(0)?, search(4)?);
+        let case = format!("exact plan {exact_plan}, shared {shared}");
+        assert_eq!(on.hits, off.hits, "{case}");
+        let payload = |traced: &Traced| {
+            let mut reads = traced.reads.clone();
+            reads.retain(|read| !ranges.block_offsets.contains(read));
+            reads
+        };
+        assert_eq!(payload(&on), payload(&off), "{case}");
+        assert!(off.hints.is_empty(), "{case}");
+        assert!(on.hints.len() >= 16, "{case}: {:?}", on.hints);
+        assert_eq!(on.unread(&on.hints), [], "{case}");
+    }
+    Ok(())
+}
+
+// --- Storage waits ---
+
+/// Searches every segment of `fixture` with nothing in memory. Returns the hits and how often the
+/// search waited for storage.
+fn cold_search(
+    fixture: &Fixture,
+    filter: &str,
+    params: ProbeParams,
+    shared: bool,
+) -> crate::Result<(Vec<(Score, DocAddress)>, usize)> {
+    let index = Index::open(ColdDirectory::new(fixture.directory.clone().unwrap()))?;
+    let searcher = index.reader()?.searcher();
+    let filter: Box<dyn Query> = match filter {
+        "" => Box::new(AllQuery),
+        label => Box::new(fixture.filter(label)),
+    };
+    let mut query = vec![0.01; 64];
+    query[3] = 1.0;
+    let builder = TopDocs::with_limit(10)
+        .order_by_similarity(fixture.field, query)
+        .with_probe_params(params);
+    ColdDirectory::evict();
+    let fruit = if shared {
+        let segments: Vec<_> = (0..)
+            .zip(searcher.segment_readers())
+            .map(VectorSegment::from)
+            .collect();
+        let weight = filter.weight(EnableScoring::disabled_from_searcher(&searcher))?;
+        let collector = builder.build_for_segments(weight.as_ref(), &segments, |_| {})?;
+        collector.merge_fruits(collector.collect_segments(weight.as_ref(), &segments, |_| {})?)?
+    } else {
+        let collector = builder.build_for_searcher(&searcher, filter.as_ref())?;
+        searcher.search(filter.as_ref(), &collector)?
+    };
+    Ok((fruit.results, ColdDirectory::waits()))
+}
+
+/// Hints cut the times a cold search waits for storage and leave its hits as they are, on every
+/// filter stage, over one segment at a time and over all of them.
+#[test]
+fn a_cold_search_waits_less_with_hints() -> crate::Result<()> {
+    let fixture = FixtureSpec::clustered(Metric::L2, 64, 32, 8192)
+        .schedule(&[1, 2, 4])
+        .label("even", |ordinal| ordinal % 2 == 0)
+        .paged()
+        .build()?;
+    let post = |stage| VectorFilterStrategy::Post {
+        stage,
+        estimated_selectivity: 0.5,
+    };
+    let pre = VectorFilterStrategy::Pre {
+        uses_fast_fields: false,
+    };
+    for (filter, strategy) in [
+        ("", pre),
+        ("even", pre),
+        ("even", post(PostFilterStage::BeforeQuantizedScoring)),
+        ("even", post(PostFilterStage::AfterQuantizedScoring)),
+    ] {
+        for shared in [false, true] {
+            let case = format!("{filter:?} {strategy:?} shared {shared}");
+            let search = |prefetch| {
+                let params = ProbeParams {
+                    max_probe: 24,
+                    filter_strategy: Some(strategy),
+                    prefetch,
+                    ..routed_exhaustive_params(32)
+                };
+                cold_search(&fixture, filter, params, shared)
+            };
+            let (hits, waits) = search(Prefetch::default())?;
+            let (hinted_hits, hinted_waits) = search(Prefetch { clusters: 16 })?;
+            assert_eq!(hinted_hits, hits, "{case}");
+            assert!(
+                hinted_waits * 2 <= waits,
+                "{case}: {hinted_waits} of {waits}"
+            );
+        }
+    }
     Ok(())
 }

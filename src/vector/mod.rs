@@ -128,7 +128,8 @@ pub use filter::{
     PostFilterStage, VectorFilterStrategy, MIN_POST_FILTER_MATCHES, MIN_SHORTLIST_FILTER_MATCHES,
 };
 pub use params::{
-    AdaptiveProbeParams, LocatedPath, ProbeParams, Selectivity, DEFAULT_FIXED_PROBE_COST_ROWS,
+    AdaptiveProbeParams, LocatedPath, Prefetch, ProbeParams, Selectivity,
+    DEFAULT_FIXED_PROBE_COST_ROWS,
 };
 pub use quantization::{VectorQuantizationConfig, VectorQuantizationLayer};
 pub use router::candidate::Candidate;

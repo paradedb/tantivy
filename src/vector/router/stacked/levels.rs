@@ -301,6 +301,10 @@ impl VectorArena for LazyStore {
         self.arena
             .batch_similarity(query, metric, query_norm, rows, out);
     }
+
+    fn prefetch_rows(&self, dim: usize, rows: std::ops::Range<usize>) -> bool {
+        self.arena.prefetch_rows(dim, rows)
+    }
 }
 
 pub(crate) trait SerializableStore {

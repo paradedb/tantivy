@@ -75,6 +75,10 @@ where
         )
     }
 
+    fn prefetch(&self, indexes: &[u32]) {
+        self.from_column.prefetch(indexes)
+    }
+
     fn get_val_with_cache(&self, idx: u32, cache: &mut ColumnValueCache) -> Output {
         self.monotonic_mapping
             .mapping(self.from_column.get_val_with_cache(idx, cache))

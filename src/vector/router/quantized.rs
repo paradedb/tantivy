@@ -137,7 +137,8 @@ mod tests {
     use crate::vector::router::candidate::Candidate;
     use crate::vector::router::scoring::{score_initial, RouterQueries};
     use crate::vector::router::search::{
-        self, rerank_exact, OutputPrecision, ScoreBuffer, SearchPolicy, TopCandidates,
+        self, contiguous_runs, rerank_exact, OutputPrecision, ScoreBuffer, SearchPolicy,
+        TopCandidates,
     };
     use crate::vector::router::source::ROUTER_SEED;
     use crate::vector::router::stacked::levels::ClusterId;
@@ -483,28 +484,21 @@ mod tests {
     }
 
     #[test]
-    fn exact_rerank_ignores_estimates_and_never_adds_excluded_members() {
+    fn exact_rerank_scores_the_selected_rows_run_by_run() {
         let raw = InMemoryStore::new(vec![20.0, 1.0, 0.0, 3.0], 1);
         let query = VectorQuery::new(Metric::L2, Arc::new(vec![0.0])).unwrap();
-        let candidates = vec![
-            Candidate {
-                node: ClusterId(0),
-                sim: crate::vector::distance::Similarity::new(100.0),
-            },
-            Candidate {
-                node: ClusterId(3),
-                sim: crate::vector::distance::Similarity::new(50.0),
-            },
-            Candidate {
-                node: ClusterId(1),
-                sim: crate::vector::distance::Similarity::new(-100.0),
-            },
-        ];
-        let result = rerank_exact(&raw, &query, &candidates, 2);
-        assert_eq!(result.iter().map(|c| c.node.0).collect::<Vec<_>>(), [1, 3]);
+        let runs = contiguous_runs([0, 1, 3]);
+        assert_eq!(runs, [0..2, 3..4]);
+        let mut announced = Vec::new();
+        let result = rerank_exact(&raw, &query, &runs, |run| announced.push(run));
+        assert_eq!(announced, [0, 1]);
+        assert_eq!(
+            result.iter().map(|c| c.node.0).collect::<Vec<_>>(),
+            [0, 1, 3]
+        );
         assert_eq!(
             result.iter().map(|c| c.sim.score()).collect::<Vec<_>>(),
-            [-1.0, -9.0]
+            [-400.0, -1.0, -9.0]
         );
     }
 

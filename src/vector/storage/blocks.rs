@@ -447,6 +447,15 @@ impl Blocks {
         self.block_for_range(block, &rows)?.read_column(idx, rows)
     }
 
+    /// The index of the DocIds column, which clustered blocks have.
+    pub(crate) fn doc_ids_column(&self) -> crate::Result<usize> {
+        let column = self
+            .schema
+            .iter()
+            .position(|slot| matches!(slot.slot_type, SlotType::DocIds));
+        Ok(column.ok_or_else(|| DataCorruption::comment_only("missing DocIds column"))?)
+    }
+
     pub(crate) fn clustered(&self) -> bool {
         matches!(self.metadata.field().partition, Partition::Clusters)
     }
@@ -527,6 +536,11 @@ impl Block<'_> {
 
     pub(crate) fn band_slice(&self, layer: usize) -> FileSlice {
         self.blocks.data_slice.slice(self.band_range(layer))
+    }
+
+    /// Hints that `range` of the Data entry is read soon; returns whether storage started any I/O.
+    pub(crate) fn prefetch(&self, range: Range<usize>) -> bool {
+        self.blocks.data_slice.prefetch(range)
     }
 
     /// Pins a band's payload in one read, sharing it among the decoded column views.

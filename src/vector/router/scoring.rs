@@ -40,6 +40,19 @@ impl RouterQueries {
     }
 }
 
+/// Hints the rows [`score_initial`] reads. Returns whether storage started any I/O.
+pub(crate) fn prefetch_initial<S: VectorSource>(
+    source: &S,
+    dim: usize,
+    rows: Range<usize>,
+) -> bool {
+    match (source.compressed(), source.raw()) {
+        (Some((codes, _)), _) => codes.prefetch(rows),
+        (None, Some(raw)) => raw.prefetch_rows(dim, rows),
+        (None, None) => false,
+    }
+}
+
 /// Produce scores for addressed rows in the source's initial representation.
 /// Returns whether those scores are approximate. Identities remain unchanged.
 pub(crate) fn score_initial<S: VectorSource, T: VectorElement>(

@@ -12,6 +12,7 @@ use crate::directory::FileSlice;
 use crate::schema::{Metric, VectorOptions};
 use crate::vector::clustering::soar::SOAR_CANDIDATES;
 use crate::vector::clustering::{IvfAssignmentCandidate, IvfCentroids};
+use crate::vector::params::Prefetch;
 use crate::vector::router::arena::VectorArena;
 use crate::vector::router::candidate::Candidate;
 use crate::vector::router::search::{OutputPrecision, SearchPolicy};
@@ -220,6 +221,8 @@ pub(crate) struct RoutingParams {
     /// Ranks every segment's centroids exactly, as the exact router does, instead of walking a
     /// stacked router. The whole ranking is returned, as for an exact router.
     pub(crate) flat: bool,
+    /// How a stacked router hints the lists ahead of the one it scores.
+    pub(crate) prefetch: Prefetch,
 }
 
 impl Default for RoutingParams {
@@ -230,6 +233,7 @@ impl Default for RoutingParams {
             min_beam_fraction: 0.5,
             aps: true,
             flat: false,
+            prefetch: Prefetch::default(),
         }
     }
 }
@@ -250,6 +254,11 @@ impl RouterIter {
     }
     pub(crate) fn metrics(&self) -> RouterMetrics {
         self.metrics
+    }
+
+    /// The clusters not yet handed out, in order.
+    pub(crate) fn upcoming(&self) -> &[Candidate<ClusterId>] {
+        self.ranked.as_slice()
     }
 }
 

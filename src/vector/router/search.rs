@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::ops::Range;
 
 use super::arena::VectorArena;
 use super::candidate::Candidate;
@@ -11,6 +12,7 @@ use super::source::VectorSource;
 use super::stacked::levels::{ClusterId, StackedIvf, StackedSearchStats};
 use crate::vector::distance::Similarity;
 use crate::vector::search::prepared::VectorQuery;
+use crate::vector::storage::look_ahead::LookAhead;
 use crate::vector::VectorElement;
 
 /// Reused output and representation-specific scratch for one scoring batch.
@@ -80,10 +82,19 @@ fn finish<S: VectorSource, T: VectorElement>(
 ) -> Vec<Candidate<ClusterId>> {
     if source.compressed().is_some() && output == OutputPrecision::Exact {
         let raw = source.raw().expect("exact refinement requires raw rows");
-        let retained = candidates.into_unordered();
-        stats.leaf_exact_scored = retained.len();
-        stats.members_scored += retained.len();
-        rerank_exact(raw, query, &retained, k)
+        let mut rows: Vec<_> = candidates
+            .into_unordered()
+            .into_iter()
+            .map(|c| c.node.0)
+            .collect();
+        rows.sort_unstable();
+        stats.leaf_exact_scored = rows.len();
+        stats.members_scored += rows.len();
+        let mut best = TopCandidates::new(k);
+        for candidate in rerank_exact(raw, query, &contiguous_runs(rows), |_| {}) {
+            best.offer(candidate);
+        }
+        best.into_sorted()
     } else {
         candidates.into_sorted()
     }
@@ -194,6 +205,7 @@ pub(crate) fn search<S: VectorSource, T: VectorElement>(
         policy,
         output,
         super::stacked::search::TopK,
+        LookAhead::new(0),
     );
     let candidates = ranked
         .candidates
@@ -231,6 +243,10 @@ impl<I: Copy + Ord> TopCandidates<I> {
                 *worst = Reverse(candidate);
             }
         }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.heap.len()
     }
 
     pub(crate) fn worst_when_full(&self) -> Option<Similarity> {
@@ -305,38 +321,44 @@ pub(crate) fn rank<S: VectorSource, T: VectorElement>(
     search(level, query, k, policy, OutputPrecision::Exact)
 }
 
-/// Exact reads are grouped into contiguous selected runs. The heap stores
-/// canonical identities, so changing read order does not change tie breaking.
+/// Groups `rows`, in ascending order, into contiguous runs, each one exact read.
+pub(crate) fn contiguous_runs(rows: impl IntoIterator<Item = u32>) -> Vec<Range<usize>> {
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for row in rows {
+        let row = row as usize;
+        match runs.last_mut() {
+            Some(run) if run.end == row => run.end += 1,
+            _ => runs.push(row..row + 1),
+        }
+    }
+    runs
+}
+
+/// Scores the rows of `runs` exactly, one read per run. `before_run` is called with a run's
+/// position ahead of its read.
 pub(crate) fn rerank_exact<S: VectorArena<Elem = f32>, T: VectorElement>(
     source: &S,
     query: &VectorQuery<T>,
-    candidates: &[Candidate<ClusterId>],
-    k: usize,
+    runs: &[Range<usize>],
+    mut before_run: impl FnMut(usize),
 ) -> Vec<Candidate<ClusterId>> {
-    let mut rows: Vec<_> = candidates.iter().map(|c| c.node).collect();
-    rows.sort_unstable();
-    let mut result = TopCandidates::new(k);
+    let mut result = Vec::new();
     let mut scores = Vec::new();
-    let mut start = 0;
-    while start < rows.len() {
-        let mut end = start + 1;
-        while end < rows.len() && rows[end].0 == rows[end - 1].0 + 1 {
-            end += 1;
-        }
-        let first = rows[start].0 as usize;
+    for (at, run) in runs.iter().enumerate() {
+        before_run(at);
         source.batch_similarity(
             query.widened(),
             query.metric(),
             query.routing_norm(),
-            first..first + end - start,
+            run.clone(),
             &mut scores,
         );
-        for (&node, &sim) in rows[start..end].iter().zip(&scores) {
-            result.offer(Candidate { node, sim });
-        }
-        start = end;
+        result.extend(run.clone().zip(&scores).map(|(row, &sim)| Candidate {
+            node: ClusterId::from(row),
+            sim,
+        }));
     }
-    result.into_sorted()
+    result
 }
 
 #[cfg(test)]

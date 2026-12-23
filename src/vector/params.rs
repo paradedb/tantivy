@@ -1,6 +1,7 @@
 //! Query-time probe parameters: the work budget and the located path.
 
 use crate::vector::search::source::controller::open_share;
+use crate::vector::storage::look_ahead::LookAhead;
 use crate::vector::{PostFilterStage, VectorFilterStrategy};
 use crate::{Result, TantivyError};
 
@@ -53,6 +54,28 @@ pub struct ProbeParams {
     /// Cost of opening a cluster, in rows of full work; finite and positive. Default
     /// [`DEFAULT_FIXED_PROBE_COST_ROWS`].
     pub fixed_probe_cost_rows: f64,
+    /// How the search hints the storage it is about to read. Default: no hints.
+    pub prefetch: Prefetch,
+}
+
+/// How a search hints the storage it is about to read. Hints change when bytes arrive, never what
+/// a search returns.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Prefetch {
+    /// The most clusters hinted ahead of the one being read; zero hints nothing.
+    pub clusters: usize,
+}
+
+impl Prefetch {
+    /// Whether anything is hinted.
+    pub(crate) fn enabled(self) -> bool {
+        self.clusters > 0
+    }
+
+    /// A look-ahead of up to `clusters` items.
+    pub(crate) fn look_ahead(self) -> LookAhead {
+        LookAhead::new(self.clusters)
+    }
 }
 
 /// Admission-rate stopping within the fixed routing and work budgets.
@@ -117,6 +140,7 @@ impl Default for ProbeParams {
             exact_plan: true,
             located: LocatedPath::Auto,
             fixed_probe_cost_rows: DEFAULT_FIXED_PROBE_COST_ROWS,
+            prefetch: Prefetch::default(),
         }
     }
 }
@@ -138,6 +162,15 @@ impl ProbeParams {
                 "vector filter strategy must be selected before routing or preparation".into(),
             )
         })
+    }
+
+    /// The most clusters hinted ahead while probing. None when the filter was checked over the
+    /// routed clusters: that pass read their DocIds, all that is certain to be read of them.
+    pub(crate) fn probe_look_ahead(&self) -> LookAhead {
+        match self.filter_strategy {
+            Some(strategy) if strategy.filters_routed_clusters() => LookAhead::new(0),
+            _ => self.prefetch.look_ahead(),
+        }
     }
 
     /// The number of clusters the stacked router is asked to rank for a

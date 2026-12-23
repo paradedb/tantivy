@@ -124,9 +124,11 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::io;
     use std::ops::Range;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
     use common::{HasLen, OwnedBytes};
@@ -171,6 +173,9 @@ pub(crate) mod test_support {
 
     type ReadLog = Arc<Mutex<Vec<(VectorStage, Range<usize>)>>>;
 
+    /// Prefetched ranges, each after the number of reads logged before it.
+    type HintLog = Arc<Mutex<Vec<(usize, Range<usize>)>>>;
+
     thread_local! {
         static LOG_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     }
@@ -194,11 +199,14 @@ pub(crate) mod test_support {
         pub(crate) reads: ReadLog,
         pub(crate) centroid_reads: ReadLog,
         pub(crate) read_kinds: Arc<Mutex<Vec<VectorReadKind>>>,
+        /// Hints on the vector file; every one reports that it started I/O.
+        pub(crate) hints: HintLog,
     }
     #[derive(Debug)]
     struct PagedFile {
         inner: Arc<dyn FileHandle>,
         reads: ReadLog,
+        hints: HintLog,
         read_kinds: Arc<Mutex<Vec<VectorReadKind>>>,
     }
     impl HasLen for PagedFile {
@@ -221,6 +229,11 @@ pub(crate) mod test_support {
             }
             Ok(bytes)
         }
+        fn prefetch(&self, range: Range<usize>) -> bool {
+            let reads = self.reads.lock().unwrap().len();
+            self.hints.lock().unwrap().push((reads, range));
+            true
+        }
         fn storage_block_len(&self) -> Option<usize> {
             Some(PAGE_BYTES)
         }
@@ -232,17 +245,160 @@ pub(crate) mod test_support {
                 Ok(Arc::new(PagedFile {
                     inner,
                     reads: self.reads.clone(),
+                    hints: self.hints.clone(),
                     read_kinds: self.read_kinds.clone(),
                 }))
             } else if path.extension().is_some_and(|ext| ext == "centroids") {
                 Ok(Arc::new(PagedFile {
                     inner,
                     reads: self.centroid_reads.clone(),
+                    hints: Arc::default(),
                     read_kinds: Arc::default(),
                 }))
             } else {
                 Ok(inner)
             }
+        }
+        fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+            self.inner.delete(path)
+        }
+        fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
+            self.inner.exists(path)
+        }
+        fn open_write_inner(&self, path: &Path) -> Result<InnerWritePtr, OpenWriteError> {
+            self.inner.open_write_inner(path)
+        }
+        fn open_temp_file(&self) -> io::Result<TempFilePtr> {
+            self.inner.open_temp_file()
+        }
+        fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
+            self.inner.atomic_read(path)
+        }
+        fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+            self.inner.atomic_write(path, data)
+        }
+        fn sync_directory(&self) -> io::Result<()> {
+            self.inner.sync_directory()
+        }
+        fn watch(&self, callback: WatchCallback) -> crate::Result<WatchHandle> {
+            self.inner.watch(callback)
+        }
+    }
+
+    /// Where a page of a [`ColdDirectory`] is.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Page {
+        /// Asked for by a hint; a read of it still waits.
+        Asked,
+        InMemory,
+    }
+
+    /// The pages of a [`ColdDirectory`]'s files that are not absent.
+    #[derive(Debug, Default)]
+    struct ColdPages {
+        pages: HashMap<(PathBuf, usize), Page>,
+        waits: usize,
+    }
+
+    impl ColdPages {
+        /// Waits for storage once: every page asked for arrives.
+        fn wait(&mut self) {
+            self.waits += 1;
+            self.pages
+                .values_mut()
+                .for_each(|page| *page = Page::InMemory);
+        }
+    }
+
+    thread_local! {
+        static COLD: RefCell<ColdPages> = RefCell::default();
+    }
+
+    /// Files over simulated storage that serves any number of requests at once. A hint asks for
+    /// pages without waiting; a read of a page not in memory waits until every page asked for has
+    /// arrived. The state is this thread's.
+    #[derive(Clone, Debug)]
+    pub(crate) struct ColdDirectory {
+        inner: Arc<dyn Directory>,
+    }
+
+    impl ColdDirectory {
+        pub(crate) fn new(inner: impl Directory) -> Self {
+            Self::evict();
+            Self {
+                inner: Arc::new(inner),
+            }
+        }
+
+        /// Empties memory and the counts.
+        pub(crate) fn evict() {
+            COLD.take();
+        }
+
+        /// How often a read waited for storage since the last eviction.
+        pub(crate) fn waits() -> usize {
+            COLD.with_borrow(|cold| cold.waits)
+        }
+    }
+
+    #[derive(Debug)]
+    struct ColdFile {
+        inner: Arc<dyn FileHandle>,
+        path: PathBuf,
+    }
+
+    impl ColdFile {
+        fn pages(&self, range: Range<usize>) -> impl Iterator<Item = (PathBuf, usize)> + '_ {
+            let pages = range.start / PAGE_BYTES..range.end.div_ceil(PAGE_BYTES);
+            pages.map(|page| (self.path.clone(), page))
+        }
+    }
+
+    impl HasLen for ColdFile {
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+    }
+
+    impl FileHandle for ColdFile {
+        fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+            COLD.with_borrow_mut(|cold| {
+                let mut waits = false;
+                for page in self.pages(range.clone()) {
+                    waits |= cold.pages.get(&page) != Some(&Page::InMemory);
+                    cold.pages.entry(page).or_insert(Page::Asked);
+                }
+                if waits {
+                    cold.wait();
+                }
+            });
+            self.inner.read_bytes(range)
+        }
+
+        fn prefetch(&self, range: Range<usize>) -> bool {
+            COLD.with_borrow_mut(|cold| {
+                let mut started = false;
+                for page in self.pages(range) {
+                    cold.pages.entry(page).or_insert_with(|| {
+                        started = true;
+                        Page::Asked
+                    });
+                }
+                started
+            })
+        }
+
+        fn storage_block_len(&self) -> Option<usize> {
+            Some(PAGE_BYTES)
+        }
+    }
+
+    impl Directory for ColdDirectory {
+        fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+            Ok(Arc::new(ColdFile {
+                inner: self.inner.get_file_handle(path)?,
+                path: path.to_path_buf(),
+            }))
         }
         fn delete(&self, path: &Path) -> Result<(), DeleteError> {
             self.inner.delete(path)
