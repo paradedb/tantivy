@@ -11,7 +11,7 @@ use crate::query::all_query::AllScorer;
 use crate::query::boost_query::BoostScorer;
 use crate::query::explanation::does_not_match;
 use crate::query::{BitSetDocSet, EnableScoring, Explanation, Query, Scorer, Weight};
-use crate::schema::Type;
+use crate::schema::{FieldType, Schema, Type};
 use crate::{DocId, Score, TantivyError};
 
 /// Query that matches all documents with a non-null value in the specified
@@ -68,21 +68,52 @@ impl ExistsQuery {
             json_subpaths,
         }
     }
-}
 
-impl Query for ExistsQuery {
-    fn weight(&self, enable_scoring: EnableScoring) -> crate::Result<Box<dyn Weight>> {
-        let schema = enable_scoring.schema();
-        let Some((field, _path)) = schema.find_field(&self.field_name) else {
-            return Err(TantivyError::FieldNotFound(self.field_name.clone()));
-        };
+    /// Builds an existence query for a field or JSON path. A JSON field with selective fast
+    /// fields can answer existence only at an exact path whose indexed values are all stored.
+    pub fn for_field(field_name: String, schema: &Schema) -> crate::Result<Self> {
+        let (field, _) = schema
+            .find_field(&field_name)
+            .ok_or_else(|| TantivyError::FieldNotFound(field_name.clone()))?;
+        let json_subpaths = matches!(
+            schema.get_field_entry(field).field_type(),
+            FieldType::JsonObject(options) if options.is_fast_for_all_paths()
+        );
+        let query = Self::new(field_name, json_subpaths);
+        query.validate(schema)?;
+        Ok(query)
+    }
+
+    fn validate<'a>(&self, schema: &'a Schema) -> crate::Result<&'a FieldType> {
+        let (field, path) = schema
+            .find_field(&self.field_name)
+            .ok_or_else(|| TantivyError::FieldNotFound(self.field_name.clone()))?;
         let field_type = schema.get_field_entry(field).field_type();
-        if !field_type.is_fast() {
+        if let FieldType::JsonObject(options) = field_type {
+            let fast = if self.json_subpaths {
+                options.is_fast_for_all_paths()
+            } else {
+                options.fast_field_for_path(path).covers_all_values()
+            };
+            if !fast {
+                return Err(TantivyError::SchemaError(format!(
+                    "Exists query on JSON path '{}' requires complete columnar coverage",
+                    self.field_name
+                )));
+            }
+        } else if !field_type.is_fast() {
             return Err(TantivyError::SchemaError(format!(
                 "Field {} is not a fast field.",
                 self.field_name
             )));
         }
+        Ok(field_type)
+    }
+}
+
+impl Query for ExistsQuery {
+    fn weight(&self, enable_scoring: EnableScoring) -> crate::Result<Box<dyn Weight>> {
+        let field_type = self.validate(enable_scoring.schema())?;
         Ok(Box::new(FastFieldExistsWeight {
             field_name: self.field_name.clone(),
             field_type: field_type.value_type(),
