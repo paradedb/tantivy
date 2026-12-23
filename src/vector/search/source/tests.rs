@@ -826,6 +826,48 @@ fn a_cold_search_waits_less_with_hints() -> crate::Result<()> {
     Ok(())
 }
 
+/// Waves take the waits of a search over several segments down again, from some for each cluster to
+/// some for each stage, and leave its hits as they are.
+#[test]
+fn a_cold_search_waits_less_in_waves() -> crate::Result<()> {
+    let fixture = FixtureSpec::clustered(Metric::L2, 64, 32, 8192)
+        .schedule(&[1, 2, 4])
+        .segments(4)
+        .label("even", |ordinal| ordinal % 2 == 0)
+        .keys(scattered_key)
+        .paged()
+        .build()?;
+    let post = |stage| VectorFilterStrategy::Post {
+        stage,
+        estimated_selectivity: 0.5,
+    };
+    for (filter, strategy) in [
+        ("", post(PostFilterStage::BeforeQuantizedScoring)),
+        ("even", post(PostFilterStage::BeforeQuantizedScoring)),
+        ("column", post(PostFilterStage::BeforeQuantizedScoring)),
+        ("column", post(PostFilterStage::AfterQuantizedScoring)),
+    ] {
+        let search = |prefetch, scan_waves| {
+            let params = ProbeParams {
+                max_probe: 24,
+                filter_strategy: Some(strategy),
+                prefetch,
+                scan_waves,
+                ..routed_exhaustive_params(32)
+            };
+            cold_search(&fixture, filter, params, true)
+        };
+        let (hits, waits) = search(Prefetch::default(), 0)?;
+        let (hinted_hits, hinted_waits) = search(prefetching(4), 0)?;
+        let (waved_hits, waved_waits) = search(prefetching(4), 2)?;
+        let case = format!("{filter:?} {strategy:?}: {waits}, {hinted_waits}, {waved_waits}");
+        assert_eq!(hinted_hits, hits, "{case}");
+        assert_eq!(waved_hits, hits, "{case}");
+        assert!(waved_waits * 3 <= hinted_waits * 2, "{case}");
+    }
+    Ok(())
+}
+
 /// A filter over many documents costs a few hints while its column is in memory; over a cold
 /// column every document it checks is hinted.
 #[test]
@@ -860,5 +902,246 @@ fn filter_hints_rest_over_a_column_in_memory() -> crate::Result<()> {
     let warm = ColdDirectory::hints(".fast") - cold;
     assert_eq!(warm_hits, cold_hits);
     assert!(warm > 0 && warm * 8 < cold, "{warm} of {cold}");
+    Ok(())
+}
+
+/// Until the pruning threshold is made of exact scores, a wave asks for its best rows alone, scores
+/// them, and asks for the others in the order they are likely to be hits; nearly all of them are
+/// read. The waves after it ask for
+/// their rows at once. That holds with and without the documents in hand, and where rows of
+/// segments scanned without routing hold the top k by their quantized bounds.
+#[test]
+fn a_wave_asks_for_its_best_rows_first_until_the_threshold_is_exact() -> crate::Result<()> {
+    const ROW: usize = 64 * size_of::<f32>();
+    // As far from every cluster, so that every wave holds hits.
+    let query = vec![0.05; 64];
+    let spec = || {
+        FixtureSpec::clustered(Metric::L2, 64, 16, 2048)
+            .schedule(&[1, 4])
+            .label("some", |ordinal| ordinal % 3 == 0)
+            .paged()
+    };
+    for (case, spec, located, label) in [
+        ("documents not in hand", spec(), LocatedPath::Off, None),
+        (
+            "documents in hand",
+            spec().replicated(),
+            LocatedPath::Off,
+            None,
+        ),
+        (
+            "located",
+            spec().replicated(),
+            LocatedPath::MaxSelectivity(Selectivity::new(1.0).unwrap()),
+            Some("some"),
+        ),
+    ] {
+        let fixture = spec.build()?;
+        let label = label.map(|label| fixture.filter(label));
+        let filter: &dyn Query = label.as_ref().map_or(&AllQuery, |filter| filter);
+        let search = |scan_waves| {
+            let params = ProbeParams {
+                filter_strategy: Some(VectorFilterStrategy::Pre {
+                    uses_fast_fields: false,
+                }),
+                prefetch: prefetching(1),
+                located,
+                scan_waves,
+                ..routed_exhaustive_params(16)
+            };
+            traced_search(&fixture, filter, &query, params, true)
+        };
+        let exact = fixture.column_ranges()?.exact.clone().unwrap();
+        let plain = search(0)?;
+        for waves in [1, 3] {
+            let waved = search(waves)?;
+            let case = format!("{case}, {waves} waves");
+            assert_eq!(waved.hits, plain.hits, "{case}");
+            let hints: Vec<_> = waved
+                .hints
+                .iter()
+                .filter(|(_, hint)| exact.contains(&hint.start))
+                .cloned()
+                .collect();
+            let rows = |hints: &[(usize, Range<usize>)]| {
+                hints
+                    .iter()
+                    .map(|(_, hint)| hint.len() / ROW)
+                    .sum::<usize>()
+            };
+            // Hints made between the same two reads are one request for rows.
+            let requests: Vec<_> = hints.chunk_by(|a, b| a.0 == b.0).map(rows).collect();
+            let unread = rows(&waved.unread(&hints));
+            let case = format!("{case}: {unread} of {requests:?} unread");
+            assert!((1..=10).contains(&requests[0]), "{case}");
+            assert!(requests.len() > 1, "{case}");
+            // At most three for the wave that ends with the exact threshold, one for each other.
+            // Clusters whose documents are not in hand are asked for one by one.
+            if case.starts_with("documents in hand") {
+                assert!(requests.len() <= waves + 2, "{case}");
+            }
+            if !case.starts_with("documents not in hand") || waves == 1 {
+                assert!(unread * 5 < rows(&hints), "{case}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A search in waves returns what a search cluster by cluster returns, and hints every read of
+/// DocIds and payload before it makes it.
+#[test]
+fn waves_change_no_hit_and_hint_every_read() -> crate::Result<()> {
+    let spec = |segments| {
+        FixtureSpec::clustered(Metric::L2, 64, 16, 2048)
+            .schedule(&[1, 4])
+            .label("even", |ordinal| ordinal % 2 == 0)
+            .label("rare", |ordinal| ordinal % 37 == 0)
+            .segments(segments)
+            .paged()
+    };
+    let post = |stage| VectorFilterStrategy::Post {
+        stage,
+        estimated_selectivity: 0.5,
+    };
+    let pre = VectorFilterStrategy::Pre {
+        uses_fast_fields: false,
+    };
+    let before = post(PostFilterStage::BeforeQuantizedScoring);
+    let after = post(PostFilterStage::AfterQuantizedScoring);
+    let query = |dimension| {
+        let mut query = vec![0.01; dimension];
+        query[3] = 1.0;
+        query
+    };
+    // Few matching rows of a wide vector cost about what their cluster's codes cost, so a cluster's
+    // plan depends on how many of them earlier clusters scored.
+    let wide = |segments| {
+        FixtureSpec::clustered(Metric::L2, 512, 16, 4096)
+            .schedule(&[1, 4])
+            .label("rare", |ordinal| ordinal % 37 == 0)
+            .segments(segments)
+            .replicated()
+            .paged()
+    };
+    let mut hinted_later_layers = 0;
+    for segments in [1, 3] {
+        for (spec, label, strategy) in [
+            (spec(segments), None, pre),
+            (spec(segments).replicated(), None, pre),
+            (spec(segments).deletes(&[3, 700]), None, pre),
+            (spec(segments).replicated(), Some("even"), pre),
+            (spec(segments), Some("even"), before),
+            (spec(segments).replicated(), Some("even"), before),
+            (wide(segments), Some("rare"), before),
+            (spec(segments), Some("even"), after),
+            (spec(segments).replicated(), Some("even"), after),
+            (spec(segments).replicated(), Some("rare"), after),
+        ] {
+            let query = query(spec.dim);
+            let fixture = spec.build()?;
+            let label = label.map(|label| fixture.filter(label));
+            let filter: &dyn Query = label.as_ref().map_or(&AllQuery, |filter| filter);
+            for max_probe in [3, 9, 1000] {
+                let search = |scan_waves, prefetch| {
+                    let params = ProbeParams {
+                        max_probe,
+                        filter_strategy: Some(strategy),
+                        prefetch,
+                        scan_waves,
+                        exact_plan: true,
+                        ..routed_exhaustive_params(16)
+                    };
+                    traced_search(&fixture, filter, &query, params, true)
+                };
+                let plain = search(0, Prefetch::default())?;
+                let once = Prefetch {
+                    clusters: 1,
+                    ..Default::default()
+                };
+                let twice = Prefetch {
+                    passes: StepRunner::new(|step| {
+                        step();
+                        step()
+                    }),
+                    ..once
+                };
+                for (waves, prefetch) in [(1, once), (3, once), (3, twice), (0, twice), (40, once)]
+                {
+                    let case = format!(
+                        "{segments} segments, {strategy:?}, probe {max_probe}, {waves} waves, \
+                         {prefetch:?}"
+                    );
+                    let waved = search(waves, prefetch)?;
+                    assert_eq!(waved.hits, plain.hits, "{case}");
+                    if segments > 1 || waves == 0 {
+                        continue;
+                    }
+                    let ranges = fixture.column_ranges()?;
+                    let exact = ranges.exact.clone().unwrap();
+                    let bands: Vec<_> = ranges.bands.iter().flatten().collect();
+                    let doc_ids: Vec<_> = ranges.docs.iter().flatten().collect();
+                    for (at, read) in waved.reads.iter().enumerate() {
+                        let in_band = bands
+                            .iter()
+                            .any(|band| band.start <= read.start && read.end <= band.end);
+                        let in_docs = doc_ids
+                            .iter()
+                            .any(|docs| docs.start <= read.start && read.end <= docs.end);
+                        let after_opening = read.start >= bands[0].end && !in_band && !in_docs;
+                        if !in_band && !in_docs && !exact.contains(&read.start) {
+                            continue;
+                        }
+                        hinted_later_layers += usize::from(after_opening);
+                        let hinted = waved.hints.iter().any(|(before, hint)| {
+                            *before <= at && hint.start <= read.start && read.end <= hint.end
+                        });
+                        assert!(hinted, "{case}: {read:?}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(hinted_later_layers > 0);
+    Ok(())
+}
+
+/// Between the hint of a cluster's rows and their read, other clusters raise the threshold, and the
+/// rows left can cost less to score exactly than to refine. The wave makes the read it hinted for
+/// them.
+#[test]
+fn a_raised_threshold_keeps_the_hinted_read() -> crate::Result<()> {
+    let fixture = FixtureSpec::clustered(Metric::L2, 256, 16, 4096)
+        .schedule(&[1, 4])
+        .label("rare", |ordinal| ordinal % 37 == 0)
+        .paged()
+        .build()?;
+    let filter = fixture.filter("rare");
+    let mut query = vec![0.01; 256];
+    query[3] = 1.0;
+    let search = |scan_waves| {
+        let params = ProbeParams {
+            max_probe: 1000,
+            filter_strategy: Some(VectorFilterStrategy::Pre {
+                uses_fast_fields: false,
+            }),
+            prefetch: prefetching(1),
+            scan_waves,
+            exact_plan: true,
+            ..routed_exhaustive_params(16)
+        };
+        traced_search(&fixture, &filter, &query, params, true)
+    };
+    let exact = fixture.column_ranges()?.exact.clone().unwrap();
+    let waved = search(1)?;
+    let missed = waved.reads.iter().enumerate().filter(|(at, read)| {
+        let hinted = waved
+            .hints
+            .iter()
+            .any(|(before, hint)| before <= at && hint.start <= read.start && read.end <= hint.end);
+        exact.contains(&read.start) && !hinted
+    });
+    assert_eq!(missed.count(), 0);
+    assert_eq!(waved.hits, search(0)?.hits);
     Ok(())
 }

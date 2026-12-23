@@ -123,7 +123,7 @@ pub(crate) struct RouterClusters<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct OpenReads<'a> {
     reader: &'a VectorIndexReader,
-    doc_ids: bool,
+    pub(crate) doc_ids: bool,
     layer0: bool,
 }
 
@@ -223,6 +223,12 @@ impl<'a> RouterClusters<'a> {
 
     pub(crate) fn set_filter(&mut self, filter: DocFilter, segment: &'a SegmentReader) {
         self.gate = RowGate::new(filter, segment.alive_bitset());
+    }
+
+    /// The rows `candidate`'s cluster holds, kept or not; `None` when its entry does not read,
+    /// which opening the cluster reports.
+    pub(crate) fn cluster_rows(&self, candidate: Candidate) -> Option<usize> {
+        self.index.cluster_num_rows(candidate.node as usize).ok()
     }
 
     /// Prepares a cluster chosen by the global router.

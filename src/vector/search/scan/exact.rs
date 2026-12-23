@@ -59,8 +59,9 @@ where
     segment_ord: SegmentOrdinal,
     /// A cluster's DocIds column, read when its selected rows carry no doc ids.
     cluster_docs: Vec<DocId>,
-    /// DocIds columns kept from the passes that score part of a cluster, for the later passes over
-    /// its other rows; taken by the last, so each cluster's column is read from storage once.
+    /// DocIds columns kept from a pass that hints or scores part of a cluster, for the later
+    /// passes over its rows; taken by the last, so each cluster's column is read from storage
+    /// once.
     kept_docs: Vec<(usize, Vec<DocId>)>,
     /// Whether a column read now is kept for a later pass over the same cluster.
     keep_docs: bool,
@@ -472,6 +473,24 @@ where
                 )
             }
         })
+    }
+
+    /// Reads `cluster`'s DocIds column, unless a pass kept it already, and keeps it for the pass
+    /// that scores the cluster, so the rows of its documents can be hinted before that pass.
+    /// Returns whether it read the column: [`Self::prefetch`] hints the rows of one kept before.
+    pub(super) fn keep_cluster_docs(&mut self, cluster: usize) -> crate::Result<bool> {
+        if self.kept_docs.iter().any(|(kept, _)| *kept == cluster) {
+            return Ok(false);
+        }
+        let mut column = Vec::new();
+        self.reader.read_doc_ids(cluster, &mut column)?;
+        self.kept_docs.push((cluster, column));
+        Ok(true)
+    }
+
+    /// Drops the DocIds columns kept for later passes.
+    pub(super) fn drop_kept_docs(&mut self) {
+        self.kept_docs.clear();
     }
 
     /// Hints what [`ExactScorer::score`] reads for `selected` on quantized storage: its documents'

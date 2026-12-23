@@ -2,8 +2,10 @@
 //!
 //! [`search_global`] is the procedure: flat segments finish first, every IVF segment gets a source
 //! of rows, located segments are scanned whole, and the ranked clusters are then scanned in order
-//! until the budget is spent. [`Shared`] is what the scans of all segments work against;
-//! [`Shared::lend`] lends it to one scan at a time.
+//! until the budget is spent, one after the other or in [`waves`]. [`Shared`] is what the scans of
+//! all segments work against; [`Shared::lend`] lends it to one scan at a time.
+
+mod waves;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -36,7 +38,7 @@ use crate::vector::storage::metadata::VectorColMetadata;
 use crate::vector::storage::reader::VectorIndexReader;
 use crate::vector::telemetry::{enter_vector_stage, measure, StageTotals};
 use crate::vector::{Candidate, VectorElement, VectorSegment, VectorStage};
-use crate::{DocId, Result, TantivyError};
+use crate::{DocId, Result};
 
 /// A cluster ranked for the search: its segment's position and the router's candidate.
 type RankedCluster = (usize, Candidate);
@@ -87,6 +89,10 @@ struct Shared<By: Unique> {
     /// Hints each pass's reads, over the clusters of every segment.
     ahead: LookAhead,
     meter: WorkMeter,
+    /// Whether the pruning threshold is made of exact scores: a full top k holds them, or a wave
+    /// that reached a threshold has ended. Until then the rows that hold the top k's places, of
+    /// segments scanned without routing too, may be there by their quantized bounds.
+    exact_threshold: bool,
     /// Whether the admission rate ended the search before its budget.
     recall_reached: bool,
 }
@@ -251,6 +257,7 @@ where
         segments: open,
         open_scan: &open_scan,
         shared: Shared {
+            exact_threshold: topk.as_ref().is_some_and(|topk| topk.len() >= top_n),
             topk,
             rate: None,
             ahead: prefetch.look_ahead(),
@@ -416,13 +423,13 @@ where
         })
     }
 
-    /// Scores layer 0 of `cluster`, whose scan is started.
-    fn probe(&mut self, cluster: Candidate, shared: &mut Shared<G::By>) -> Result<()> {
+    /// Scores layer 0 of `cluster`, whose scan is started. Returns whether it had rows to score.
+    fn probe(&mut self, cluster: Candidate, shared: &mut Shared<G::By>) -> Result<bool> {
         let (GlobalSource::Router(source), Some(scan)) = (&mut self.source, &mut self.scan) else {
             unreachable!("a ranked cluster's segment is routed and its scan is started")
         };
         let _stage = enter_vector_stage(scan.shortlist_stage());
-        let reached = shared.lend(scan, |scan, meter| {
+        shared.lend(scan, |scan, meter| {
             meter.open();
             let Some(rows) = source.probe_global(cluster)? else {
                 return Ok(false);
@@ -430,10 +437,16 @@ where
             let scored = scan.shortlist(&rows)?;
             source.admitted(scored)?;
             meter.rows(scored);
-            Ok::<_, TantivyError>(scan.recall_reached(meter))
-        })?;
-        shared.recall_reached = reached;
-        Ok(())
+            Ok(true)
+        })
+    }
+
+    /// Asks the admission rate whether the clusters not opened yet hold too few of the top k to go
+    /// on.
+    fn check_recall(&mut self, shared: &mut Shared<G::By>) {
+        if let Some(scan) = &mut self.scan {
+            shared.recall_reached = shared.lend(scan, |scan, meter| scan.recall_reached(meter));
+        }
     }
 
     /// Ends the segment's walk and scan. A segment no cluster was opened of has no hits.
@@ -539,7 +552,10 @@ where
             self.shared.rate = Some(RateApsState::new(adaptive));
         }
         self.hint_lookups(&clusters);
-        self.filter_routed(&clusters)?;
+        let waves = self.collector.probe_params.scan_waves;
+        if waves == 0 {
+            self.filter_routed(&clusters)?;
+        }
         let indexes = self.vectors.iter().filter_map(|reader| reader.index());
         let every_cluster = indexes.map(|index| index.num_clusters()).sum();
         let mut window = clusters.len().max(1);
@@ -549,12 +565,10 @@ where
                 // Larger routing windows include the clusters ranked before.
                 clusters.retain(|&(i, cluster)| visited.insert((i, cluster.node)));
             }
-            self.shortlist(&clusters, late_filter)?;
-            self.each_scan(|scan| scan.narrow_shortlist())?;
-            if best_estimates_first() {
-                self.refine_best()?;
+            match waves {
+                0 => self.scan_in_turn(&clusters, late_filter)?,
+                _ => self.scan_in_waves(&clusters, waves)?,
             }
-            self.each_scan(|scan| scan.score_shortlist())?;
             if !late_filter
                 || self.shared.meter.exhausted()
                 || self.filled()
@@ -568,6 +582,17 @@ where
             clusters = self.rank(window)?;
             self.hint_lookups(&clusters);
         }
+    }
+
+    /// Scans `clusters` one after the other, then takes the candidates of all of them through the
+    /// later stages.
+    fn scan_in_turn(&mut self, clusters: &[RankedCluster], late_filter: bool) -> Result<()> {
+        self.shortlist(clusters, late_filter)?;
+        self.each_scan(|scan| scan.narrow_shortlist())?;
+        if best_estimates_first() {
+            self.refine_best()?;
+        }
+        self.each_scan(|scan| scan.score_shortlist())
     }
 
     /// Checks a filter that runs before scoring over the documents of `clusters`.
@@ -614,7 +639,10 @@ where
                 search.start_scan(i)?;
                 search.hint_ahead(clusters, position, &mut hinted)?;
                 let (segment, shared) = search.segment(i);
-                segment.probe(cluster, shared)
+                if segment.probe(cluster, shared)? {
+                    segment.check_recall(shared);
+                }
+                Ok(())
             })?;
             let rate = self.shared.rate.as_mut();
             if !late_filter
@@ -623,8 +651,7 @@ where
             {
                 self.refine_best()?;
                 let (segment, shared) = self.segment(i);
-                let scan = segment.scan.as_mut().expect("the scan of a probed segment");
-                shared.recall_reached = shared.lend(scan, |scan, meter| scan.recall_reached(meter));
+                segment.check_recall(shared);
             }
         }
         Ok(())

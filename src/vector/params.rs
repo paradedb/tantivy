@@ -56,6 +56,10 @@ pub struct ProbeParams {
     pub fixed_probe_cost_rows: f64,
     /// How the search hints the storage it is about to read. Default: no hints.
     pub prefetch: Prefetch,
+    /// Scans the ranked clusters of a search over several segments in this many waves, each twice
+    /// the size of the one before. A wave hints one stage's reads for all of its clusters at once,
+    /// so it waits for storage about once per stage. Default 0, which scans cluster by cluster.
+    pub scan_waves: usize,
 }
 
 /// How a search hints the storage it is about to read. Hints change when bytes arrive, never what
@@ -188,6 +192,7 @@ impl Default for ProbeParams {
             located: LocatedPath::Auto,
             fixed_probe_cost_rows: DEFAULT_FIXED_PROBE_COST_ROWS,
             prefetch: Prefetch::default(),
+            scan_waves: 0,
         }
     }
 }
