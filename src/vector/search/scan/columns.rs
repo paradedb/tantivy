@@ -305,6 +305,22 @@ impl<G: RowKeys> QuantizedCandidates<G> {
         });
     }
 
+    /// Keeps, in place, block `b`'s candidates at `offsets`, which are ascending.
+    pub(crate) fn keep_rows(&mut self, b: usize, offsets: &[u32]) {
+        self.retain(b, |candidates, row| {
+            offsets.binary_search(&candidates.offsets[row]).is_ok()
+        });
+    }
+
+    /// Drops every block.
+    pub(crate) fn clear(&mut self) {
+        self.offsets.clear();
+        self.docs.clear();
+        self.held.clear();
+        self.columns.truncate(0);
+        self.blocks.clear();
+    }
+
     fn retain(&mut self, b: usize, mut keep: impl FnMut(&Self, usize) -> bool) -> usize {
         let (at, docs) = (self.blocks[b].at.clone(), self.blocks[b].docs);
         let mut write = at.start;

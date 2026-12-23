@@ -39,7 +39,7 @@ use crate::error::DataCorruption;
 use crate::query::Weight;
 use crate::schema::Metric;
 use crate::vector::distance::Similarity;
-use crate::vector::filter::MAX_SHORTLIST_FILTER_BATCH_SIZE;
+use crate::vector::filter::{ShortlistFilter, MAX_SHORTLIST_FILTER_BATCH_SIZE};
 use crate::vector::params::Prefetch;
 use crate::vector::router::candidate::Candidate as RankedCandidate;
 use crate::vector::search::cluster_source::{ClusterRows, ClusterSource};
@@ -233,6 +233,7 @@ struct QuantizedState<'a, G: RowKeys> {
     admission_upper: Vec<f32>,
     /// Rows the layer-0 kernel scored, replicas included, before admission pruning.
     layer0_scored: usize,
+    /// Whether the candidates still have to pass a filter, so none may take a slot of the bound.
     late_filter: bool,
     /// Rows admission pruning dropped.
     layer0_admission_pruned: usize,
@@ -318,9 +319,31 @@ impl<'a, G: RowKeys> QuantizedState<'a, G> {
         layer: usize,
         scratch: &mut ReadScratch,
     ) -> crate::Result<(Read, QuantizedClusterReader<'a>)> {
+        self.read_plan_as(None, selected, layer, scratch)
+    }
+
+    /// [`Self::read_plan`], or the read `hinted` for a cluster of which `selected` are the rows
+    /// left. Fewer rows can plan another read, which nothing would have asked storage for.
+    fn read_plan_as(
+        &self,
+        hinted: Option<Read>,
+        selected: &ClusterRows<'_>,
+        layer: usize,
+        scratch: &mut ReadScratch,
+    ) -> crate::Result<(Read, QuantizedClusterReader<'a>)> {
         let cluster = self.layers[layer]
             .reader
             .cluster_in_block(selected.cluster)?;
+        match (hinted, selected.offsets) {
+            (Some(read @ (Read::Exact | Read::Layer(LayerRead::Band))), _) => {
+                return Ok((read, cluster));
+            }
+            (Some(read), Some(offsets)) => {
+                cluster.sparse_cost(offsets, scratch)?;
+                return Ok((read, cluster));
+            }
+            _ => {}
+        }
         let costs = price(
             &cluster,
             self.exact,
@@ -341,13 +364,27 @@ impl<'a, G: RowKeys> QuantizedState<'a, G> {
         exact: impl FnOnce(&ClusterRows<'_>, &mut ReadScratch) -> bool,
         scratch: &mut ReadScratch,
     ) -> bool {
+        self.prefetch_planned(selected, layer, exact, scratch).1
+    }
+
+    /// [`Self::prefetch_layer`], which also returns the read it hinted.
+    fn prefetch_planned(
+        &self,
+        selected: &ClusterRows<'_>,
+        layer: usize,
+        exact: impl FnOnce(&ClusterRows<'_>, &mut ReadScratch) -> bool,
+        scratch: &mut ReadScratch,
+    ) -> (Option<Read>, bool) {
         // An error here is met again, and reported, by the read.
-        match self.read_plan(selected, layer, scratch) {
-            Ok((Read::Exact, _)) => exact(selected, scratch),
-            Ok((Read::Layer(LayerRead::Band), cluster)) => cluster.prefetch_band(),
-            Ok((Read::Layer(LayerRead::Sparse), cluster)) => cluster.prefetch_sparse(&scratch.runs),
-            Err(_) => false,
-        }
+        let Ok((read, cluster)) = self.read_plan(selected, layer, scratch) else {
+            return (None, false);
+        };
+        let started = match read {
+            Read::Exact => exact(selected, scratch),
+            Read::Layer(LayerRead::Band) => cluster.prefetch_band(),
+            Read::Layer(LayerRead::Sparse) => cluster.prefetch_sparse(&scratch.runs),
+        };
+        (Some(read), started)
     }
 
     /// How sparse reads are priced: in full when a test forces plans, so a forced sparse read
@@ -777,6 +814,35 @@ impl RateApsState {
     }
 }
 
+/// Some of a scan's candidates, by block.
+#[derive(Default)]
+struct BestRows {
+    /// A block, and where its rows lie in `offsets` and `at`, and in `docs`.
+    selections: Vec<(usize, Range<usize>, Range<usize>)>,
+    offsets: Vec<u32>,
+    /// The rows' documents, for the blocks that hold their candidates'.
+    docs: Vec<DocId>,
+    /// The rows' places among their block's candidates.
+    at: Vec<usize>,
+}
+
+impl BestRows {
+    /// The rows of the `selection`-th entry of `selections`, picked from `candidates`.
+    fn rows<'s, G: RowKeys>(
+        &'s self,
+        candidates: &'s QuantizedCandidates<G>,
+        selection: usize,
+    ) -> ClusterRows<'s> {
+        let (b, rows, docs) = self.selections[selection].clone();
+        let group = candidates.rows(b);
+        ClusterRows {
+            offsets: Some(&self.offsets[rows]),
+            docs: group.docs.map(|_| &self.docs[docs]),
+            ..group
+        }
+    }
+}
+
 /// The rows of `rows` whose document `unseen` accepts, written to `offsets` and `docs`. It is asked
 /// once per row, in order.
 fn unseen_rows<'s>(
@@ -825,6 +891,13 @@ fn unseen_rows<'s>(
     }
 }
 
+/// A late filter opened over a wave's candidates, before it is checked.
+pub(crate) struct WaveFilter {
+    pub(crate) filter: ShortlistFilter,
+    /// The candidates the filter was opened with, by document.
+    candidates: Vec<(DocId, BlockAddress)>,
+}
+
 /// One segment's IVF scan. A cluster source supplies each cluster's rows; the scan shortlists them
 /// under the segment's quantization, keeps the pruning bound, and scores what is left exactly.
 pub(crate) struct SegmentScan<'a, T, K, C, G = NoKeys>
@@ -846,6 +919,11 @@ where
     /// a document's second copy is dropped before scoring, so each document is decided by the
     /// first opened cluster holding it and never reaches the bound or the heap twice.
     seen: Option<BitSet>,
+    /// While a wave is hinted, `seen` as it will be when each of its clusters is scored: the
+    /// documents of the clusters hinted before it as well. A read is planned for the documents
+    /// left to score, so a hint planned for more of them may name a read the scan does not
+    /// make.
+    seen_in_wave: Option<BitSet>,
     /// Rows dropped as a document's second copy.
     replication_dropped: usize,
     /// A replicated cluster's rows left after dropping previously encountered documents.
@@ -862,10 +940,14 @@ where
     report: ScanReport,
     late_filter: Option<(&'a dyn Weight, &'a SegmentReader, VectorFilterStrategy)>,
     reader: &'a VectorIndexReader,
+    /// What the boundaries of the waves that ended counted, by layer.
+    ended: Vec<LayerReport>,
     /// Hints each pass's reads ahead of it; a global search swaps in the one its segments share.
     ahead: LookAhead,
     /// Hints the late filter's checks.
     filter_ahead: LookAhead,
+    /// The read hinted for each of `by_cluster` at the layer a wave reads next.
+    hinted_reads: Vec<Option<Read>>,
 }
 
 impl<'a, T, K, C, G> SegmentScan<'a, T, K, C, G>
@@ -912,6 +994,8 @@ where
             reader,
             ahead: config.prefetch.look_ahead(),
             filter_ahead: config.prefetch.look_ahead(),
+            ended: vec![LayerReport::default(); layers],
+            hinted_reads: Vec::new(),
             exact: ExactScorer::new(
                 reader,
                 query.query,
@@ -926,6 +1010,7 @@ where
             scratch: ReadScratch::default(),
             seen: (reader.replicated() && config.source_may_repeat_docs)
                 .then(|| BitSet::with_max_value(reader.max_doc())),
+            seen_in_wave: None,
             replication_dropped: 0,
             unseen_offsets: Vec::new(),
             unseen_docs: Vec::new(),
@@ -1022,20 +1107,29 @@ where
         self.ahead = ahead;
     }
 
-    /// Hints the read [`Self::shortlist`] would plan for `rows`, less the documents scored already;
-    /// returns whether storage started any I/O.
+    /// Starts hinting the clusters of a wave, which [`Self::prefetch`] is then given in the order
+    /// they are scored.
+    pub(crate) fn start_wave_hints(&mut self) {
+        self.seen_in_wave.clone_from(&self.seen);
+    }
+
+    /// Ends the hints [`Self::start_wave_hints`] started.
+    pub(crate) fn end_wave_hints(&mut self) {
+        self.seen_in_wave = None;
+    }
+
+    /// Hints the read [`Self::shortlist`] would plan for `rows`, less the documents scored already
+    /// or, while a wave is hinted, scored by then; returns whether storage started any I/O.
     pub(crate) fn prefetch(&mut self, rows: &ClusterRows<'_>) -> bool {
         let Some(state) = &self.quantized else {
             return false;
         };
-        let unseen = self.seen.as_ref().map(|seen| {
-            unseen_rows(
-                |doc| !seen.contains(doc),
-                rows,
-                &mut self.unseen_offsets,
-                &mut self.unseen_docs,
-            )
-        });
+        let (offsets, docs) = (&mut self.unseen_offsets, &mut self.unseen_docs);
+        let unseen = match (&mut self.seen_in_wave, &self.seen) {
+            (Some(seen), _) => Some(unseen_rows(|doc| seen.insert(doc), rows, offsets, docs)),
+            (None, Some(seen)) => Some(unseen_rows(|doc| !seen.contains(doc), rows, offsets, docs)),
+            (None, None) => None,
+        };
         let selected = unseen
             .as_ref()
             .filter(|unseen| unseen.len() != rows.len())
@@ -1061,6 +1155,21 @@ where
             });
         }
         dropped
+    }
+
+    /// Whether a filter runs over the shortlist, after quantized scoring.
+    pub(crate) fn filters_shortlist(&self) -> bool {
+        self.late_filter.is_some()
+    }
+
+    /// Whether rows are pruned against a threshold.
+    pub(crate) fn has_threshold(&self) -> bool {
+        self.bound.shared_threshold().is_some()
+    }
+
+    /// Whether the scan's admission rate may end the search before its budget is spent.
+    pub(crate) fn stops_early(&self) -> bool {
+        self.recall_fraction.is_some()
     }
 
     pub(crate) fn recall_reached(&mut self, meter: &mut WorkMeter) -> bool {
@@ -1098,7 +1207,7 @@ where
         let Some(state) = &self.quantized else {
             return Vec::new();
         };
-        if self.late_filter.is_some() {
+        if state.late_filter {
             return Vec::new();
         }
         let mut candidates = state.candidates.live_candidates(state.segment_ord);
@@ -1117,9 +1226,11 @@ where
         candidates
     }
 
-    pub(crate) fn refine_topk(&mut self, top: &[Candidate]) -> crate::Result<()> {
+    /// The candidates of this scan named in `top`, by block.
+    fn best_rows(&mut self, top: &[Candidate]) -> BestRows {
+        let mut best = BestRows::default();
         let Some(state) = &mut self.quantized else {
-            return Ok(());
+            return best;
         };
         let mut rows: Vec<_> = top
             .iter()
@@ -1127,30 +1238,38 @@ where
             .map(|candidate| candidate.address.block_address)
             .collect();
         if rows.is_empty() {
-            return Ok(());
+            return best;
         }
         rows.sort_unstable();
         state.candidates.order_by_cluster(&mut self.by_cluster);
-        // Each block's selected rows, back to back, and where they start in each column.
-        let mut selections = Vec::with_capacity(self.by_cluster.len().min(rows.len()));
-        let mut offsets = Vec::with_capacity(rows.len());
-        let mut docs = Vec::with_capacity(rows.len());
-        let mut held = Vec::with_capacity(rows.len());
+        let BestRows {
+            selections,
+            offsets,
+            docs,
+            at,
+        } = &mut best;
+        selections.reserve(self.by_cluster.len().min(rows.len()));
+        offsets.reserve(rows.len());
+        docs.reserve(rows.len());
+        at.reserve(rows.len());
         for &b in &self.by_cluster {
             let group = state.candidates.rows(b);
-            let group_held = state.candidates.held(b);
             let group_offsets = group.offsets.unwrap();
             let (first, first_doc) = (offsets.len(), docs.len());
-            // The selected rows' doc ids come with them when the block holds its candidates'.
-            for row in rows.iter().filter(|row| {
-                row.block as usize == group.cluster && group.rows.contains(&(row.row as usize))
+            // `rows` is in block, then row order, so a block's own are together. Their doc ids come
+            // with them when the block holds its candidates'.
+            let start = rows.partition_point(|row| {
+                (row.block as usize, row.row as usize) < (group.cluster, group.rows.start)
+            });
+            for row in rows[start..].iter().take_while(|row| {
+                row.block as usize == group.cluster && (row.row as usize) < group.rows.end
             }) {
                 let offset = row.row - group.rows.start as u32;
-                if let Ok(at) = group_offsets.binary_search(&offset) {
+                if let Ok(place) = group_offsets.binary_search(&offset) {
                     offsets.push(offset);
-                    held.push(group_held.map_or(G::UNREAD, |held| held[at]));
+                    at.push(place);
                     if let Some(group_docs) = group.docs {
-                        docs.push(group_docs[at]);
+                        docs.push(group_docs[place]);
                     }
                 }
             }
@@ -1158,36 +1277,74 @@ where
                 selections.push((b, first..offsets.len(), first_doc..docs.len()));
             }
         }
-        let selected = |candidates: &'_ QuantizedCandidates<G>, selection: usize| {
-            let (b, rows, row_docs) = selections[selection].clone();
-            let group = candidates.rows(b);
-            ClusterRows {
-                cluster: group.cluster,
-                rows: group.rows,
-                offsets: Some(&offsets[rows]),
-                docs: group.docs.map(|_| &docs[row_docs]),
-                centroid: group.centroid,
+        best
+    }
+
+    /// Hints the exact rows of the candidates in `top`, or the DocIds columns of the clusters
+    /// whose documents are not in hand; [`Self::prefetch_best_exact`] then hints those clusters'
+    /// rows.
+    pub(crate) fn prefetch_best(&mut self, top: &[Candidate]) {
+        let best = self.best_rows(top);
+        let Some(state) = &self.quantized else {
+            return;
+        };
+        for selection in 0..best.selections.len() {
+            let rows = best.rows(&state.candidates, selection);
+            self.exact.prefetch(&rows, &mut self.scratch);
+        }
+    }
+
+    /// Hints the exact rows of the candidates named in `top` whose documents are not in hand:
+    /// reads and keeps each such cluster's DocIds column first.
+    pub(crate) fn prefetch_best_exact(&mut self, top: &[Candidate]) -> crate::Result<()> {
+        let best = self.best_rows(top);
+        let Some(state) = &self.quantized else {
+            return Ok(());
+        };
+        for selection in 0..best.selections.len() {
+            let rows = best.rows(&state.candidates, selection);
+            let _fetch = enter_vector_stage(VectorStage::ExactFetch);
+            if rows.docs.is_none() && self.exact.keep_cluster_docs(rows.cluster)? {
+                self.exact.prefetch(&rows, &mut self.scratch);
             }
+        }
+        Ok(())
+    }
+
+    /// Scores the candidates named in `top` exactly, ahead of the rest, to raise the pruning
+    /// threshold.
+    pub(crate) fn refine_topk(&mut self, top: &[Candidate]) -> crate::Result<()> {
+        let best = self.best_rows(top);
+        let Some(state) = &mut self.quantized else {
+            return Ok(());
         };
         // The rest of a refined cluster is scored later; its DocIds column is kept for that pass.
         self.exact.keep_doc_ids(true);
         let mut hinted = 0;
-        for (position, (b, rows, _)) in selections.iter().enumerate() {
+        let mut held = Vec::new();
+        for (position, (b, rows, _)) in best.selections.iter().enumerate() {
             let candidates = &state.candidates;
             self.ahead.advance(
                 &mut hinted,
                 position,
-                selections.len(),
+                best.selections.len(),
                 usize::MAX,
                 |next| {
                     self.exact
-                        .prefetch(&selected(candidates, next), &mut self.scratch)
+                        .prefetch(&best.rows(candidates, next), &mut self.scratch)
                 },
             );
-            let selected = selected(candidates, position);
+            let group_held = candidates.held(*b);
+            held.clear();
+            held.extend(
+                best.at[rows.clone()]
+                    .iter()
+                    .map(|&at| group_held.map_or(G::UNREAD, |held| held[at])),
+            );
+            let selected = best.rows(candidates, position);
             let scored = self.exact.score(
                 &selected,
-                Some(&held[rows.clone()]),
+                Some(&held),
                 &mut self.scratch,
                 &mut self.bound,
                 &mut self.keys,
@@ -1200,7 +1357,9 @@ where
                     .local_rows()
                     .map(|row| BlockAddress::new(selected.cluster as u32, row as u32)),
             );
-            state.candidates.remove_rows(*b, &offsets[rows.clone()]);
+            state
+                .candidates
+                .remove_rows(*b, &best.offsets[rows.clone()]);
         }
         self.exact.keep_doc_ids(false);
         Ok(())
@@ -1414,6 +1573,163 @@ where
         Ok(())
     }
 
+    // --- Waves ---
+
+    /// Opens the late filter over every candidate of the wave whose upper endpoint reaches the
+    /// pruning threshold; `None` without a late filter.
+    pub(crate) fn open_late_filter(&mut self) -> crate::Result<Option<WaveFilter>> {
+        let (Some((weight, segment, _)), Some(state)) = (self.late_filter, &mut self.quantized)
+        else {
+            return Ok(None);
+        };
+        let _filter = enter_vector_stage(VectorStage::NonVectorSearch);
+        let mut candidates = Vec::with_capacity(state.candidates.len());
+        let mut column = Vec::new();
+        for b in 0..state.candidates.blocks() {
+            state.recheck(b, &mut self.bound);
+            let rows = state.candidates.rows(b);
+            let offsets = rows.offsets.expect("a block's rows carry their offsets");
+            let address = |row: u32| BlockAddress::new(rows.cluster as u32, row);
+            match rows.docs {
+                Some(docs) => {
+                    candidates.extend(docs.iter().zip(offsets).map(|(&d, &row)| (d, address(row))))
+                }
+                None if offsets.is_empty() => {}
+                None => {
+                    self.reader.read_doc_ids(rows.cluster, &mut column)?;
+                    candidates.extend(
+                        offsets
+                            .iter()
+                            .map(|&row| (column[row as usize], address(row))),
+                    );
+                }
+            }
+        }
+        let filter = ShortlistFilter::open(weight, segment, &mut candidates)?;
+        Ok(Some(WaveFilter { filter, candidates }))
+    }
+
+    /// Checks the late filter over the wave's candidates and keeps those that match, which may then
+    /// take slots of the bound.
+    pub(crate) fn apply_late_filter(&mut self, filter: WaveFilter) {
+        let _filter = enter_vector_stage(VectorStage::NonVectorSearch);
+        let state = self
+            .quantized
+            .as_mut()
+            .expect("a late filter needs quantization");
+        let WaveFilter {
+            filter,
+            mut candidates,
+        } = filter;
+        filter.retain_matches(&mut candidates);
+        candidates.sort_unstable_by_key(|&(_, address)| address);
+        let mut kept = Vec::new();
+        for b in 0..state.candidates.blocks() {
+            let cluster = state.candidates.block(b).cluster as u32;
+            let first = candidates.partition_point(|(_, address)| address.block < cluster);
+            kept.clear();
+            kept.extend(
+                candidates[first..]
+                    .iter()
+                    .take_while(|(_, address)| address.block == cluster)
+                    .map(|(_, address)| address.row),
+            );
+            state.candidates.keep_rows(b, &kept);
+        }
+        state.late_filter = false;
+    }
+
+    /// Drops the candidates the pruning threshold has risen past, then hints `layer`'s codes of the
+    /// others, or their exact rows where the plan scores them directly. Exact rows whose documents
+    /// are not in hand are hinted by their cluster's DocIds column; [`Self::prefetch_exact_rows`]
+    /// hints the rows themselves once that column is in.
+    pub(crate) fn prefetch_narrow(&mut self, layer: usize) {
+        let Some(state) = &mut self.quantized else {
+            return;
+        };
+        self.hinted_reads.clear();
+        for &b in &self.by_cluster {
+            self.report.layers[layer].recheck_dropped += state.recheck(b, &mut self.bound);
+            let rows = state.candidates.rows(b);
+            let mut read = None;
+            if rows.len() > 0 {
+                (read, _) = state.prefetch_planned(
+                    &rows,
+                    layer,
+                    |rows, scratch| self.exact.prefetch(rows, scratch),
+                    &mut self.scratch,
+                );
+            }
+            self.hinted_reads.push(read);
+        }
+    }
+
+    /// Hints the exact rows that `layer` reads, of the candidates whose documents are not in hand:
+    /// reads and keeps each such cluster's DocIds column first. At `layer` past the last, the rows
+    /// are those of the exact phase.
+    pub(crate) fn prefetch_exact_rows(&mut self, layer: usize) -> crate::Result<()> {
+        let Some(state) = &mut self.quantized else {
+            return Ok(());
+        };
+        for &b in &self.by_cluster {
+            let rows = state.candidates.rows(b);
+            if rows.len() == 0 || rows.docs.is_some() {
+                continue;
+            }
+            if layer < state.layers.len() {
+                let (read, _) = state.read_plan(&rows, layer, &mut self.scratch)?;
+                if read != Read::Exact {
+                    continue;
+                }
+            }
+            let _fetch = enter_vector_stage(VectorStage::ExactFetch);
+            if self.exact.keep_cluster_docs(rows.cluster)? {
+                self.exact.prefetch(&rows, &mut self.scratch);
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops the candidates the pruning threshold has risen past, then hints the exact rows of the
+    /// others, or the DocIds columns of those whose documents are not in hand.
+    pub(crate) fn prefetch_survivors(&mut self) {
+        let Some(state) = &mut self.quantized else {
+            return;
+        };
+        for &b in &self.by_cluster {
+            self.report.exact_recheck_dropped += state.recheck(b, &mut self.bound);
+            let rows = state.candidates.rows(b);
+            if rows.len() > 0 {
+                self.exact.prefetch(&rows, &mut self.scratch);
+            }
+        }
+    }
+
+    /// Ends a wave whose candidates are all scored exactly or dropped: empties the shortlist for
+    /// the next one and keeps what its boundaries counted.
+    pub(crate) fn end_wave(&mut self) {
+        let Some(state) = &mut self.quantized else {
+            return;
+        };
+        state.candidates.clear();
+        state.late_filter = self.late_filter.is_some();
+        self.by_cluster.clear();
+        self.exact.drop_kept_docs();
+        for (index, (layer, ended)) in self
+            .report
+            .layers
+            .iter_mut()
+            .zip(&mut self.ended)
+            .enumerate()
+        {
+            // Layer 0's scored rows are counted over the whole scan.
+            if index > 0 {
+                ended.scored += std::mem::take(&mut layer.scored);
+            }
+            ended.survivors += std::mem::take(&mut layer.survivors);
+        }
+    }
+
     /// The stage the shortlist is built in: layer 0, or the exact scan at full precision.
     pub(crate) fn shortlist_stage(&self) -> VectorStage {
         match self.quantized {
@@ -1423,7 +1739,7 @@ where
     }
 
     /// Orders the candidate blocks by cluster and prunes the shortlist at layer 0's boundary.
-    fn close_shortlist(&mut self) -> crate::Result<()> {
+    pub(crate) fn close_shortlist(&mut self) -> crate::Result<()> {
         let Some(state) = &mut self.quantized else {
             return Ok(());
         };
@@ -1432,7 +1748,7 @@ where
     }
 
     /// The quantized layers after layer 0; none at full precision.
-    fn refining_layers(&self) -> Range<usize> {
+    pub(crate) fn refining_layers(&self) -> Range<usize> {
         1..self
             .quantized
             .as_ref()
@@ -1551,13 +1867,18 @@ where
     /// risen past, so its read is planned and priced on the rest. A block whose survivors are
     /// cheaper to read exactly is scored immediately and retired before the boundary, so no row
     /// counts both as an interval and as an exact score.
-    fn narrow(&mut self, layer: usize) -> crate::Result<()> {
+    pub(crate) fn narrow(&mut self, layer: usize) -> crate::Result<()> {
         let dropped = self.drop_unread();
         let Some(state) = &mut self.quantized else {
             return Ok(());
         };
         self.report.layers[layer].recheck_dropped += dropped;
         let stage = enter_vector_stage(VectorStage::LayerScan(layer as u8));
+        let hinted_reads = std::mem::take(&mut self.hinted_reads);
+        debug_assert!(
+            hinted_reads.is_empty() || hinted_reads.len() == self.by_cluster.len(),
+            "the hinted reads are those of these clusters, in this order"
+        );
         let mut hinted = 0;
         for (position, &b) in self.by_cluster.iter().enumerate() {
             let blocks = self.by_cluster.len();
@@ -1576,7 +1897,9 @@ where
             if group.len() == 0 {
                 continue;
             }
-            let (read, cluster) = state.read_plan(&group, layer, &mut self.scratch)?;
+            let hinted_read = hinted_reads.get(position).copied().flatten();
+            let (read, cluster) =
+                state.read_plan_as(hinted_read, &group, layer, &mut self.scratch)?;
             self.report.layers[layer].count(read, group.len());
             match read {
                 Read::Exact => {
@@ -1639,6 +1962,10 @@ where
         let mut report = self.report;
         report.cross_bound_publishes = self.bound.publishes;
         report.replication_dropped = self.replication_dropped;
+        for (layer, ended) in report.layers.iter_mut().zip(self.ended) {
+            layer.scored += ended.scored;
+            layer.survivors += ended.survivors;
+        }
         if let Some(state) = &self.quantized {
             report.centroid_reads = state.centroid_reads;
             #[cfg(test)]
