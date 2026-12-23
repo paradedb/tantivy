@@ -22,7 +22,7 @@ use crate::vector::test_support::{
 };
 use crate::vector::tests::{exhaustive_params, routed_exhaustive_params};
 use crate::vector::{
-    AdaptiveProbeParams, BlockAddress, ProbeStats, ProbeTermination, RouterKind,
+    AdaptiveProbeParams, BlockAddress, ProbeStats, ProbeTermination, RouterKind, VectorSegment,
     VectorSimilarityFruit, VectorStage,
 };
 use crate::{DocAddress, DocId, Score, SegmentOrdinal};
@@ -1519,6 +1519,37 @@ fn filtered_clusters_read_doc_ids_before_payload() -> crate::Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// Several refinements of a search over all segments score rows of one cluster before its last
+/// pass; its DocIds are read once.
+#[test]
+fn refinements_read_a_clusters_doc_ids_once() -> crate::Result<()> {
+    let fixture = FixtureSpec::clustered(Metric::L2, 64, 16, 2048)
+        .schedule(&[1, 4])
+        .paged()
+        .build()?;
+    let searcher = fixture.index.reader()?.searcher();
+    let segments: Vec<_> = (0..)
+        .zip(searcher.segment_readers())
+        .map(VectorSegment::from)
+        .collect();
+    let weight = fixture.weight(&AllQuery)?;
+    let collector = TopDocs::with_limit(10)
+        .order_by_similarity(fixture.field, vec![0.05; 64])
+        .with_probe_params(routed_exhaustive_params(16))
+        .build_for_segments(weight.as_ref(), &segments, |_| {})?;
+    fixture.clear_reads();
+    collector.collect_segments(weight.as_ref(), &segments, |_| {})?;
+    let log = fixture.reads();
+    let mut read = 0;
+    for column in fixture.column_ranges()?.docs.iter().flatten() {
+        let reads = log.iter().filter(|(_, range)| range == column).count();
+        assert!(reads <= 1, "{column:?} is read {reads} times");
+        read += reads;
+    }
+    assert!(read > 0);
     Ok(())
 }
 
