@@ -91,6 +91,21 @@ impl DictionaryBuilder {
         TermIdMapping { unordered_to_ord }
     }
 
+    /// Returns the terms, indexed by unordered id.
+    #[cfg(feature = "plain_codec")]
+    pub fn terms_by_unordered_id<'a>(&'a self, arena: &'a MemoryArena) -> Vec<&'a [u8]> {
+        let mut terms: Vec<&[u8]> = vec![&[]; self.dict.len()];
+        for (term, addr) in self.dict.iter(arena) {
+            let unordered_id: u32 = arena.read(addr);
+            terms[unordered_id as usize] = term;
+        }
+        terms
+    }
+
+    pub fn num_terms(&self) -> usize {
+        self.dict.len()
+    }
+
     pub(crate) fn mem_usage(&self) -> usize {
         self.dict.mem_usage()
     }

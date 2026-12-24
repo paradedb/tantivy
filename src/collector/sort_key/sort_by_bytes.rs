@@ -303,6 +303,11 @@ mod plain_tests {
         let mut schema_builder = Schema::builder();
         let plain_field = schema_builder.add_bytes_field("plain", plain_bytes_options());
         let dictionary_field = schema_builder.add_bytes_field("dictionary", FAST);
+        let auto_codec = StrColumnCodec::Auto {
+            min_values_per_term: 2,
+        };
+        let auto_field = schema_builder
+            .add_bytes_field("auto", BytesOptions::default().set_fast_codec(auto_codec));
         let index = Index::create_in_ram(schema_builder.build());
         let mut index_writer: IndexWriter = index.writer_for_tests()?;
         index_writer.set_merge_policy(Box::new(NoMergePolicy));
@@ -318,16 +323,22 @@ mod plain_tests {
                         value[15] = segment;
                         Some(value)
                     }
-                    _ => Some(
-                        u128::from(segment * 10 + doc)
-                            .wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835)
-                            .to_be_bytes(),
-                    ),
+                    _ => {
+                        // The last segment repeats its values, so its `auto` column has a
+                        // dictionary.
+                        let key = if segment == 2 { doc % 2 } else { doc };
+                        Some(
+                            u128::from(segment * 10 + key)
+                                .wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835)
+                                .to_be_bytes(),
+                        )
+                    }
                 };
                 let mut document = TantivyDocument::new();
                 if let Some(value) = &value {
                     document.add_bytes(plain_field, value);
                     document.add_bytes(dictionary_field, value);
+                    document.add_bytes(auto_field, value);
                 }
                 index_writer.add_document(document)?;
                 values.push(value);
@@ -336,6 +347,13 @@ mod plain_tests {
         }
         let searcher = index.reader()?.searcher();
         assert_eq!(searcher.segment_readers().len(), 3);
+        let mut num_plain_segments = 0;
+        for segment_reader in searcher.segment_readers() {
+            if segment_reader.fast_fields().plain_bytes("auto")?.is_some() {
+                num_plain_segments += 1;
+            }
+        }
+        assert_eq!(num_plain_segments, 2);
 
         let mut sorted_values: Vec<Vec<u8>> = values.iter().flatten().map(|v| v.to_vec()).collect();
         sorted_values.sort();
@@ -359,7 +377,7 @@ mod plain_tests {
             };
             // A limit of 3 makes the top K computer truncate and prune within a segment.
             for limit in [3, values.len()] {
-                for field_name in ["plain", "dictionary"] {
+                for field_name in ["plain", "dictionary", "auto"] {
                     let top_docs = TopDocs::with_limit(limit)
                         .order_by((SortByBytes::for_field(field_name), comparator));
                     let sorted_bytes: Vec<Option<Vec<u8>>> = searcher

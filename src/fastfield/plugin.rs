@@ -68,6 +68,7 @@ impl SegmentPlugin for FastFieldsPlugin {
             &required_columns,
             merge_row_order,
             ctx.settings.columnar_codec_types(),
+            ctx.target_segment.index().max_codec_conversion_bytes(),
             &mut fast_field_wrt,
             || cancel.wants_cancel(),
         )?;
@@ -325,6 +326,7 @@ mod tests {
             &required_columns,
             StackMergeOrder::stack(&readers).into(),
             &DEFAULT_CODEC_TYPES,
+            columnar::DEFAULT_MAX_CODEC_CONVERSION_BYTES,
             &mut bytes,
             || false,
         )?;

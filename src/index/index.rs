@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::available_parallelism;
 
+use columnar::StrColumnCodec;
 #[cfg(feature = "jitexpr")]
 use jitexpr::compile::ExprCompilationCache;
 
@@ -438,6 +439,20 @@ impl IndexBuilder {
                         sort_by_field.field
                     )));
                 }
+                let fast_field_codec = match entry.field_type() {
+                    FieldType::Str(text_options) => text_options.get_fast_field_codec(),
+                    FieldType::Bytes(bytes_options) => bytes_options.get_fast_field_codec(),
+                    _ => None,
+                };
+                if let Some(codec @ (StrColumnCodec::Plain | StrColumnCodec::Auto { .. })) =
+                    fast_field_codec
+                {
+                    return Err(TantivyError::InvalidArgument(format!(
+                        "Field {} uses the {codec} fast field codec. The index sort needs term \
+                         ordinals, which only the dictionary codec has",
+                        sort_by_field.field
+                    )));
+                }
                 let supported_field_types = [
                     Type::I64,
                     Type::U64,
@@ -502,6 +517,7 @@ pub struct Index {
     expr_compilation_cache: ExprCompilationCache,
     ivf_clusterer: Arc<dyn IvfClusterer>,
     ivf_router: RouterKind,
+    max_codec_conversion_bytes: u64,
 }
 
 impl Index {
@@ -631,6 +647,7 @@ impl Index {
             } else {
                 RouterKind::default()
             },
+            max_codec_conversion_bytes: columnar::DEFAULT_MAX_CODEC_CONVERSION_BYTES,
         }
     }
 
@@ -990,6 +1007,18 @@ impl Index {
     /// Not persisted: set it again after every open.
     pub fn set_ivf_router(&mut self, router: RouterKind) {
         self.ivf_router = router;
+    }
+
+    /// Sets the memory a merge can hold to convert one fast field column to the merged codec.
+    ///
+    /// Set it before a writer is created. A writer keeps its own copy of the index.
+    /// Not persisted: set it again after every open.
+    pub fn set_max_codec_conversion_bytes(&mut self, max_codec_conversion_bytes: u64) {
+        self.max_codec_conversion_bytes = max_codec_conversion_bytes;
+    }
+
+    pub(crate) fn max_codec_conversion_bytes(&self) -> u64 {
+        self.max_codec_conversion_bytes
     }
 
     /// The clusterer vector merges use once they cross the IVF threshold.

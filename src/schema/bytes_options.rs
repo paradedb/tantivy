@@ -21,6 +21,7 @@ pub struct BytesOptions {
 /// - `false`: not a fast field.
 /// - `true`: a fast field with the dictionary codec.
 /// - `{"codec": "plain"}`: a fast field with the given codec. The key is optional.
+/// - `{"codec": {"auto": {"min_values_per_term": 12}}}`: a fast field with the auto codec.
 mod fast_field_bytes_options_serde {
     use columnar::StrColumnCodec;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -154,7 +155,8 @@ impl BytesOptions {
     /// The field also becomes a fast field.
     ///
     /// The plain codec stores the values without term ordinals. It is better suited to fields
-    /// with a high cardinality.
+    /// with a high cardinality. The auto codec picks one of the two for each segment, from its
+    /// values.
     #[must_use]
     pub fn set_fast_codec(mut self, codec: StrColumnCodec) -> BytesOptions {
         self.fast = Some(codec);

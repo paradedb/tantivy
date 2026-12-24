@@ -21,6 +21,9 @@ downcast-rs = "2.0.1"
 rand = "0.9"
 # OnPair16 string compression, used by the plain codec of Str and Bytes columns.
 onpair = { version = "0.2.1", optional = true }
+# Hash table of the plain values that an auto codec merge converts to a dictionary.
+hashbrown = { version = "0.17", default-features = false, optional = true }
+rustc-hash = { version = "2.1.0", optional = true }
 
 [dev-dependencies]
 proptest = "1"
@@ -74,4 +77,4 @@ paradedb = []
 zstd-compression = ["sstable/zstd-compression"]
 # Compresses the blocks of plain-encoded Str and Bytes columns with OnPair16.
 # Without it, blocks are written raw, and reading an OnPair16 block returns an error.
-plain_codec = ["dep:onpair"]
+plain_codec = ["dep:onpair", "dep:hashbrown", "dep:rustc-hash"]
