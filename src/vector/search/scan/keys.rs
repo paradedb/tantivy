@@ -235,9 +235,11 @@ impl GroupKeys {
                         DynamicColumn::Str(column) => KeyColumn::Terms(column.into()),
                         DynamicColumn::Bytes(column) => KeyColumn::Terms(column),
                         #[cfg(feature = "plain_codec")]
-                        DynamicColumn::PlainStr(column) => KeyColumn::Plain(column.reader()),
+                        DynamicColumn::PlainStr(column) => KeyColumn::Plain(column.sparse_reader()),
                         #[cfg(feature = "plain_codec")]
-                        DynamicColumn::PlainBytes(column) => KeyColumn::Plain(column.reader()),
+                        DynamicColumn::PlainBytes(column) => {
+                            KeyColumn::Plain(column.sparse_reader())
+                        }
                         _ => unreachable!("a term column opens as bytes or str"),
                     }
                 }
@@ -394,5 +396,63 @@ impl RowKeys for GroupKeys {
 
     fn report(&self) -> Option<DistinctReport> {
         Some(self.report)
+    }
+}
+
+#[cfg(all(test, feature = "plain_codec"))]
+mod tests {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    use super::*;
+    use crate::index::IndexSettings;
+    use crate::schema::{BytesOptions, SchemaBuilder};
+    use crate::vector::storage::io::test_support::PagedDirectory;
+    use crate::{Index, IndexWriter, TantivyDocument};
+
+    #[test]
+    fn plain_key_read_does_not_load_its_block() -> crate::Result<()> {
+        const NUM_DOCS: usize = 4_096;
+        const KEY_NUM_BYTES: usize = 16;
+        let mut schema_builder = SchemaBuilder::new();
+        let field = schema_builder.add_bytes_field(
+            "key",
+            BytesOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let directory = PagedDirectory::default();
+        let index = Index::create(
+            directory.clone(),
+            schema_builder.build(),
+            IndexSettings::default(),
+        )?;
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        // Random keys do not compress, so the codec writes them in a fixed block.
+        let mut rng = StdRng::seed_from_u64(7);
+        for _ in 0..NUM_DOCS {
+            let mut doc = TantivyDocument::default();
+            doc.add_bytes(field, &rng.random::<[u8; KEY_NUM_BYTES]>());
+            writer.add_document(doc)?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let key = DistinctKey {
+            field,
+            nulls: Nulls::Group,
+        };
+        let mut keys = GroupKeys::open(searcher.segment_reader(0), key)?;
+
+        directory.fast_reads.lock().unwrap().clear();
+        let first_key = keys.read(0)?;
+        let last_key = keys.read(NUM_DOCS as DocId - 1)?;
+        assert_ne!(first_key.0, last_key.0);
+        let num_bytes_read: usize = directory
+            .fast_reads
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, range)| range.len())
+            .sum();
+        assert!(num_bytes_read < NUM_DOCS * KEY_NUM_BYTES / 10);
+        Ok(())
     }
 }

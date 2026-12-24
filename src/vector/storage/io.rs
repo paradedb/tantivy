@@ -187,12 +187,13 @@ pub(crate) mod test_support {
         prepare()
     }
 
-    /// Records vector read requests against a PostgreSQL-sized page geometry.
+    /// Records vector and fast field read requests against a PostgreSQL-sized page geometry.
     #[derive(Clone, Debug, Default)]
     pub(crate) struct PagedDirectory {
         inner: RamDirectory,
         pub(crate) reads: ReadLog,
         pub(crate) centroid_reads: ReadLog,
+        pub(crate) fast_reads: ReadLog,
         pub(crate) read_kinds: Arc<Mutex<Vec<VectorReadKind>>>,
     }
     #[derive(Debug)]
@@ -238,6 +239,12 @@ pub(crate) mod test_support {
                 Ok(Arc::new(PagedFile {
                     inner,
                     reads: self.centroid_reads.clone(),
+                    read_kinds: Arc::default(),
+                }))
+            } else if path.extension().is_some_and(|ext| ext == "fast") {
+                Ok(Arc::new(PagedFile {
+                    inner,
+                    reads: self.fast_reads.clone(),
                     read_kinds: Arc::default(),
                 }))
             } else {

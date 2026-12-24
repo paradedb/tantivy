@@ -1,8 +1,11 @@
 use std::io;
 
-use super::block::encode_block;
+use super::block::{BLOCK_KIND_FIXED, encode_block};
 use super::block_index::PlainBlockIndexBuilder;
-use super::{PLAIN_FOOTER_NUM_BYTES, PLAIN_FORMAT_VERSION};
+use super::{
+    PLAIN_FOOTER_NUM_BYTES, PLAIN_FORMAT_VERSION_WITH_FIXED_BLOCKS,
+    PLAIN_FORMAT_VERSION_WITHOUT_FIXED_BLOCKS,
+};
 use crate::column_index::{SerializableColumnIndex, serialize_column_index};
 use crate::columnar::PLAIN_CODEC_VERSION;
 
@@ -29,6 +32,7 @@ pub(crate) struct PlainColumnSerializer<W: io::Write> {
     encoded_block: Vec<u8>,
     scratch: Vec<u8>,
     block_index: PlainBlockIndexBuilder,
+    has_fixed_block: bool,
 }
 
 impl<W: io::Write> PlainColumnSerializer<W> {
@@ -40,6 +44,7 @@ impl<W: io::Write> PlainColumnSerializer<W> {
             encoded_block: Vec::new(),
             scratch: Vec::new(),
             block_index: PlainBlockIndexBuilder::default(),
+            has_fixed_block: false,
         }
     }
 
@@ -94,6 +99,7 @@ impl<W: io::Write> PlainColumnSerializer<W> {
             &mut self.encoded_block,
             &mut self.scratch,
         )?;
+        self.has_fixed_block |= self.encoded_block[0] == BLOCK_KIND_FIXED;
         self.wrt.write_all(&self.encoded_block)?;
         self.block_index
             .push_block(num_values as u32, self.encoded_block.len() as u64);
@@ -121,7 +127,11 @@ impl<W: io::Write> PlainColumnSerializer<W> {
         let mut footer = [0u8; PLAIN_FOOTER_NUM_BYTES];
         footer[0..4].copy_from_slice(&(block_index_bytes.len() as u32).to_le_bytes());
         footer[4..8].copy_from_slice(&column_index_num_bytes.to_le_bytes());
-        footer[8] = PLAIN_FORMAT_VERSION;
+        footer[8] = if self.has_fixed_block {
+            PLAIN_FORMAT_VERSION_WITH_FIXED_BLOCKS
+        } else {
+            PLAIN_FORMAT_VERSION_WITHOUT_FIXED_BLOCKS
+        };
         self.wrt.write_all(&footer)?;
         Ok(())
     }

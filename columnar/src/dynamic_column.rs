@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::column::{BytesColumn, Column, StrColumn};
 #[cfg(feature = "plain_codec")]
-use crate::column::{PlainBytesColumn, PlainStrColumn};
+use crate::column::{PlainBytesColumn, PlainStrColumn, first_block_fixed_value_num_bytes};
 use crate::column_values::{StrictlyMonotonicFn, monotonic_map_column};
 use crate::columnar::{ColumnType, ColumnTypeAndCodec, StrColumnCodec};
 use crate::{Cardinality, ColumnIndex, ColumnValues, NumericalType, Version};
@@ -334,6 +334,16 @@ impl DynamicColumnHandle {
     /// Returns the codec of `Str` and `Bytes` columns, and `None` for other column types.
     pub fn str_codec(&self) -> Option<StrColumnCodec> {
         self.column_type_and_codec.str_codec()
+    }
+
+    /// Returns the value length of the first block of a plain column if it is a fixed block, and
+    /// `None` for other columns. Reads only the header of the block.
+    #[cfg(feature = "plain_codec")]
+    pub fn first_block_fixed_value_num_bytes(&self) -> io::Result<Option<usize>> {
+        if !self.column_type_and_codec.is_plain() {
+            return Ok(None);
+        }
+        first_block_fixed_value_num_bytes(&self.file_slice)
     }
 
     #[doc(hidden)]

@@ -11,12 +11,15 @@ use std::sync::Arc;
 use common::BinarySerializable;
 pub use dictionary_encoded::{BytesColumn, StrColumn};
 #[cfg(feature = "plain_codec")]
-pub(crate) use plain::PlainColumnSerializer;
-#[cfg(feature = "plain_codec")]
 #[doc(hidden)]
 pub use plain::{PlainBlock, encode_block as encode_plain_block};
 #[cfg(feature = "plain_codec")]
-pub use plain::{PlainBytesColumn, PlainStrColumn, PlainValueReader};
+pub use plain::{
+    PlainBytesColumn, PlainStrColumn, PlainValueReader, PlainValues,
+    plain_candidate_read_cost_in_values,
+};
+#[cfg(feature = "plain_codec")]
+pub(crate) use plain::{PlainColumnSerializer, first_block_fixed_value_num_bytes};
 pub(crate) use serialize::serialize_generated_tie_breaker_column;
 pub use serialize::{
     open_column_str, open_column_u64, open_column_u128, open_column_u128_as_compact_u64,
