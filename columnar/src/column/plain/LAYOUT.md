@@ -1,7 +1,8 @@
 # Plain column layout
 
-`str` and `bytes` columns have one of two codecs. The codec is part of the configuration: it is
-never detected from the data.
+`str` and `bytes` columns have one of two codecs. The configuration sets the codec. With the
+`auto` codec, the codec of each column is picked from its values, when the column is written and
+again at every merge. The column key tells which codec a column uses.
 
 - **Dictionary** (default): a sorted term dictionary (sstable) and a column of term ordinals.
 - **Plain**: the values themselves, without term ordinals. Better suited to columns with a

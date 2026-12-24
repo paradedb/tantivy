@@ -324,10 +324,12 @@ impl DynamicColumnHandle {
             _ => {}
         }
         #[cfg(not(feature = "plain_codec"))]
-        assert!(
-            !self.column_type_and_codec.is_plain(),
-            "opening a plain-encoded column requires the `plain_codec` feature"
-        );
+        if self.column_type_and_codec.is_plain() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the column uses the plain codec, which needs the `plain_codec` feature",
+            ));
+        }
         self.open_internal(self.file_slice.clone())
     }
 

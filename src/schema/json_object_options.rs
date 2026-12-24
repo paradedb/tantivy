@@ -44,7 +44,7 @@ impl JsonFastField {
 /// The `JsonObjectOptions` make it possible to
 /// configure how a json object field should be indexed and stored.
 ///
-/// Invariant: the fast field codec, if any, is never `StrColumnCodec::Plain`.
+/// Invariant: the fast field codec, if any, is always `StrColumnCodec::Dictionary`.
 /// It is checked on deserialization (error) and in `From<TextOptions>` (panic).
 /// The other constructors and setters only produce the dictionary codec.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -119,10 +119,11 @@ fn validate_json_fast_field_options(
     let Some(fast_field_options) = fast_field_options else {
         return Ok(());
     };
-    if fast_field_options.codec == StrColumnCodec::Plain {
-        return Err(TantivyError::InvalidArgument(
-            "the plain fast field codec is not supported for JSON fields".to_string(),
-        ));
+    let codec = fast_field_options.codec;
+    if codec != StrColumnCodec::Dictionary {
+        return Err(TantivyError::InvalidArgument(format!(
+            "the {codec} fast field codec is not supported for JSON fields"
+        )));
     }
     Ok(())
 }
@@ -493,8 +494,8 @@ where
 
 /// # Panics
 ///
-/// Panics if the text options use the plain fast field codec, as it is not supported for JSON
-/// fields.
+/// Panics if the text options use a fast field codec other than the dictionary codec, as it is
+/// not supported for JSON fields.
 impl From<TextOptions> for JsonObjectOptions {
     fn from(text_options: TextOptions) -> Self {
         if let Err(error) = validate_json_fast_field_options(text_options.fast.as_ref()) {
@@ -582,16 +583,25 @@ mod tests {
 
     #[test]
     fn test_plain_codec_rejected_on_deserialization() {
-        let result: Result<JsonObjectOptions, _> = serde_json::from_value(serde_json::json!({
-            "stored": false,
-            "indexing": null,
-            "fast": { "codec": "plain" }
-        }));
-        let error = result.expect_err("the plain codec should be rejected for JSON fields");
-        assert!(
-            error.to_string().contains("not supported for JSON fields"),
-            "unexpected error: {error}"
-        );
+        for codec in [
+            StrColumnCodec::Plain,
+            StrColumnCodec::Auto {
+                min_values_per_term: 4,
+            },
+        ] {
+            let result: Result<JsonObjectOptions, _> = serde_json::from_value(serde_json::json!({
+                "stored": false,
+                "indexing": null,
+                "fast": { "codec": codec }
+            }));
+            let error = result.expect_err("the codec should be rejected for JSON fields");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("the {codec} fast field codec is not supported")),
+                "unexpected error: {error}"
+            );
+        }
     }
 
     #[test]

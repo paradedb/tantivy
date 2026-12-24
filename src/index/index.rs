@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::available_parallelism;
 
+use columnar::StrColumnCodec;
 #[cfg(feature = "jitexpr")]
 use jitexpr::compile::ExprCompilationCache;
 
@@ -435,6 +436,20 @@ impl IndexBuilder {
                     return Err(TantivyError::InvalidArgument(format!(
                         "Field {} is no fast field. Field needs to be a single value fast field \
                          to be used to sort an index",
+                        sort_by_field.field
+                    )));
+                }
+                let fast_field_codec = match entry.field_type() {
+                    FieldType::Str(text_options) => text_options.get_fast_field_codec(),
+                    FieldType::Bytes(bytes_options) => bytes_options.get_fast_field_codec(),
+                    _ => None,
+                };
+                if let Some(codec @ (StrColumnCodec::Plain | StrColumnCodec::Auto { .. })) =
+                    fast_field_codec
+                {
+                    return Err(TantivyError::InvalidArgument(format!(
+                        "Field {} uses the {codec} fast field codec. The index sort needs term \
+                         ordinals, which only the dictionary codec has",
                         sort_by_field.field
                     )));
                 }

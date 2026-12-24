@@ -46,24 +46,64 @@ impl TermCache {
     pub fn from_dictionary<TSSTable: SSTable>(
         dictionary: &Dictionary<TSSTable>,
     ) -> io::Result<TermCache> {
+        let mut term_cache = TermCache::with_capacity(dictionary.num_terms());
+        term_cache.push_dictionary_terms(dictionary)?;
+        Ok(term_cache)
+    }
+
+    /// Returns `None` if the terms take more than `max_num_bytes`.
+    #[cfg(feature = "plain_codec")]
+    pub(crate) fn from_dictionary_with_max_num_bytes<TSSTable: SSTable>(
+        dictionary: &Dictionary<TSSTable>,
+        max_num_bytes: u64,
+    ) -> io::Result<Option<TermCache>> {
         let num_terms = dictionary.num_terms();
+        let offsets_num_bytes = ((num_terms + 1) * size_of::<usize>()) as u64;
+        if offsets_num_bytes > max_num_bytes {
+            return Ok(None);
+        }
+        let mut num_term_bytes: u64 = 0;
+        let mut term_stream = dictionary.stream()?;
+        while term_stream.advance() {
+            num_term_bytes += term_stream.key().len() as u64;
+            if offsets_num_bytes + num_term_bytes > max_num_bytes {
+                return Ok(None);
+            }
+        }
         let mut term_cache = TermCache::with_capacity(num_terms);
+        term_cache.term_bytes.reserve_exact(num_term_bytes as usize);
+        term_cache.push_dictionary_terms(dictionary)?;
+        Ok(Some(term_cache))
+    }
+
+    /// The cache must be empty, so that the index of a term is its term ordinal.
+    fn push_dictionary_terms<TSSTable: SSTable>(
+        &mut self,
+        dictionary: &Dictionary<TSSTable>,
+    ) -> io::Result<()> {
+        let num_terms = dictionary.num_terms();
         // The stream returns the terms in term ordinal order, starting at 0.
         let mut term_stream = dictionary.stream()?;
         while term_stream.advance() {
-            term_cache.push(term_stream.key());
+            self.push(term_stream.key());
         }
-        if term_cache.num_terms() != num_terms {
+        if self.num_terms() != num_terms {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
                     "the dictionary seem corrupted. streamed through {} terms, yet its metadata \
                      suggested {num_terms}",
-                    term_cache.num_terms()
+                    self.num_terms()
                 ),
             ));
         }
-        Ok(term_cache)
+        Ok(())
+    }
+
+    /// Returns the number of bytes allocated by the cache.
+    #[cfg(feature = "plain_codec")]
+    pub(crate) fn num_allocated_bytes(&self) -> usize {
+        self.term_bytes.capacity() + self.offsets.capacity() * size_of::<usize>()
     }
 
     /// Returns the number of terms.

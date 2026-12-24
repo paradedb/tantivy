@@ -57,16 +57,16 @@ pub(super) fn merge_fast_field_options(
     })
 }
 
-/// Returns the codec of two combined fast field options: the plain codec takes precedence over
-/// the default dictionary codec.
+/// Returns the codec of two combined fast field options. The plain codec takes precedence over
+/// the auto codec, and the auto codec over the default dictionary codec.
 pub(super) fn merge_str_column_codecs(
     left: StrColumnCodec,
     right: StrColumnCodec,
 ) -> StrColumnCodec {
-    if left == StrColumnCodec::Plain || right == StrColumnCodec::Plain {
-        StrColumnCodec::Plain
-    } else {
-        StrColumnCodec::Dictionary
+    match (left, right) {
+        (StrColumnCodec::Plain, _) | (_, StrColumnCodec::Plain) => StrColumnCodec::Plain,
+        (StrColumnCodec::Auto { .. }, _) => left,
+        _ => right,
     }
 }
 
@@ -223,7 +223,8 @@ impl TextOptions {
     /// tokenizer and the codec can be set in any order.
     ///
     /// The plain codec stores the values without term ordinals. It is better suited to fields
-    /// with a high cardinality.
+    /// with a high cardinality. The auto codec picks one of the two for each segment, from its
+    /// values.
     #[must_use]
     pub fn set_fast_codec(mut self, codec: StrColumnCodec) -> TextOptions {
         let fast_options = self.fast.get_or_insert_with(FastFieldTextOptions::default);
@@ -703,6 +704,22 @@ mod tests {
         ] {
             assert_eq!(options.get_fast_field_codec(), Some(StrColumnCodec::Plain));
             assert_eq!(options.get_fast_field_tokenizer_name(), Some("default"));
+        }
+        let auto_options = TextOptions::default().set_fast_codec(StrColumnCodec::DEFAULT_AUTO);
+        let dictionary_options: TextOptions = FAST.into();
+        for (other_options, expected_codec) in [
+            (dictionary_options, StrColumnCodec::DEFAULT_AUTO),
+            (
+                TextOptions::default().set_fast_codec(StrColumnCodec::Plain),
+                StrColumnCodec::Plain,
+            ),
+        ] {
+            for options in [
+                auto_options.clone() | other_options.clone(),
+                other_options | auto_options.clone(),
+            ] {
+                assert_eq!(options.get_fast_field_codec(), Some(expected_codec));
+            }
         }
         assert_eq!(TextOptions::default().get_fast_field_codec(), None);
     }

@@ -202,6 +202,7 @@ pub(crate) fn get_doc_id_mapping_from_field(
 
 #[cfg(test)]
 mod tests_indexsorting {
+    use columnar::StrColumnCodec;
     use common::DateTime;
 
     use crate::collector::TopDocs;
@@ -745,6 +746,41 @@ mod tests_indexsorting {
 
             let error = Index::builder()
                 .schema(schema)
+                .settings(settings)
+                .create_in_ram()
+                .unwrap_err();
+            assert!(matches!(error, TantivyError::InvalidArgument(_)));
+        }
+    }
+
+    #[test]
+    fn test_index_builder_rejects_plain_codec_sort_by_field() {
+        let mut schema_builder = Schema::builder();
+        schema_builder.add_text_field(
+            "text",
+            TextOptions::default()
+                .set_fast_no_tokenizer()
+                .set_fast_codec(StrColumnCodec::Plain),
+        );
+        schema_builder.add_bytes_field(
+            "bytes",
+            BytesOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        schema_builder.add_bytes_field(
+            "auto_bytes",
+            BytesOptions::default().set_fast_codec(StrColumnCodec::DEFAULT_AUTO),
+        );
+        let schema = schema_builder.build();
+        for field in ["text", "bytes", "auto_bytes"] {
+            let settings = IndexSettings {
+                sort_by_field: Some(IndexSortByField {
+                    field: field.to_string(),
+                    order: Order::Asc,
+                }),
+                ..Default::default()
+            };
+            let error = Index::builder()
+                .schema(schema.clone())
                 .settings(settings)
                 .create_in_ram()
                 .unwrap_err();

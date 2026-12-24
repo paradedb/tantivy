@@ -931,6 +931,401 @@ mod plain {
     }
 }
 
+#[cfg(feature = "plain_codec")]
+mod auto {
+    use super::*;
+    use crate::{PlainBytesColumn, RowAddr, StrColumnCodec};
+
+    const AUTO_4: StrColumnCodec = StrColumnCodec::Auto {
+        min_values_per_term: 4,
+    };
+
+    /// Builds a columnar with a single `Str` column `texts`, with `rows` the values of each row.
+    fn make_columnar(codec: StrColumnCodec, rows: &[Vec<String>]) -> ColumnarReader {
+        let rows: Vec<Vec<&str>> = rows
+            .iter()
+            .map(|row_values| row_values.iter().map(String::as_str).collect())
+            .collect();
+        let rows: Vec<&[&str]> = rows.iter().map(Vec::as_slice).collect();
+        make_text_columnar_single_column("texts", codec, &rows)
+    }
+
+    /// One value per row. `num_rows` values cycle over the terms `{prefix}0..{prefix}{n}`.
+    fn cycling_rows(prefix: &str, num_rows: usize, num_terms: usize) -> Vec<Vec<String>> {
+        (0..num_rows)
+            .map(|row_id| vec![format!("{prefix}{}", row_id % num_terms)])
+            .collect()
+    }
+
+    /// Merges `columnars`, with the column `texts` required with `required_codec`.
+    fn merge(
+        columnars: &[&ColumnarReader],
+        required_codec: StrColumnCodec,
+        merge_row_order: MergeRowOrder,
+    ) -> Vec<u8> {
+        let required_columns = [("texts".to_string(), ColumnTypeAndCodec::Str(required_codec))];
+        let mut buffer: Vec<u8> = Vec::new();
+        crate::columnar::merge_columnar_with_codecs(
+            columnars,
+            &required_columns,
+            merge_row_order,
+            &crate::DEFAULT_CODEC_TYPES,
+            &mut buffer,
+            || false,
+        )
+        .unwrap();
+        buffer
+    }
+
+    fn stack(columnars: &[&ColumnarReader]) -> MergeRowOrder {
+        MergeRowOrder::Stack(StackMergeOrder::stack(columnars))
+    }
+
+    /// Returns the codec of the column `texts` and the values of each of its rows.
+    fn texts(buffer: Vec<u8>) -> (StrColumnCodec, Vec<Vec<String>>) {
+        let columnar = ColumnarReader::open(buffer).unwrap();
+        let handles = columnar.read_columns("texts").unwrap();
+        assert_eq!(handles.len(), 1);
+        let codec = handles[0].str_codec().unwrap();
+        let mut values_per_row: Vec<Vec<String>> = Vec::new();
+        match handles[0].open().unwrap() {
+            DynamicColumn::Str(str_column) => {
+                for row_id in 0..columnar.num_docs() {
+                    let row_values = str_column
+                        .term_ords(row_id)
+                        .map(|term_ord| {
+                            let mut value = String::new();
+                            str_column.ord_to_str(term_ord, &mut value).unwrap();
+                            value
+                        })
+                        .collect();
+                    values_per_row.push(row_values);
+                }
+            }
+            DynamicColumn::PlainStr(plain_str_column) => {
+                let plain_bytes_column = PlainBytesColumn::from(plain_str_column);
+                let mut reader = plain_bytes_column.reader();
+                for row_id in 0..columnar.num_docs() {
+                    let mut row_values: Vec<String> = Vec::new();
+                    reader
+                        .for_each_value(row_id, |value| {
+                            row_values.push(String::from_utf8(value.to_vec()).unwrap())
+                        })
+                        .unwrap();
+                    values_per_row.push(row_values);
+                }
+            }
+            _ => panic!("expected a str column"),
+        }
+        (codec, values_per_row)
+    }
+
+    fn concat(rows_per_columnar: &[&[Vec<String>]]) -> Vec<Vec<String>> {
+        rows_per_columnar.concat()
+    }
+
+    #[test]
+    fn test_merge_auto_dictionary_inputs_count_terms() {
+        // 40 values. The upper bound of 20 terms does not decide.
+        for (prefix2, expected_codec) in [
+            // The same 10 terms in both inputs.
+            ("a", StrColumnCodec::Dictionary),
+            // 20 terms.
+            ("b", StrColumnCodec::Plain),
+        ] {
+            let rows1 = cycling_rows("a", 20, 10);
+            let rows2 = cycling_rows(prefix2, 20, 10);
+            let columnar1 = make_columnar(StrColumnCodec::Dictionary, &rows1);
+            let columnar2 = make_columnar(StrColumnCodec::Dictionary, &rows2);
+            let columnars = &[&columnar1, &columnar2];
+            let merged = merge(columnars, AUTO_4, stack(columnars));
+            assert_eq!(merged, merge(columnars, expected_codec, stack(columnars)));
+            assert_eq!(texts(merged), (expected_codec, concat(&[&rows1, &rows2])));
+        }
+    }
+
+    #[test]
+    fn test_merge_auto_plain_inputs_to_dictionary() {
+        // Each input has 10 distinct values, so `Auto` makes it plain. The merge has 5 values per
+        // term.
+        let rows = cycling_rows("key", 10, 10);
+        let plain_columnars: Vec<ColumnarReader> =
+            (0..5).map(|_| make_columnar(AUTO_4, &rows)).collect();
+        for plain_columnar in &plain_columnars {
+            assert_eq!(
+                plain_columnar.read_columns("texts").unwrap()[0].str_codec(),
+                Some(StrColumnCodec::Plain)
+            );
+        }
+        let dictionary_columnars: Vec<ColumnarReader> = (0..5)
+            .map(|_| make_columnar(StrColumnCodec::Dictionary, &rows))
+            .collect();
+        let plain_columnars: Vec<&ColumnarReader> = plain_columnars.iter().collect();
+        let dictionary_columnars: Vec<&ColumnarReader> = dictionary_columnars.iter().collect();
+        let merged = merge(&plain_columnars, AUTO_4, stack(&plain_columnars));
+        // The plain inputs are converted to exactly the dictionary encoded inputs.
+        assert_eq!(
+            merged,
+            merge(
+                &dictionary_columnars,
+                StrColumnCodec::Dictionary,
+                stack(&dictionary_columnars)
+            )
+        );
+        assert_eq!(
+            texts(merged),
+            (StrColumnCodec::Dictionary, [&rows[..]; 5].concat())
+        );
+    }
+
+    #[test]
+    fn test_merge_auto_mixed_inputs() {
+        // (plain rows, dictionary rows, expected codec)
+        let cases = [
+            // At most 10 terms for 65 values, so the upper bound decides.
+            (
+                cycling_rows("p", 5, 5),
+                cycling_rows("d", 60, 5),
+                StrColumnCodec::Dictionary,
+            ),
+            // 30 distinct plain values for 40 values, so the plain values decide.
+            (
+                cycling_rows("p", 30, 30),
+                cycling_rows("d", 10, 5),
+                StrColumnCodec::Plain,
+            ),
+            // 5 terms for 30 values, so the count of the merged terms decides.
+            (
+                cycling_rows("d", 20, 5),
+                cycling_rows("d", 10, 5),
+                StrColumnCodec::Dictionary,
+            ),
+        ];
+        for (plain_rows, dictionary_rows, expected_codec) in cases {
+            let plain_columnar = make_columnar(StrColumnCodec::Plain, &plain_rows);
+            let dictionary_columnar = make_columnar(StrColumnCodec::Dictionary, &dictionary_rows);
+            let columnars = &[&plain_columnar, &dictionary_columnar];
+            let merged = merge(columnars, AUTO_4, stack(columnars));
+            assert_eq!(
+                texts(merged.clone()),
+                (expected_codec, concat(&[&plain_rows, &dictionary_rows]))
+            );
+            if expected_codec == StrColumnCodec::Dictionary {
+                let converted_columnar = make_columnar(StrColumnCodec::Dictionary, &plain_rows);
+                let columnars = &[&converted_columnar, &dictionary_columnar];
+                assert_eq!(
+                    merged,
+                    merge(columnars, StrColumnCodec::Dictionary, stack(columnars))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_merge_auto_shuffled_with_deletes_keeps_only_alive_values() {
+        // Each input has a value only in its deleted row. The alive values are 8 distinct values,
+        // 15 times each.
+        let make_rows = |first_value_id: usize, deleted_value: &str| -> Vec<Vec<String>> {
+            let mut rows: Vec<Vec<String>> = (0..40)
+                .map(|row_id| vec![format!("v{}", first_value_id + row_id % 5)])
+                .collect();
+            rows.insert(20, vec![deleted_value.to_string()]);
+            rows
+        };
+        let rows_per_input = [
+            make_rows(0, "deleted0"),
+            make_rows(0, "deleted1"),
+            make_rows(3, "deleted2"),
+        ];
+        let codecs = [
+            StrColumnCodec::Plain,
+            StrColumnCodec::Plain,
+            StrColumnCodec::Dictionary,
+        ];
+        let columnars: Vec<ColumnarReader> = rows_per_input
+            .iter()
+            .zip(codecs)
+            .map(|(rows, codec)| make_columnar(codec, rows))
+            .collect();
+        let dictionary_columnars: Vec<ColumnarReader> = rows_per_input
+            .iter()
+            .map(|rows| make_columnar(StrColumnCodec::Dictionary, rows))
+            .collect();
+        // The rows of the inputs are interleaved, without row 20 of each input.
+        let new_to_old_row_addrs: Vec<RowAddr> = (0..41)
+            .filter(|&row_id| row_id != 20)
+            .flat_map(|row_id| {
+                (0..3).map(move |segment_ord| RowAddr {
+                    segment_ord,
+                    row_id,
+                })
+            })
+            .collect();
+        let merge_shuffled = |columnars: &[ColumnarReader], required_codec: StrColumnCodec| {
+            let columnars: Vec<&ColumnarReader> = columnars.iter().collect();
+            let shuffle_merge_order =
+                ShuffleMergeOrder::for_test(&[41, 41, 41], new_to_old_row_addrs.clone());
+            merge(
+                &columnars,
+                required_codec,
+                MergeRowOrder::Shuffled(shuffle_merge_order),
+            )
+        };
+        let merged = merge_shuffled(&columnars, AUTO_4);
+        let merged_columnar = ColumnarReader::open(merged.clone()).unwrap();
+        let DynamicColumn::Str(str_column) = merged_columnar.read_columns("texts").unwrap()[0]
+            .open()
+            .unwrap()
+        else {
+            panic!("expected a dictionary encoded str column");
+        };
+        assert_eq!(str_column.num_terms(), 8);
+        assert_eq!(
+            merged,
+            merge_shuffled(&dictionary_columnars, StrColumnCodec::Dictionary)
+        );
+        let expected_rows: Vec<Vec<String>> = new_to_old_row_addrs
+            .iter()
+            .map(|row_addr| {
+                rows_per_input[row_addr.segment_ord as usize][row_addr.row_id as usize].clone()
+            })
+            .collect();
+        assert_eq!(texts(merged), (StrColumnCodec::Dictionary, expected_rows));
+    }
+
+    #[test]
+    fn test_merge_auto_distinct_values_over_the_memory_cap() {
+        use crate::columnar::merge::TEST_MAX_CODEC_CONVERSION_BYTES;
+
+        // Each input has 80 values over 20 distinct values. The merge of both has 4 values per
+        // term, and its 40 distinct values take more than 800 bytes once converted.
+        let rows_a = cycling_rows("a", 80, 20);
+        let rows_b = cycling_rows("b", 80, 20);
+        let columnar_a = make_columnar(StrColumnCodec::Plain, &rows_a);
+        let columnar_b = make_columnar(StrColumnCodec::Plain, &rows_b);
+        let columnars = &[&columnar_a, &columnar_b];
+        assert_eq!(
+            texts(merge(columnars, AUTO_4, stack(columnars))).0,
+            StrColumnCodec::Dictionary
+        );
+        TEST_MAX_CODEC_CONVERSION_BYTES.set(Some(800));
+        let merged_ab = merge(columnars, AUTO_4, stack(columnars));
+        assert_eq!(
+            merged_ab,
+            merge(columnars, StrColumnCodec::Plain, stack(columnars))
+        );
+        let rows_ab = concat(&[&rows_a, &rows_b]);
+        assert_eq!(
+            texts(merged_ab.clone()),
+            (StrColumnCodec::Plain, rows_ab.clone())
+        );
+
+        // The rows of `rows_b` are deleted, so the distinct values of the plain input fit the cap.
+        let columnar_ab = ColumnarReader::open(merged_ab).unwrap();
+        let rows_c = cycling_rows("a", 20, 20);
+        let columnar_c = make_columnar(StrColumnCodec::Dictionary, &rows_c);
+        let columnars = &[&columnar_ab, &columnar_c];
+        let new_to_old_row_addrs: Vec<RowAddr> = (0..80)
+            .map(|row_id| RowAddr {
+                segment_ord: 0,
+                row_id,
+            })
+            .chain((0..20).map(|row_id| RowAddr {
+                segment_ord: 1,
+                row_id,
+            }))
+            .collect();
+        let shuffle_merge_order = ShuffleMergeOrder::for_test(&[160, 20], new_to_old_row_addrs);
+        let merged = merge(
+            columnars,
+            AUTO_4,
+            MergeRowOrder::Shuffled(shuffle_merge_order),
+        );
+        assert_eq!(
+            texts(merged),
+            (StrColumnCodec::Dictionary, concat(&[&rows_a, &rows_c]))
+        );
+
+        // The values shared by the plain inputs are held once.
+        let columnars = &[&columnar_a, &columnar_a, &columnar_a];
+        let merged = merge(columnars, AUTO_4, stack(columnars));
+        TEST_MAX_CODEC_CONVERSION_BYTES.set(None);
+        assert_eq!(texts(merged).0, StrColumnCodec::Dictionary);
+    }
+
+    #[test]
+    fn test_merge_dictionary_input_with_deletes_to_plain() {
+        use crate::columnar::merge::TEST_MAX_CODEC_CONVERSION_BYTES;
+
+        // 2000 terms that share no prefix, in several dictionary blocks.
+        let term = |term_id: u64| format!("{:016x}", term_id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let dictionary_rows: Vec<Vec<String>> = (0..4_000)
+            .map(|row_id| vec![term(row_id % 2_000)])
+            .collect();
+        let plain_rows = cycling_rows("p", 100, 100);
+        let dictionary_columnar = make_columnar(StrColumnCodec::Dictionary, &dictionary_rows);
+        let plain_columnar = make_columnar(StrColumnCodec::Plain, &plain_rows);
+        let columnars = &[&dictionary_columnar, &plain_columnar];
+        // The rows of the terms that are a multiple of 3 are deleted, so these terms are unused.
+        // The other rows are shuffled.
+        let alive_row_ids: Vec<RowId> = (0..4_000)
+            .filter(|row_id| (row_id % 2_000) % 3 != 0)
+            .collect();
+        let new_to_old_row_addrs: Vec<RowAddr> = (0..alive_row_ids.len())
+            .map(|idx| RowAddr {
+                segment_ord: 0,
+                row_id: alive_row_ids[idx * 7_919 % alive_row_ids.len()],
+            })
+            .chain((0..100).map(|row_id| RowAddr {
+                segment_ord: 1,
+                row_id,
+            }))
+            .collect();
+        let expected_rows: Vec<Vec<String>> = new_to_old_row_addrs
+            .iter()
+            .map(|row_addr| match row_addr.segment_ord {
+                0 => dictionary_rows[row_addr.row_id as usize].clone(),
+                _ => plain_rows[row_addr.row_id as usize].clone(),
+            })
+            .collect();
+        let merge_shuffled = |required_codec: StrColumnCodec| -> Vec<u8> {
+            let shuffle_merge_order =
+                ShuffleMergeOrder::for_test(&[4_000, 100], new_to_old_row_addrs.clone());
+            merge(
+                columnars,
+                required_codec,
+                MergeRowOrder::Shuffled(shuffle_merge_order),
+            )
+        };
+        let merged = merge_shuffled(StrColumnCodec::Plain);
+        assert_eq!(
+            texts(merged.clone()),
+            (StrColumnCodec::Plain, expected_rows)
+        );
+        // 2766 values over 1433 terms, so `Auto` picks `Plain`.
+        assert_eq!(merge_shuffled(AUTO_4), merged);
+        // Without memory to decode all of its terms, the dictionary input is read one block at a
+        // time.
+        TEST_MAX_CODEC_CONVERSION_BYTES.set(Some(0));
+        let merged_by_block = merge_shuffled(StrColumnCodec::Plain);
+        let merged_by_block_auto = merge_shuffled(AUTO_4);
+        TEST_MAX_CODEC_CONVERSION_BYTES.set(None);
+        assert_eq!(merged_by_block, merged);
+        assert_eq!(merged_by_block_auto, merged);
+    }
+
+    #[test]
+    fn test_merge_auto_required_without_input() {
+        let columnar = make_text_columnar_single_column("other", StrColumnCodec::Plain, &[&["x"]]);
+        let columnars = &[&columnar];
+        let merged = merge(columnars, AUTO_4, stack(columnars));
+        assert_eq!(
+            texts(merged),
+            (StrColumnCodec::Dictionary, vec![Vec::new()])
+        );
+    }
+}
+
 #[cfg(not(feature = "plain_codec"))]
 #[test]
 fn test_merge_columnar_required_plain_without_feature_returns_error() {

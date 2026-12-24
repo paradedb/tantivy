@@ -1616,6 +1616,203 @@ mod tests {
             .all(|doc_values| doc_values.is_empty()));
     }
 
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_merge_auto_fast_fields() {
+        use std::collections::BTreeMap;
+
+        use columnar::{ColumnType, StrColumnCodec};
+
+        let mut schema_builder = schema::Schema::builder();
+        let bytes_field = schema_builder.add_bytes_field(
+            "bytes",
+            schema::BytesOptions::default().set_fast_codec(StrColumnCodec::Auto {
+                min_values_per_term: 4,
+            }),
+        );
+        let id_field = schema_builder.add_u64_field("id", FAST | INDEXED);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        index_writer.set_merge_policy(Box::new(NoMergePolicy));
+        let mut expected_values: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let add_document = |index_writer: &mut IndexWriter,
+                            expected_values: &mut BTreeMap<u64, Vec<u8>>,
+                            id: u64,
+                            value: String| {
+            index_writer
+                .add_document(doc!(id_field => id, bytes_field => value.as_bytes()))
+                .unwrap();
+            expected_values.insert(id, value.into_bytes());
+        };
+        // The values are distinct, so the segment is plain.
+        for id in 0..10 {
+            add_document(
+                &mut index_writer,
+                &mut expected_values,
+                id,
+                format!("unique{id}"),
+            );
+        }
+        index_writer.commit().unwrap();
+        // 2 distinct values, so the segment is dictionary encoded.
+        for id in 10..20 {
+            add_document(
+                &mut index_writer,
+                &mut expected_values,
+                id,
+                format!("repeated{}", id % 2),
+            );
+        }
+        index_writer.commit().unwrap();
+
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        let mut segment_codecs: Vec<StrColumnCodec> = Vec::new();
+        for segment_reader in searcher.segment_readers() {
+            let fast_fields = segment_reader.fast_fields();
+            let codec = fast_fields
+                .dynamic_column_handle("bytes", ColumnType::Bytes)
+                .unwrap()
+                .unwrap()
+                .str_codec()
+                .unwrap();
+            // Readers open each segment with its own codec.
+            assert_eq!(
+                fast_fields.plain_bytes("bytes").unwrap().is_some(),
+                codec == StrColumnCodec::Plain
+            );
+            assert_eq!(
+                fast_fields.bytes("bytes").is_ok(),
+                codec == StrColumnCodec::Dictionary
+            );
+            segment_codecs.push(codec);
+        }
+        segment_codecs.sort_by_key(|codec| codec.to_string());
+        assert_eq!(
+            segment_codecs,
+            vec![StrColumnCodec::Dictionary, StrColumnCodec::Plain]
+        );
+
+        // Returns the codec of the single segment, and its values by `id`.
+        let merged_values = || {
+            reader.reload().unwrap();
+            let searcher = reader.searcher();
+            assert_eq!(searcher.segment_readers().len(), 1);
+            let segment_reader = searcher.segment_reader(0);
+            let fast_fields = segment_reader.fast_fields();
+            let id_column = fast_fields.u64("id").unwrap();
+            let handle = fast_fields
+                .dynamic_column_handle("bytes", ColumnType::Bytes)
+                .unwrap()
+                .unwrap();
+            let mut values_by_id: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+            let mut value: Vec<u8> = Vec::new();
+            if let Some(plain_bytes_column) = fast_fields.plain_bytes("bytes").unwrap() {
+                let mut plain_reader = plain_bytes_column.reader();
+                for doc in segment_reader.doc_ids_alive() {
+                    plain_reader
+                        .for_each_value(doc, |doc_value| {
+                            values_by_id.insert(id_column.first(doc).unwrap(), doc_value.to_vec());
+                        })
+                        .unwrap();
+                }
+            } else {
+                let bytes_column = fast_fields.bytes("bytes").unwrap().unwrap();
+                for doc in segment_reader.doc_ids_alive() {
+                    for term_ord in bytes_column.term_ords(doc) {
+                        bytes_column.ord_to_bytes(term_ord, &mut value).unwrap();
+                        values_by_id.insert(id_column.first(doc).unwrap(), value.clone());
+                    }
+                }
+            }
+            (handle.str_codec().unwrap(), values_by_id)
+        };
+
+        // 20 values and 12 distinct values, so the merged segment is plain.
+        let segment_ids = index.searchable_segment_ids().unwrap();
+        index_writer.merge(&segment_ids).wait().unwrap();
+        assert_eq!(
+            merged_values(),
+            (StrColumnCodec::Plain, expected_values.clone())
+        );
+
+        // 30 values and 3 distinct values, so the merge of a plain and a dictionary encoded segment
+        // is dictionary encoded.
+        for id in 20..30 {
+            add_document(
+                &mut index_writer,
+                &mut expected_values,
+                id,
+                "repeated".to_string(),
+            );
+        }
+        index_writer.commit().unwrap();
+        // Deleting the unique values leaves 20 values and 3 distinct values.
+        for id in 0..10 {
+            index_writer.delete_term(Term::from_field_u64(id_field, id));
+            expected_values.remove(&id);
+        }
+        index_writer.commit().unwrap();
+        let segment_ids = index.searchable_segment_ids().unwrap();
+        assert_eq!(segment_ids.len(), 2);
+        index_writer.merge(&segment_ids).wait().unwrap();
+        index_writer.wait_merging_threads().unwrap();
+        assert_eq!(
+            merged_values(),
+            (StrColumnCodec::Dictionary, expected_values)
+        );
+    }
+
+    #[cfg(not(feature = "plain_codec"))]
+    #[test]
+    fn test_merge_auto_fast_fields_without_feature() {
+        use columnar::{ColumnType, StrColumnCodec};
+
+        let mut schema_builder = schema::Schema::builder();
+        let bytes_field = schema_builder.add_bytes_field(
+            "bytes",
+            schema::BytesOptions::default().set_fast_codec(StrColumnCodec::DEFAULT_AUTO),
+        );
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
+        index_writer.set_merge_policy(Box::new(NoMergePolicy));
+        // The values are unique. With the `plain_codec` feature, the segments would be plain.
+        for segment_values in [[0u8, 1], [2, 3]] {
+            for value in segment_values {
+                index_writer
+                    .add_document(doc!(bytes_field => vec![value]))
+                    .unwrap();
+            }
+            index_writer.commit().unwrap();
+        }
+        let segment_ids = index.searchable_segment_ids().unwrap();
+        assert_eq!(segment_ids.len(), 2);
+        index_writer.merge(&segment_ids).wait().unwrap();
+        index_writer.wait_merging_threads().unwrap();
+
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+        let fast_fields = searcher.segment_reader(0).fast_fields();
+        let codec = fast_fields
+            .dynamic_column_handle("bytes", ColumnType::Bytes)
+            .unwrap()
+            .unwrap()
+            .str_codec();
+        assert_eq!(codec, Some(StrColumnCodec::Dictionary));
+        let bytes_column = fast_fields.bytes("bytes").unwrap().unwrap();
+        let mut values: Vec<Vec<u8>> = Vec::new();
+        for doc in 0..4 {
+            for term_ord in bytes_column.term_ords(doc) {
+                let mut value = Vec::new();
+                bytes_column.ord_to_bytes(term_ord, &mut value).unwrap();
+                values.push(value);
+            }
+        }
+        values.sort();
+        assert_eq!(values, vec![vec![0], vec![1], vec![2], vec![3]]);
+    }
+
     #[derive(Debug, Clone, Copy, Eq, PartialEq)]
     enum IndexingOp {
         ZeroVal,

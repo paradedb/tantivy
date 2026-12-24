@@ -132,7 +132,7 @@ impl ColumnarWriter {
             return Vec::new();
         };
         match str_or_bytes_column.values {
-            StrOrBytesValues::Dictionary { dictionary_id } => {
+            StrOrBytesValues::Dictionary { dictionary_id, .. } => {
                 let dictionary_builder = &self.dictionaries[dictionary_id as usize];
                 let term_id_mapping = dictionary_builder.build_term_id_mapping(&self.arena);
                 collect_sort_order_from_ops(
@@ -232,11 +232,14 @@ impl ColumnarWriter {
     /// deduplicated while indexing. Values of plain columns are not: each value is appended to
     /// the memory arena.
     ///
+    /// With `Auto`, values are recorded as with the dictionary codec, and the codec is picked from
+    /// the values when the column is serialized.
+    ///
     /// Contract: the codec must be set before any value is recorded in the column. Setting the
     /// codec twice keeps the last one.
     ///
-    /// Switching an existing column to the plain codec leaves its (empty) dictionary unused:
-    /// call this before `record_column_type` to avoid allocating it.
+    /// Switching an existing column to another codec leaves its (empty) dictionary unused.
+    /// Call this before `record_column_type` to avoid allocating it.
     ///
     /// Panics if `column_type` is not `Str` or `Bytes`, if the column already has values with
     /// another codec, or if `codec` is `Plain` and the `plain_codec` feature is disabled.
@@ -276,10 +279,14 @@ impl ColumnarWriter {
                     );
                 }
                 let values = match codec {
-                    StrColumnCodec::Dictionary => {
+                    StrColumnCodec::Dictionary | StrColumnCodec::Auto { .. } => {
                         let dictionary_id = dictionaries.len() as u32;
                         dictionaries.push(DictionaryBuilder::default());
-                        StrOrBytesValues::Dictionary { dictionary_id }
+                        StrOrBytesValues::Dictionary {
+                            dictionary_id,
+                            codec,
+                            num_values: 0,
+                        }
                     }
                     StrColumnCodec::Plain => StrOrBytesValues::Plain {
                         value_bytes: ExpUnrolledLinkedList::default(),
@@ -459,12 +466,14 @@ impl ColumnarWriter {
             .collect();
         columns.extend(self.bytes_field_hash_map.iter().map(|(column_name, addr)| {
             let column_writer: StrOrBytesColumnWriter = self.bytes_field_hash_map.read(addr);
-            let column_type_and_codec = ColumnTypeAndCodec::Bytes(column_writer.codec());
+            let column_type_and_codec =
+                ColumnTypeAndCodec::Bytes(column_writer.resolved_codec(&self.dictionaries));
             (column_name, column_type_and_codec, addr)
         }));
         columns.extend(self.str_field_hash_map.iter().map(|(column_name, addr)| {
             let column_writer: StrOrBytesColumnWriter = self.str_field_hash_map.read(addr);
-            let column_type_and_codec = ColumnTypeAndCodec::Str(column_writer.codec());
+            let column_type_and_codec =
+                ColumnTypeAndCodec::Str(column_writer.resolved_codec(&self.dictionaries));
             (column_name, column_type_and_codec, addr)
         }));
         for (hash_map, column_type_and_codec) in [
@@ -544,7 +553,26 @@ impl ColumnarWriter {
                     let mut column_serializer =
                         serializer.start_serialize_column(column_name, column_type_and_codec);
                     match str_or_bytes_column_writer.values {
-                        StrOrBytesValues::Dictionary { dictionary_id } => {
+                        #[cfg(feature = "plain_codec")]
+                        StrOrBytesValues::Dictionary { dictionary_id, .. }
+                            if column_type_and_codec.is_plain() =>
+                        {
+                            serialize_plain_bytes_or_str_column_from_dictionary(
+                                cardinality,
+                                num_docs,
+                                str_or_bytes_column_writer.sort_values_within_row,
+                                &dictionaries[dictionary_id as usize],
+                                str_or_bytes_column_writer.dictionary_operation_iterator(
+                                    arena,
+                                    old_to_new_row_ids,
+                                    &mut symbol_byte_buffer,
+                                ),
+                                buffers,
+                                &self.arena,
+                                &mut column_serializer,
+                            )?;
+                        }
+                        StrOrBytesValues::Dictionary { dictionary_id, .. } => {
                             serialize_bytes_or_str_column(
                                 cardinality,
                                 num_docs,
@@ -855,6 +883,55 @@ fn serialize_plain_bytes_or_str_column(
     }
     for span in plain_value_spans.iter() {
         plain_serializer.add_value(plain_value_bytes(&all_value_bytes, *span))?;
+    }
+    plain_serializer.finish(column_index)
+}
+
+/// Writes the bytes that the plain codec writes, for a column recorded in a dictionary.
+#[cfg(feature = "plain_codec")]
+#[expect(clippy::too_many_arguments)]
+fn serialize_plain_bytes_or_str_column_from_dictionary(
+    cardinality: Cardinality,
+    num_docs: RowId,
+    sort_values_within_row: bool,
+    dictionary_builder: &DictionaryBuilder,
+    operation_it: impl Iterator<Item = ColumnOperation<UnorderedId>>,
+    buffers: &mut SpareBuffers,
+    arena: &MemoryArena,
+    wrt: impl io::Write,
+) -> io::Result<()> {
+    let SpareBuffers {
+        value_index_builders,
+        u64_values,
+        ..
+    } = buffers;
+    u64_values.clear();
+    let terms: Vec<&[u8]> = dictionary_builder.terms_by_unordered_id(arena);
+    let operation_it = operation_it.map(|operation| match operation {
+        ColumnOperation::NewDoc(doc) => ColumnOperation::NewDoc(doc),
+        ColumnOperation::Value(unordered_id) => ColumnOperation::Value(unordered_id.0 as u64),
+    });
+    let column_index = build_serializable_column_index(
+        operation_it,
+        cardinality,
+        num_docs,
+        value_index_builders,
+        u64_values,
+    );
+    if sort_values_within_row
+        && let SerializableColumnIndex::Multivalued(multivalued_index) = &column_index
+    {
+        let mut start_index: usize = 0;
+        for end_index in multivalued_index.start_offsets.boxed_iter() {
+            let end_index = end_index as usize;
+            u64_values[start_index..end_index]
+                .sort_unstable_by(|left, right| terms[*left as usize].cmp(terms[*right as usize]));
+            start_index = end_index;
+        }
+    }
+    let mut plain_serializer = crate::column::PlainColumnSerializer::new(wrt);
+    for &unordered_id in u64_values.iter() {
+        plain_serializer.add_value(terms[unordered_id as usize])?;
     }
     plain_serializer.finish(column_index)
 }
@@ -1499,6 +1576,141 @@ mod tests {
         fn test_set_str_column_codec_numerical_panics() {
             let mut columnar_writer = crate::ColumnarWriter::default();
             columnar_writer.set_str_column_codec("num", ColumnType::U64, StrColumnCodec::Plain);
+        }
+    }
+
+    mod auto {
+        use crate::{ColumnType, ColumnarReader, RowId, StrColumnCodec};
+
+        const AUTO_4: StrColumnCodec = StrColumnCodec::Auto {
+            min_values_per_term: 4,
+        };
+
+        /// The codec `AUTO_4` picks under 4 values per term.
+        const PLAIN_OR_DICTIONARY: StrColumnCodec = if cfg!(feature = "plain_codec") {
+            StrColumnCodec::Plain
+        } else {
+            StrColumnCodec::Dictionary
+        };
+
+        /// Serializes a columnar with a single `column_type` column, with `rows` the values of
+        /// each row.
+        fn serialize(
+            codec: StrColumnCodec,
+            column_type: ColumnType,
+            sort_values_within_row: bool,
+            rows: &[Vec<String>],
+            old_to_new_row_ids: Option<&[RowId]>,
+        ) -> Vec<u8> {
+            let mut columnar_writer = crate::ColumnarWriter::default();
+            columnar_writer.set_str_column_codec("col", column_type, codec);
+            columnar_writer.record_column_type("col", column_type, sort_values_within_row);
+            for (row_id, row_values) in rows.iter().enumerate() {
+                for value in row_values {
+                    if column_type == ColumnType::Str {
+                        columnar_writer.record_str(row_id as RowId, "col", value);
+                    } else {
+                        columnar_writer.record_bytes(row_id as RowId, "col", value.as_bytes());
+                    }
+                }
+            }
+            let mut buffer: Vec<u8> = Vec::new();
+            columnar_writer
+                .serialize(
+                    rows.len() as RowId,
+                    old_to_new_row_ids,
+                    &crate::DEFAULT_CODEC_TYPES,
+                    &mut buffer,
+                )
+                .unwrap();
+            buffer
+        }
+
+        fn stored_codec(buffer: Vec<u8>) -> StrColumnCodec {
+            let columnar = ColumnarReader::open(buffer).unwrap();
+            let handles = columnar.read_columns("col").unwrap();
+            assert_eq!(handles.len(), 1);
+            handles[0].str_codec().unwrap()
+        }
+
+        /// Checks that `Auto` writes the same bytes as `expected_codec`, for both column types,
+        /// with and without doc remapping.
+        #[track_caller]
+        fn assert_auto_resolves_to(
+            rows: &[Vec<String>],
+            sort_values_within_row: bool,
+            expected_codec: StrColumnCodec,
+        ) {
+            let reversed_row_ids: Vec<RowId> = (0..rows.len() as RowId).rev().collect();
+            for column_type in [ColumnType::Str, ColumnType::Bytes] {
+                for old_to_new_row_ids in [None, Some(&reversed_row_ids[..])] {
+                    let auto_buffer = serialize(
+                        AUTO_4,
+                        column_type,
+                        sort_values_within_row,
+                        rows,
+                        old_to_new_row_ids,
+                    );
+                    let expected_buffer = serialize(
+                        expected_codec,
+                        column_type,
+                        sort_values_within_row,
+                        rows,
+                        old_to_new_row_ids,
+                    );
+                    assert_eq!(auto_buffer, expected_buffer);
+                    assert_eq!(stored_codec(auto_buffer), expected_codec);
+                }
+            }
+        }
+
+        /// One row per value, `num_values` values cycling over `num_terms` terms. Every third
+        /// row is empty.
+        fn optional_rows(num_values: usize, num_terms: usize) -> Vec<Vec<String>> {
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            for value_idx in 0..num_values {
+                if rows.len() % 3 == 2 {
+                    rows.push(Vec::new());
+                }
+                rows.push(vec![format!("term{}", value_idx % num_terms)]);
+            }
+            rows
+        }
+
+        /// Three values per row, in decreasing order, `num_values` values cycling over
+        /// `num_terms` terms.
+        fn multivalued_rows(num_values: usize, num_terms: usize) -> Vec<Vec<String>> {
+            let values: Vec<String> = (0..num_values)
+                .map(|value_idx| format!("term{}", num_terms - 1 - value_idx % num_terms))
+                .collect();
+            values.chunks(3).map(|chunk| chunk.to_vec()).collect()
+        }
+
+        #[test]
+        fn test_auto_codec_optional_column() {
+            // Just under 4 values per term.
+            assert_auto_resolves_to(&optional_rows(39, 10), false, PLAIN_OR_DICTIONARY);
+            // Exactly 4 values per term.
+            assert_auto_resolves_to(&optional_rows(40, 10), false, StrColumnCodec::Dictionary);
+            assert_auto_resolves_to(&optional_rows(100, 100), false, PLAIN_OR_DICTIONARY);
+            assert_auto_resolves_to(&optional_rows(100, 3), false, StrColumnCodec::Dictionary);
+            assert_auto_resolves_to(&[Vec::new(), Vec::new()], false, StrColumnCodec::Dictionary);
+        }
+
+        #[test]
+        fn test_auto_codec_multivalued_column() {
+            for sort_values_within_row in [false, true] {
+                assert_auto_resolves_to(
+                    &multivalued_rows(39, 10),
+                    sort_values_within_row,
+                    PLAIN_OR_DICTIONARY,
+                );
+                assert_auto_resolves_to(
+                    &multivalued_rows(40, 10),
+                    sort_values_within_row,
+                    StrColumnCodec::Dictionary,
+                );
+            }
         }
     }
 }
