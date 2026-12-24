@@ -14,10 +14,12 @@ use crate::{DateTime, DocId, Score};
 /// Using the OwnedValue representation allows for type erasure, and can be useful when sort orders
 /// are not known until runtime. But it comes with a performance cost: wherever possible, prefer to
 /// use a SortKeyComputer implementation with a known-type at compile time.
+///
+/// A plain bytes column has the limits of [`SortByBytes`].
 #[derive(Clone)]
 pub struct SortByErasedType {
     inner: SortByErasedTypeInner,
-    shared_threshold: SharedThresholdArcOpt<Option<u64>>,
+    shared_threshold: SharedThresholdArcOpt<Option<u128>>,
 }
 
 impl std::fmt::Debug for SortByErasedType {
@@ -55,18 +57,22 @@ impl SortByErasedType {
     }
 
     /// Configures a shared threshold to be used by this sort key computer.
+    ///
+    /// The threshold is valid only for the score and for numeric, `bool` and date columns. The
+    /// segment keys of a `Str` or `Bytes` column from two segments do not compare.
     pub fn with_shared_threshold(
         mut self,
-        shared_threshold: SharedThresholdArcOpt<Option<u64>>,
+        shared_threshold: SharedThresholdArcOpt<Option<u128>>,
     ) -> Self {
         self.shared_threshold = shared_threshold;
         self
     }
 }
 
+/// The segment sort key is a `u128` to hold the 16-byte values of a plain bytes column.
 trait ErasedSegmentSortKeyComputer: Send + Sync {
-    fn segment_sort_key(&mut self, doc: DocId, score: Score) -> Option<u64>;
-    fn convert_segment_sort_key(&self, sort_key: Option<u64>) -> OwnedValue;
+    fn segment_sort_key(&mut self, doc: DocId, score: Score) -> Option<u128>;
+    fn convert_segment_sort_key(&self, sort_key: Option<u128>) -> OwnedValue;
 }
 
 struct ErasedSegmentSortKeyComputerWrapper<C, F> {
@@ -74,16 +80,22 @@ struct ErasedSegmentSortKeyComputerWrapper<C, F> {
     converter: F,
 }
 
-impl<C, F> ErasedSegmentSortKeyComputer for ErasedSegmentSortKeyComputerWrapper<C, F>
+impl<C, K, F> ErasedSegmentSortKeyComputer for ErasedSegmentSortKeyComputerWrapper<C, F>
 where
-    C: SegmentSortKeyComputer<SegmentSortKey = Option<u64>> + Send + Sync,
+    C: SegmentSortKeyComputer<SegmentSortKey = Option<K>> + Send + Sync,
+    K: Into<u128> + TryFrom<u128>,
     F: Fn(C::SortKey) -> OwnedValue + Send + Sync + 'static,
 {
-    fn segment_sort_key(&mut self, doc: DocId, score: Score) -> Option<u64> {
-        self.inner.segment_sort_key(doc, score)
+    fn segment_sort_key(&mut self, doc: DocId, score: Score) -> Option<u128> {
+        self.inner.segment_sort_key(doc, score).map(Into::into)
     }
 
-    fn convert_segment_sort_key(&self, sort_key: Option<u64>) -> OwnedValue {
+    fn convert_segment_sort_key(&self, sort_key: Option<u128>) -> OwnedValue {
+        let sort_key = sort_key.map(|key| {
+            K::try_from(key)
+                .ok()
+                .expect("the key was widened from the inner segment sort key")
+        });
         let val = self.inner.convert_segment_sort_key(sort_key);
         (self.converter)(val)
     }
@@ -94,13 +106,15 @@ struct ScoreSegmentSortKeyComputer {
 }
 
 impl ErasedSegmentSortKeyComputer for ScoreSegmentSortKeyComputer {
-    fn segment_sort_key(&mut self, doc: DocId, score: Score) -> Option<u64> {
+    fn segment_sort_key(&mut self, doc: DocId, score: Score) -> Option<u128> {
         let score_value: f64 = self.segment_computer.segment_sort_key(doc, score).into();
-        Some(score_value.to_u64())
+        Some(u128::from(score_value.to_u64()))
     }
 
-    fn convert_segment_sort_key(&self, sort_key: Option<u64>) -> OwnedValue {
-        let score_value: u64 = sort_key.expect("This implementation always produces a score.");
+    fn convert_segment_sort_key(&self, sort_key: Option<u128>) -> OwnedValue {
+        let score_value: u128 = sort_key.expect("This implementation always produces a score.");
+        let score_value =
+            u64::try_from(score_value).expect("the key was widened from a `u64` score");
         OwnedValue::F64(f64::from_u64(score_value))
     }
 }
@@ -134,14 +148,15 @@ impl SortKeyComputer for SortByErasedType {
                 // https://github.com/quickwit-oss/tantivy/issues/2776 is resolved, we should
                 // consider directly constructing the appropriate `SegmentSortKeyComputer` type for
                 // the column that we open here.
-                let (_column, column_type) =
-                    fast_fields.u64_lenient(column_name)?.ok_or_else(|| {
-                        FastFieldNotAvailableError {
-                            field_name: column_name.to_owned(),
-                        }
+                let column_handle = fast_fields
+                    .dynamic_column_handles(column_name)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| FastFieldNotAvailableError {
+                        field_name: column_name.to_owned(),
                     })?;
 
-                match column_type {
+                match column_handle.column_type() {
                     ColumnType::Str => {
                         let computer = SortByString::for_field(column_name);
                         let inner = computer.segment_sort_key_computer(segment_reader)?;
@@ -235,11 +250,11 @@ pub struct ErasedColumnSegmentSortKeyComputer {
 
 impl SegmentSortKeyComputer for ErasedColumnSegmentSortKeyComputer {
     type SortKey = OwnedValue;
-    type SegmentSortKey = Option<u64>;
+    type SegmentSortKey = Option<u128>;
     type SegmentComparator = NaturalComparator;
 
     #[inline(always)]
-    fn segment_sort_key(&mut self, doc: DocId, score: Score) -> Option<u64> {
+    fn segment_sort_key(&mut self, doc: DocId, score: Score) -> Option<u128> {
         self.inner.segment_sort_key(doc, score)
     }
 
@@ -476,5 +491,81 @@ mod tests {
 
         assert_eq!(values.len(), 2);
         assert!(values[0] < values[1]);
+    }
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn test_sort_by_owned_u64_then_plain_bytes() -> crate::Result<()> {
+        use std::cmp::Reverse;
+
+        use columnar::StrColumnCodec;
+
+        use crate::indexer::NoMergePolicy;
+        use crate::schema::BytesOptions;
+        use crate::{Order, TantivyDocument};
+
+        let mut schema_builder = Schema::builder();
+        let group_field = schema_builder.add_u64_field("group", FAST);
+        let uuid_field = schema_builder.add_bytes_field(
+            "uuid",
+            BytesOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests()?;
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        let segments: [&[(u64, Option<u128>)]; 2] = [
+            &[
+                (1, Some(u128::MAX)),
+                (2, Some(5)),
+                (1, None),
+                (1, Some(1 << 100)),
+                (2, Some((1 << 100) + 7)),
+                (1, Some(2)),
+            ],
+            &[
+                (1, Some(3)),
+                (2, Some(u128::MAX - 1)),
+                (1, Some((1 << 100) + 1)),
+                (2, None),
+                (1, Some(1)),
+            ],
+        ];
+        for docs in segments {
+            for &(group, uuid) in docs {
+                let mut document = TantivyDocument::new();
+                document.add_u64(group_field, group);
+                if let Some(uuid) = uuid {
+                    document.add_bytes(uuid_field, &uuid.to_be_bytes());
+                }
+                writer.add_document(document)?;
+            }
+            writer.commit()?;
+        }
+        let searcher = index.reader()?.searcher();
+
+        // `group` descending, then `uuid` ascending with the missing values last.
+        let mut expected: Vec<(u64, Option<u128>)> = segments.concat();
+        expected.sort_by_key(|&(group, uuid)| (Reverse(group), uuid.is_none(), uuid));
+        let expected: Vec<(OwnedValue, OwnedValue)> = expected
+            .into_iter()
+            .map(|(group, uuid)| {
+                let uuid = uuid.map(|uuid| OwnedValue::Bytes(uuid.to_be_bytes().to_vec()));
+                (OwnedValue::U64(group), uuid.unwrap_or(OwnedValue::Null))
+            })
+            .collect();
+        // A limit of 2 makes the top K computer truncate and compare `uuid` on `group` ties.
+        for limit in [2, 5, expected.len()] {
+            let collector = TopDocs::with_limit(limit).order_by::<(OwnedValue, OwnedValue)>((
+                (SortByErasedType::for_field("group"), Order::Desc),
+                (SortByErasedType::for_field("uuid"), Order::Asc),
+            ));
+            let values: Vec<(OwnedValue, OwnedValue)> = searcher
+                .search(&AllQuery, &collector)?
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect();
+            assert_eq!(values, expected[..limit], "{limit}");
+        }
+        Ok(())
     }
 }

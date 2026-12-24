@@ -1,10 +1,19 @@
 use columnar::BytesColumn;
+#[cfg(feature = "plain_codec")]
+use columnar::{PlainBytesColumn, PlainValueReader};
 
 use crate::collector::sort_key::shared_threshold::SharedThresholdArcOpt;
 use crate::collector::sort_key::NaturalComparator;
 use crate::collector::{SegmentSortKeyComputer, SortKeyComputer};
 use crate::termdict::TermOrdinal;
+#[cfg(feature = "plain_codec")]
+use crate::TantivyError;
 use crate::{DocId, Score};
+
+/// A plain column has no term ordinals, so its value is the segment sort key, read as a
+/// big-endian `u128`.
+#[cfg(feature = "plain_codec")]
+const PLAIN_SORT_KEY_NUM_BYTES: usize = std::mem::size_of::<u128>();
 
 /// Sort by the first value of a bytes column.
 ///
@@ -12,6 +21,9 @@ use crate::{DocId, Score};
 ///
 /// Documents that do not have this value are still considered.
 /// Their sort key will simply be `None`.
+///
+/// A plain column needs values of 16 bytes. A first value of another length is an error, a later
+/// one panics.
 #[derive(Clone)]
 pub struct SortByBytes {
     column_name: String,
@@ -55,38 +67,108 @@ impl SortKeyComputer for SortByBytes {
         &self,
         segment_reader: &crate::SegmentReader,
     ) -> crate::Result<Self::Child> {
-        let bytes_column_opt = segment_reader.fast_fields().bytes(&self.column_name)?;
-        Ok(ByBytesColumnSegmentSortKeyComputer { bytes_column_opt })
+        let fast_fields = segment_reader.fast_fields();
+        #[cfg(feature = "plain_codec")]
+        if let Some(plain_column) = fast_fields.plain_bytes(&self.column_name)? {
+            let plain_sort_column = PlainSortColumn::open(&plain_column, &self.column_name)?;
+            return Ok(ByBytesColumnSegmentSortKeyComputer {
+                column: SortBytesColumn::Plain(plain_sort_column),
+            });
+        }
+        let bytes_column_opt = fast_fields.bytes(&self.column_name)?;
+        Ok(ByBytesColumnSegmentSortKeyComputer {
+            column: SortBytesColumn::Dictionary(bytes_column_opt),
+        })
+    }
+}
+
+enum SortBytesColumn {
+    Dictionary(Option<BytesColumn>),
+    #[cfg(feature = "plain_codec")]
+    Plain(PlainSortColumn),
+}
+
+#[cfg(feature = "plain_codec")]
+struct PlainSortColumn {
+    reader: PlainValueReader,
+}
+
+#[cfg(feature = "plain_codec")]
+impl PlainSortColumn {
+    fn open(plain_column: &PlainBytesColumn, column_name: &str) -> crate::Result<Self> {
+        // A selective Top K reads a few keys per block.
+        let mut reader = plain_column.sparse_reader();
+        if plain_column.num_values() > 0 {
+            let value_num_bytes = reader.read_value(0)?.len();
+            if value_num_bytes != PLAIN_SORT_KEY_NUM_BYTES {
+                return Err(TantivyError::InvalidArgument(format!(
+                    "sorting by the plain bytes fast field `{column_name}` requires values of \
+                     {PLAIN_SORT_KEY_NUM_BYTES} bytes, found a value of {value_num_bytes} bytes"
+                )));
+            }
+        }
+        Ok(PlainSortColumn { reader })
+    }
+
+    // Keeps the plain read out of the inlined `segment_sort_key` of dictionary segments.
+    #[inline(never)]
+    fn sort_key(&mut self, doc: DocId) -> Option<u128> {
+        let value = self
+            .reader
+            .read_first_value(doc)
+            .unwrap_or_else(|err| panic!("failed to read a plain bytes sort key: {err}"))?;
+        let value: &[u8; PLAIN_SORT_KEY_NUM_BYTES] = value.try_into().unwrap_or_else(|_| {
+            panic!(
+                "sorting by a plain bytes column requires values of {PLAIN_SORT_KEY_NUM_BYTES} \
+                 bytes, found a value of {} bytes",
+                value.len()
+            )
+        });
+        Some(u128::from_be_bytes(*value))
     }
 }
 
 /// Segment-level sort key computer for bytes columns.
 pub struct ByBytesColumnSegmentSortKeyComputer {
-    bytes_column_opt: Option<BytesColumn>,
+    column: SortBytesColumn,
 }
 
 impl SegmentSortKeyComputer for ByBytesColumnSegmentSortKeyComputer {
     type SortKey = Option<Vec<u8>>;
-    type SegmentSortKey = Option<TermOrdinal>;
+    type SegmentSortKey = Option<u128>;
     type SegmentComparator = NaturalComparator;
 
     #[inline(always)]
-    fn segment_sort_key(&mut self, doc: DocId, _score: Score) -> Option<TermOrdinal> {
-        let bytes_column = self.bytes_column_opt.as_ref()?;
-        bytes_column.ords().first(doc)
+    fn segment_sort_key(&mut self, doc: DocId, _score: Score) -> Option<u128> {
+        match &mut self.column {
+            SortBytesColumn::Dictionary(bytes_column_opt) => {
+                let term_ord = bytes_column_opt.as_ref()?.ords().first(doc)?;
+                Some(u128::from(term_ord))
+            }
+            #[cfg(feature = "plain_codec")]
+            SortBytesColumn::Plain(plain_sort_column) => plain_sort_column.sort_key(doc),
+        }
     }
 
-    fn convert_segment_sort_key(&self, term_ord_opt: Option<TermOrdinal>) -> Option<Vec<u8>> {
-        // TODO: Individual lookups to the dictionary like this are very likely to repeatedly
-        // decompress the same blocks. See https://github.com/quickwit-oss/tantivy/issues/2776
-        let term_ord = term_ord_opt?;
-        let bytes_column = self.bytes_column_opt.as_ref()?;
-        let mut bytes = Vec::new();
-        bytes_column
-            .dictionary()
-            .ord_to_term(term_ord, &mut bytes)
-            .ok()?;
-        Some(bytes)
+    fn convert_segment_sort_key(&self, sort_key_opt: Option<u128>) -> Option<Vec<u8>> {
+        let sort_key = sort_key_opt?;
+        match &self.column {
+            SortBytesColumn::Dictionary(bytes_column_opt) => {
+                // TODO: Individual lookups to the dictionary like this are very likely to
+                // repeatedly decompress the same blocks. See https://github.com/quickwit-oss/tantivy/issues/2776
+                let term_ord = TermOrdinal::try_from(sort_key)
+                    .expect("a dictionary sort key is a term ordinal");
+                let bytes_column = bytes_column_opt.as_ref()?;
+                let mut bytes = Vec::new();
+                bytes_column
+                    .dictionary()
+                    .ord_to_term(term_ord, &mut bytes)
+                    .ok()?;
+                Some(bytes)
+            }
+            #[cfg(feature = "plain_codec")]
+            SortBytesColumn::Plain(_) => Some(sort_key.to_be_bytes().to_vec()),
+        }
     }
 
     fn supports_bm25_pruning(&self) -> bool {
@@ -196,6 +278,133 @@ mod tests {
             ]
         );
 
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "plain_codec"))]
+mod plain_tests {
+    use columnar::StrColumnCodec;
+
+    use super::SortByBytes;
+    use crate::collector::sort_key::{ComparatorEnum, SortByErasedType};
+    use crate::collector::TopDocs;
+    use crate::indexer::NoMergePolicy;
+    use crate::query::AllQuery;
+    use crate::schema::{BytesOptions, Schema, FAST};
+    use crate::{Index, IndexWriter, Order, TantivyDocument, TantivyError};
+
+    fn plain_bytes_options() -> BytesOptions {
+        BytesOptions::default().set_fast_codec(StrColumnCodec::Plain)
+    }
+
+    #[test]
+    fn test_sort_by_plain_bytes() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let plain_field = schema_builder.add_bytes_field("plain", plain_bytes_options());
+        let dictionary_field = schema_builder.add_bytes_field("dictionary", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests()?;
+        index_writer.set_merge_policy(Box::new(NoMergePolicy));
+
+        let mut values: Vec<Option<[u8; 16]>> = Vec::new();
+        for segment in 0..3u8 {
+            for doc in 0..10u8 {
+                let value = match doc {
+                    0 => None,
+                    // Equal in all but the last byte across segments.
+                    1 => {
+                        let mut value = [0xAB; 16];
+                        value[15] = segment;
+                        Some(value)
+                    }
+                    _ => Some(
+                        u128::from(segment * 10 + doc)
+                            .wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835)
+                            .to_be_bytes(),
+                    ),
+                };
+                let mut document = TantivyDocument::new();
+                if let Some(value) = &value {
+                    document.add_bytes(plain_field, value);
+                    document.add_bytes(dictionary_field, value);
+                }
+                index_writer.add_document(document)?;
+                values.push(value);
+            }
+            index_writer.commit()?;
+        }
+        let searcher = index.reader()?.searcher();
+        assert_eq!(searcher.segment_readers().len(), 3);
+
+        let mut sorted_values: Vec<Vec<u8>> = values.iter().flatten().map(|v| v.to_vec()).collect();
+        sorted_values.sort();
+        let num_missing = values.iter().filter(|value| value.is_none()).count();
+        for (comparator, descending, missing_first) in [
+            (ComparatorEnum::ReverseNoneLower, false, false),
+            (ComparatorEnum::Natural, true, false),
+            (ComparatorEnum::Reverse, false, true),
+            (ComparatorEnum::NaturalNoneHigher, true, true),
+        ] {
+            let mut present: Vec<Option<Vec<u8>>> =
+                sorted_values.iter().cloned().map(Some).collect();
+            if descending {
+                present.reverse();
+            }
+            let missing = std::iter::repeat_n(None, num_missing);
+            let expected: Vec<Option<Vec<u8>>> = if missing_first {
+                missing.chain(present).collect()
+            } else {
+                present.into_iter().chain(missing).collect()
+            };
+            // A limit of 3 makes the top K computer truncate and prune within a segment.
+            for limit in [3, 5, values.len()] {
+                for field_name in ["plain", "dictionary"] {
+                    let top_docs = TopDocs::with_limit(limit)
+                        .order_by((SortByBytes::for_field(field_name), comparator));
+                    let sorted_bytes: Vec<Option<Vec<u8>>> = searcher
+                        .search(&AllQuery, &top_docs)?
+                        .into_iter()
+                        .map(|(bytes, _)| bytes)
+                        .collect();
+                    assert_eq!(
+                        sorted_bytes,
+                        expected[..limit],
+                        "{field_name} {comparator:?} {limit}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sort_by_plain_bytes_wrong_width_returns_error() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let field = schema_builder.add_bytes_field("data", plain_bytes_options());
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests()?;
+        let mut document = TantivyDocument::new();
+        document.add_bytes(field, &[0u8; 15]);
+        index_writer.add_document(document)?;
+        index_writer.commit()?;
+        let searcher = index.reader()?.searcher();
+
+        let by_bytes =
+            TopDocs::with_limit(10).order_by((SortByBytes::for_field("data"), Order::Asc));
+        let bytes_error = searcher.search(&AllQuery, &by_bytes).unwrap_err();
+        assert!(
+            matches!(bytes_error, TantivyError::InvalidArgument(_)),
+            "{bytes_error}"
+        );
+
+        let by_erased_type = TopDocs::with_limit(10)
+            .order_by((SortByErasedType::for_field("data"), ComparatorEnum::Natural));
+        let erased_error = searcher.search(&AllQuery, &by_erased_type).unwrap_err();
+        assert!(
+            matches!(erased_error, TantivyError::InvalidArgument(_)),
+            "{erased_error}"
+        );
         Ok(())
     }
 }
