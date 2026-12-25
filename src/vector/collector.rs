@@ -4,7 +4,7 @@
 //! A secondary key is an ordinary `SortKeyComputer` composed into the heap's
 //! `(similarity, tie_break)` order, the same rule as the pull-model path.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -13,7 +13,7 @@ use columnar::BytesColumn;
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
-use crate::collector::sort_key::{Comparator, NaturalComparator};
+use crate::collector::sort_key::NaturalComparator;
 use crate::collector::{
     compare_for_top_k, AtomicSharedThreshold, Collector, ComparableDoc, RejectedDocs,
     SegmentCollector, SegmentSortKeyComputer, SharedThresholdArc, SortKeyComputer,
@@ -22,32 +22,16 @@ use crate::error::DataCorruption;
 use crate::index::SegmentReader;
 use crate::query::Weight;
 use crate::schema::{Field, Metric, Schema};
-use crate::vector::filter::DocFilter;
 use crate::vector::params::ProbeParams;
-use crate::vector::router::global::GlobalRanking;
-use crate::vector::router::RoutingParams;
-use crate::vector::search::cluster_source::ClusterSource;
 use crate::vector::search::prepared::{invalid_query, QuantizedQueryCtx, VectorQuery};
 use crate::vector::search::scan::bound::{
-    ByGroup, Candidate as ScanCandidate, ExactMerge, GroupKey, PruningBound, TopK,
+    ByGroup, Candidate as ScanCandidate, ExactMerge, GroupKey, TopK,
 };
-use crate::vector::search::scan::heap::TieBreakHits;
 use crate::vector::search::scan::keys::{check_key_field, DistinctKey, GroupKeys, NoKeys, RowKeys};
-use crate::vector::search::scan::{
-    best_estimates, best_estimates_first, RateApsState, ScanConfig, SegmentScan,
-};
-use crate::vector::search::segment::plan::ScanInput;
-use crate::vector::search::source::controller::{
-    ProbeTermination, WorkBudget, WorkMeter, WorkUnits,
-};
-use crate::vector::search::source::matches::MatchClusters;
-use crate::vector::search::source::router::RouterClusters;
-use crate::vector::search::source::SourceReport;
 use crate::vector::search::SegmentSearcher;
 use crate::vector::stats::{ProbeStats, SegmentReport};
 use crate::vector::storage::metadata::{Quantizer, VectorColMetadata};
 use crate::vector::storage::quantized::QuantizedFieldReader;
-use crate::vector::storage::reader::VectorIndexReader;
 use crate::vector::telemetry::{enter_vector_stage, measure, StageTotals};
 use crate::vector::tie_break::NoTieBreak;
 use crate::vector::write::RowAddress;
@@ -57,6 +41,10 @@ use crate::vector::{
     VectorStage,
 };
 use crate::{DocAddress, DocId, Result, Score, SegmentOrdinal, TantivyError};
+
+mod global;
+
+use global::search_global;
 
 // --- Query preparation ---
 
@@ -963,504 +951,6 @@ where
     }
 }
 
-#[allow(clippy::large_enum_variant)]
-enum GlobalSource<'a> {
-    Router(RouterClusters<'a>),
-    RouterBypass(MatchClusters<'a>),
-}
-
-/// Scores `candidates` exactly in the scans holding them, each scan with the shared top-k swapped
-/// in. A scored row leaves its scan's shortlist.
-fn refine_candidates<T, K, C, G>(
-    scans: &mut [Option<SegmentScan<'_, T, K, C, G>>],
-    candidates: &[ScanCandidate],
-    topk: &mut Option<TopK<G::By>>,
-    totals: &mut [StageTotals],
-    on_segment: &mut impl FnMut(usize),
-) -> Result<()>
-where
-    T: VectorElement,
-    K: SegmentSortKeyComputer,
-    C: Comparator<K::SegmentSortKey>,
-    G: RowKeys,
-{
-    for (j, scan) in scans.iter_mut().enumerate() {
-        let Some(scan) = scan else { continue };
-        scan.swap_topk(topk.as_mut());
-        let (result, measured) = measure(|| scan.refine_topk(candidates));
-        scan.swap_topk(topk.as_mut());
-        totals[j].append(&measured);
-        on_segment(j);
-        result?;
-    }
-    Ok(())
-}
-
-/// Searches multiple segments with a shared cluster order, work budget, and top-k score threshold.
-/// Returns each segment's hits, their keys and statistics so the collector can combine the
-/// results. `seed` holds the finished segments' exact top-k under the slot identity `open_keys`
-/// reads for each segment.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn search_global<T, S, G>(
-    collector: &TopDocsByVectorSimilarity<T, S>,
-    weight: &dyn Weight,
-    vectors: &[Arc<VectorIndexReader>],
-    segments: &[VectorSegment],
-    tie_breaks: &mut [S::Child],
-    totals: &mut [StageTotals],
-    on_segment: &mut impl FnMut(usize),
-    seed: Option<&Mutex<TopK<G::By>>>,
-    open_keys: &dyn Fn(usize) -> Result<G>,
-) -> Result<Vec<(TieBreakHits<S::Child>, Vec<GroupKey>, SegmentReport)>>
-where
-    T: VectorElement,
-    S: SortKeyComputer + Send + Sync + 'static,
-    G: RowKeys,
-{
-    let top_n = collector.segment_top_n();
-    let backends: Vec<OnceLock<Result<SegmentSearcher<T>>>> =
-        (0..vectors.len()).map(|_| OnceLock::new()).collect();
-    let backend = |i: usize| {
-        backends[i]
-            .get_or_init(|| collector.segment_searcher(segments[i].ordinal))
-            .as_ref()
-            .map_err(Clone::clone)
-    };
-    let mut global_budget = collector.inputs.prepared.budget.work;
-    let ordinals: HashMap<_, _> = segments
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.ordinal, i))
-        .collect();
-    let assigned_rows: usize = if collector
-        .inputs
-        .prepared
-        .segments
-        .iter()
-        .all(|s| ordinals.contains_key(&s.ordinal))
-    {
-        collector.inputs.prepared.rows
-    } else {
-        vectors
-            .iter()
-            .filter_map(|reader| reader.index())
-            .map(|index| index.num_rows())
-            .sum()
-    };
-    global_budget.total = global_budget.total
-        * (assigned_rows as f64 / collector.inputs.prepared.budget.rows.max(1) as f64);
-    let mut topk = seed.map(|seed| seed.lock().unwrap().clone());
-    let mut plans = Vec::with_capacity(vectors.len());
-    let mut finished = Vec::with_capacity(vectors.len());
-    for (i, (segment, tie_break)) in segments.iter().zip(tie_breaks.iter_mut()).enumerate() {
-        let prepared = collector
-            .inputs
-            .prepared
-            .segments
-            .iter()
-            .find(|s| s.ordinal == segment.ordinal);
-        let (result, measured) = measure(|| -> Result<_> {
-            match prepared.map(|segment| segment.scan.as_ref().expect("prepared segment")) {
-                Some(ScanInput::Flat { .. }) => {
-                    let (hits, keys, report) = backend(i)?.top_n_by(
-                        top_n,
-                        tie_break,
-                        collector.tie_break.comparator(),
-                        weight,
-                    )?;
-                    if let Some(topk) = &mut topk {
-                        topk.merge_exact(exact_hits::<G, _>(&hits, &keys));
-                    }
-                    Ok((None, Some((hits, keys, report))))
-                }
-                Some(input) => Ok((Some(input.clone()), None)),
-                // Routing time is already in this segment's totals.
-                None => Ok((
-                    None,
-                    Some((
-                        Vec::new(),
-                        Vec::new(),
-                        match collector.inputs.unplanned.get(&segment.ordinal) {
-                            Some(plan) => SegmentReport::Unplanned {
-                                plan: *plan,
-                                routing: collector
-                                    .inputs
-                                    .routing_stats
-                                    .get(&segment.ordinal)
-                                    .map(|s| s.metrics),
-                            },
-                            None => SegmentReport::Empty {
-                                located_cap: collector.inputs.prepared.scope[&segment.ordinal].1,
-                            },
-                        },
-                    )),
-                )),
-            }
-        });
-        totals[i].append(&measured);
-        on_segment(i);
-        let (plan, result) = result?;
-        plans.push(plan.zip(prepared));
-        finished.push(result);
-    }
-    let candidates = collector.inputs.candidates.iter().filter_map(|c| {
-        ordinals.get(&c.node.0).map(|&i| {
-            (
-                i,
-                crate::vector::Candidate {
-                    sim: c.sim,
-                    node: c.node.1,
-                },
-            )
-        })
-    });
-    let mut candidates = candidates.collect::<Vec<_>>();
-    let mut visited = HashSet::new();
-    let mut window = candidates.len().max(1);
-    let late_filter = collector.inputs.prepared.segments.iter().any(|s| {
-        matches!(&s.scan, Some(ScanInput::Routed { filter, .. }) if matches!(filter, DocFilter::Shortlist))
-    });
-    let mut reserved = WorkUnits::ZERO;
-    let mut scans: Vec<_> = (0..vectors.len()).map(|_| None).collect();
-    let mut pending_scans = Vec::with_capacity(vectors.len());
-    let mut sources = Vec::with_capacity(vectors.len());
-    let mut reports = Vec::with_capacity(vectors.len());
-    for (i, (((reader, segment), plan), tie_break)) in vectors
-        .iter()
-        .zip(segments)
-        .zip(plans)
-        .zip(tie_breaks.iter_mut())
-        .enumerate()
-    {
-        let (result, measured) = measure(|| -> Result<_> {
-            let _init = enter_vector_stage(VectorStage::ScanInit);
-            let Some((plan, prepared)) = plan else {
-                return Ok((None, None, None));
-            };
-            let capacity = plan.capacity_hint();
-            let report = match &plan {
-                ScanInput::Routed { report, .. } | ScanInput::Located { report, .. } => *report,
-                ScanInput::Flat { .. } => unreachable!(),
-            };
-            let config = ScanConfig {
-                adaptive_probing: matches!(&plan, ScanInput::Routed { .. })
-                    .then_some(collector.probe_params.adaptive_probing)
-                    .flatten(),
-                source_may_repeat_docs: matches!(&plan, ScanInput::Routed { .. }),
-                top_n,
-                capacity,
-                exact_plan: collector.probe_params.exact_plan,
-                #[cfg(test)]
-                plan_override: None,
-                #[cfg(test)]
-                admission_pruning_disabled: false,
-            };
-            let source = match plan {
-                ScanInput::Routed { filter, budget, .. } => GlobalSource::Router(
-                    RouterClusters::for_global(
-                        reader,
-                        budget,
-                        filter,
-                        &segment.reader,
-                        collector
-                            .inputs
-                            .routing_stats
-                            .get(&segment.ordinal)
-                            .map(|s| s.metrics)
-                            .unwrap_or_else(|| {
-                                reader
-                                    .index()
-                                    .unwrap()
-                                    .opened_router()
-                                    .kind()
-                                    .empty_metrics()
-                            }),
-                    )
-                    .with_rejected_docs(prepared.rejected_docs())
-                    .with_doc_ids_for(G::KEYED),
-                ),
-                ScanInput::Located { docs, budget, .. } => {
-                    reserved += budget.total;
-                    GlobalSource::RouterBypass(MatchClusters::locate(
-                        reader,
-                        docs,
-                        &segment.reader,
-                        budget,
-                        prepared.rejected_docs(),
-                    )?)
-                }
-                ScanInput::Flat { .. } => unreachable!(),
-            };
-            Ok((Some((config, tie_break)), Some(source), Some(report)))
-        });
-        totals[i].append(&measured);
-        on_segment(i);
-        let (pending, source, report) = result?;
-        pending_scans.push(pending);
-        sources.push(source);
-        reports.push(report);
-    }
-    let start_scan = |i: usize, (config, tie_break)| {
-        let _init = enter_vector_stage(VectorStage::ScanInit);
-        let backend = backend(i)?;
-        SegmentScan::new(
-            backend.reader(),
-            backend.reader().index().unwrap(),
-            backend.scoring_query(),
-            config,
-            PruningBound::new(top_n, Arc::clone(&backend.shared_topk_threshold)),
-            open_keys(i)?,
-            backend.segment_ord(),
-            (tie_break, collector.tie_break.comparator()),
-        )
-        .map(|scan| scan.with_late_filter(backend.late_filter(weight)))
-    };
-    let mut meter = WorkMeter::new(
-        WorkBudget {
-            total: WorkUnits::new((global_budget.total.get() - reserved.get()).max(0.0)),
-            ..global_budget
-        },
-        None,
-    );
-    for (i, source) in sources.iter_mut().enumerate() {
-        let Some(GlobalSource::RouterBypass(source)) = source else {
-            continue;
-        };
-        let (result, measured) = measure(|| {
-            let mut scan = start_scan(i, pending_scans[i].take().unwrap())?;
-            scan.swap_topk(topk.as_mut());
-            let _stage = enter_vector_stage(scan.shortlist_stage());
-            while let Some(rows) = source.next()? {
-                let scored = scan.shortlist(&rows)?;
-                source.admitted(scored)?;
-            }
-            scan.swap_topk(topk.as_mut());
-            scans[i] = Some(scan);
-            Ok::<_, TantivyError>(())
-        });
-        totals[i].append(&measured);
-        on_segment(i);
-        result?;
-    }
-    let mut rate = (top_n > 0 && !late_filter && topk.is_some())
-        .then(|| RateApsState::new(collector.probe_params.adaptive_probing.is_some()));
-    let mut recall_reached = false;
-    if collector
-        .inputs
-        .prepared
-        .filter_strategy
-        .filters_routed_clusters()
-        && !meter.exhausted()
-    {
-        for (j, source) in sources.iter_mut().enumerate() {
-            let Some(GlobalSource::Router(source)) = source else {
-                continue;
-            };
-            let (result, measured) = measure(|| {
-                if let Some(matches) = collector
-                    .inputs
-                    .prepared
-                    .filter_strategy
-                    .filter_routed_clusters(
-                        weight,
-                        &segments[j].reader,
-                        &vectors[j],
-                        candidates
-                            .iter()
-                            .copied()
-                            .filter_map(|(i, c)| (i == j).then_some(c)),
-                    )?
-                {
-                    source.set_filter(matches, &segments[j].reader);
-                }
-                Ok::<_, TantivyError>(())
-            });
-            totals[j].append(&measured);
-            on_segment(j);
-            result?;
-        }
-    }
-    // Shortlist filtering can reject every candidate in the initial routing window. Complete
-    // each window's filtering and exact scoring before deciding whether more clusters are needed.
-    loop {
-        for (i, candidate) in candidates.drain(..) {
-            // Larger routing windows include previously ranked clusters; score each only once.
-            if late_filter && !visited.insert((i, candidate.node)) {
-                continue;
-            }
-            if meter.exhausted() || recall_reached {
-                break;
-            }
-            let Some(GlobalSource::Router(source)) = &mut sources[i] else {
-                unreachable!()
-            };
-            let (result, measured) = measure(|| {
-                if let Some(pending) = pending_scans[i].take() {
-                    scans[i] = Some(start_scan(i, pending)?);
-                }
-                let scan = scans[i].as_mut().unwrap();
-                scan.swap_topk(topk.as_mut());
-                scan.swap_rate(&mut rate);
-                let _stage = enter_vector_stage(scan.shortlist_stage());
-                meter.open();
-                if let Some(rows) = source.probe_global(candidate)? {
-                    let scored = scan.shortlist(&rows)?;
-                    source.admitted(scored)?;
-                    meter.rows(scored);
-                    recall_reached = scan.recall_reached(&mut meter);
-                }
-                scan.swap_rate(&mut rate);
-                scan.swap_topk(topk.as_mut());
-                Ok::<_, TantivyError>(())
-            });
-            totals[i].append(&measured);
-            on_segment(i);
-            result?;
-            if !late_filter
-                && !recall_reached
-                && rate.as_mut().is_some_and(|rate| rate.refinement_due())
-            {
-                let candidates = best_estimates(scans.iter().flatten(), top_n);
-                refine_candidates(&mut scans, &candidates, &mut topk, totals, &mut *on_segment)?;
-                let scan = scans[i].as_mut().unwrap();
-                scan.swap_rate(&mut rate);
-                recall_reached = scan.recall_reached(&mut meter);
-                scan.swap_rate(&mut rate);
-            }
-        }
-        for (i, scan) in scans.iter_mut().enumerate() {
-            let Some(scan) = scan else {
-                continue;
-            };
-            scan.swap_topk(topk.as_mut());
-            let (result, measured) = measure(|| scan.narrow_shortlist());
-            scan.swap_topk(topk.as_mut());
-            totals[i].append(&measured);
-            on_segment(i);
-            result?;
-        }
-        if best_estimates_first() {
-            let candidates = best_estimates(scans.iter().flatten(), top_n);
-            refine_candidates(&mut scans, &candidates, &mut topk, totals, &mut *on_segment)?;
-        }
-        for (i, scan) in scans.iter_mut().enumerate() {
-            let Some(scan) = scan else {
-                continue;
-            };
-            scan.swap_topk(topk.as_mut());
-            let (result, measured) = measure(|| scan.score_shortlist());
-            scan.swap_topk(topk.as_mut());
-            totals[i].append(&measured);
-            on_segment(i);
-            result?;
-        }
-        let clusters: usize = vectors
-            .iter()
-            .filter_map(|r| r.index())
-            .map(|i| i.num_clusters())
-            .sum();
-        let filled = topk.as_ref().map_or_else(
-            || {
-                scans
-                    .iter()
-                    .flatten()
-                    .any(|scan| !scan.needs_more_matches())
-            },
-            |topk| topk.kth_lower().is_some(),
-        );
-        if !late_filter || meter.exhausted() || filled || window >= clusters {
-            break;
-        }
-        // The filtered top-k is still underfilled. Widen the routing window while preserving
-        // accepted hits and the work already charged to the shared search budget.
-        window = window.saturating_mul(2).min(clusters);
-        let routers: Vec<_> = vectors
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                matches!(sources[i], Some(GlobalSource::Router(_)))
-                    .then(|| r.index().unwrap().opened_router())
-            })
-            .collect();
-        let partitions: Vec<_> = segments
-            .iter()
-            .map(|s| s.partition_centroid.as_deref())
-            .collect();
-        let query = collector.vector_query(vectors[0].options().metric())?;
-        let ranking = GlobalRanking::from(
-            &routers,
-            &partitions,
-            &query,
-            RoutingParams {
-                k: window,
-                rerank_factor: collector.probe_params.router_rerank_factor,
-                min_beam_fraction: collector.probe_params.router_min_beam_fraction,
-                aps: collector.probe_params.router_aps,
-                flat: collector.probe_params.router_flat,
-            },
-            totals,
-            on_segment,
-        );
-        candidates = ranking.clusters;
-    }
-    for (i, ((scan, source), report)) in scans.into_iter().zip(sources).zip(reports).enumerate() {
-        let Some(source) = source else {
-            continue;
-        };
-        let (result, measured) = measure(|| {
-            let source = match source {
-                GlobalSource::Router(source) => {
-                    let mut report = source.finish();
-                    report.probe.termination = if recall_reached {
-                        ProbeTermination::QuantizedRecall
-                    } else if meter.exhausted()
-                        && report.counters.postings_row + report.counters.postings_skipped
-                            < vectors[i].index().unwrap().num_clusters()
-                    {
-                        ProbeTermination::Ceiling
-                    } else {
-                        ProbeTermination::Exhausted
-                    };
-                    SourceReport::Router(report)
-                }
-                GlobalSource::RouterBypass(source) => SourceReport::Matches(source.finish()),
-            };
-            let (hits, keys, scan) = match scan {
-                Some(scan) => scan.finish(segments[i].ordinal)?,
-                None => {
-                    let layers = match vectors[i].metadata() {
-                        Some(VectorColMetadata::Quantized { layers, .. }) => {
-                            collector.max_scan_levels.min(layers.len())
-                        }
-                        _ => 0,
-                    };
-                    (
-                        Vec::new(),
-                        Vec::new(),
-                        crate::vector::search::scan::ScanReport {
-                            layers: vec![Default::default(); layers],
-                            ..Default::default()
-                        },
-                    )
-                }
-            };
-            Ok::<_, TantivyError>((
-                hits,
-                keys,
-                SegmentReport::Ivf {
-                    plan: report.unwrap(),
-                    source,
-                    scan: Box::new(scan),
-                },
-            ))
-        });
-        totals[i].append(&measured);
-        on_segment(i);
-        finished[i] = Some(result?);
-    }
-    Ok(finished.into_iter().map(Option::unwrap).collect())
-}
-
 /// Satisfies `Collector::Child`; [`Collector::collect_segment`] is overridden, so it never runs.
 pub struct NoOpSegmentCollector<K>(PhantomData<K>);
 
@@ -1497,7 +987,7 @@ mod ivf_e2e_tests {
     use std::ops::{Bound, Range};
     use std::sync::Arc;
 
-    use super::{Nulls, ScanInput, VectorSegment, VectorSimilarityFruit};
+    use super::{Nulls, VectorSegment, VectorSimilarityFruit};
     use crate::collector::sort_key::{SortBySimilarityScore, SortByStaticFastValue, SortByString};
     use crate::collector::{AtomicSharedThreshold, Collector, SharedThresholdArc, TopDocs};
     use crate::index::IndexSettings;
@@ -1509,6 +999,7 @@ mod ivf_e2e_tests {
     use crate::vector::diagnostics::VectorStorageFormat;
     use crate::vector::distance::l2_squared_bytes;
     use crate::vector::params::{LocatedPath, ProbeParams};
+    use crate::vector::search::segment::plan::ScanInput;
     use crate::vector::stats::{AccessPath, SegmentScanKind};
     use crate::vector::test_support::{FixtureSpec, Layout};
     use crate::vector::tests::{
@@ -4282,11 +3773,13 @@ mod late_filter_tests {
     use crate::vector::filter::DocFilter;
     use crate::vector::quantization::QUANTIZED_BOUNDARY_KAPPA;
     use crate::vector::search::interval::Estimate;
+    use crate::vector::search::segment::plan::ScanInput;
     use crate::vector::test_support::{Fixture, FixtureSpec};
     use crate::vector::tests::exhaustive_params;
     use crate::vector::{
-        AdaptiveProbeParams, AtomicVectorWork, LocatedPath, PostFilterStage, SharedVectorWork,
-        VectorFilterStrategy, MIN_POST_FILTER_MATCHES, MIN_SHORTLIST_FILTER_MATCHES,
+        AdaptiveProbeParams, AtomicVectorWork, LocatedPath, PostFilterStage, ProbeTermination,
+        SharedVectorWork, VectorFilterStrategy, MIN_POST_FILTER_MATCHES,
+        MIN_SHORTLIST_FILTER_MATCHES,
     };
     use crate::{DocId, SegmentReader, Term};
 
