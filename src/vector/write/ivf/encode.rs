@@ -14,6 +14,7 @@ use quant::model::Grid;
 use rayon::prelude::*;
 
 use super::records::{MergedRecords, RecordHeader, RecordLayout, RecordRuns, RECORD_SORT_BYTES};
+use super::stages::{self, Stage, Tally};
 use super::FieldMerge;
 use crate::indexer::segment_updater::CancelSentinel;
 use crate::schema::VectorOptions;
@@ -211,7 +212,11 @@ impl<'a> RowEncoder<'a> {
 
     /// Every encoded record in (cluster, target doc) order.
     pub(super) fn finish(self) -> std::io::Result<MergedRecords> {
-        self.runs.into_merged()
+        let runs = self.runs;
+        #[cfg(feature = "unstable")]
+        let runs = super::stage_bench::capture_records(runs)?;
+        let _stage = stages::enter(Stage::RecordSort);
+        runs.into_merged()
     }
 
     /// Encodes the batch rows `range`: one copy per (row, cluster), grouped by cluster.
@@ -247,8 +252,11 @@ impl<'a> RowEncoder<'a> {
         self.total += self.copies.len();
 
         let spill_start = Instant::now();
+        let in_spill = stages::enter(Stage::RecordSpill);
         let records = self.runs.append(self.copies.len())?;
+        drop(in_spill);
         self.spill += spill_start.elapsed();
+        stages::tally(Tally::RowsEncoded, self.copies.len() as u64);
 
         let encode_start = Instant::now();
         let spec = &self.spec;

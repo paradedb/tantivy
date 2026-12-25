@@ -8,6 +8,7 @@ use itertools::Itertools;
 use super::encode::RowEncoder;
 use super::records::MergedRecords;
 use super::source::MergeVectorSource;
+use super::stages::{self, Stage, Tally};
 use super::{AssignedVector, FieldMerge, IvfBuildTimings};
 use crate::vector::clustering::soar::SOAR_LAMBDA;
 use crate::vector::clustering::{AssignedBatch, AssignmentShortlist, IvfCentroids, IvfClusterer};
@@ -97,9 +98,13 @@ pub(super) fn assign<'a>(
         &mut |batch: AssignedBatch| {
             check_batch(&batch, assigned, num_rows, opts.dim(), num_centroids)?;
             let docs = &assign_sources[batch.rows.clone()];
+            stages::tally(Tally::Units, batch.rows.len() as u64);
             match &mut sink {
                 Sink::Collect(assigned_vectors) => collect(assigned_vectors, &batch, docs),
-                Sink::Encode(encoder) => encoder.accept(&batch, docs)?,
+                Sink::Encode(encoder) => {
+                    let _stage = stages::enter(Stage::AssignEncode);
+                    encoder.accept(&batch, docs)?
+                }
             }
             assigned = batch.rows.end;
             Ok(())

@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 use superkmeans::{
-    Dataset, HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, SoarAssigner,
+    Dataset, FineClusters, HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix,
+    SoarAssigner, SuperKMeansIterationStats,
 };
 
 use crate::schema::VectorOptions;
@@ -15,6 +16,7 @@ use crate::vector::clustering::{
     IvfClusterer, IvfMatrix, IvfTrainingVectors, VectorSource,
 };
 use crate::vector::distance::dot;
+use crate::vector::stages::{self, Stage, Tally};
 use crate::{Result, TantivyError};
 
 /// Default [`SuperKMeansClusterer::with_target_leaf_size`].
@@ -290,6 +292,22 @@ fn fine_group_end(offsets: &[usize], start: usize, capacity: usize) -> usize {
     end
 }
 
+/// Counts the work of k-means runs from their `passes`: each compares every row with every
+/// centroid.
+fn tally_passes(passes: &[SuperKMeansIterationStats]) {
+    let runs = passes.iter().filter(|pass| pass.iteration == 1).count();
+    let products: usize = passes.iter().map(|p| p.n_samples * p.n_clusters).sum();
+    stages::tally(Tally::KMeansRuns, runs as u64);
+    stages::tally(Tally::LloydSteps, passes.len() as u64);
+    stages::tally(Tally::Products, products as u64);
+}
+
+/// Counts the work of one fine step: its k-means passes and the clusters it made.
+fn tally_fine(fine: &FineClusters) {
+    tally_passes(&fine.stats);
+    stages::tally(Tally::Units, fine.n_fine() as u64);
+}
+
 impl IvfClusterer for SuperKMeansClusterer {
     fn training_sample_ratio(&self, options: &VectorOptions, num_rows: usize) -> f32 {
         self.resolve_training_sample_ratio(options, num_rows)
@@ -329,8 +347,12 @@ impl IvfClusterer for SuperKMeansClusterer {
             batch_rows,
             kept: None,
         };
+        let in_meso = stages::enter(Stage::TrainMeso);
         let meso = kmeans.train_meso(&mut dataset, num_rows)?;
+        tally_passes(&meso.stats);
+        drop(in_meso);
         let kept = dataset.kept.take();
+        let _in_fine = stages::enter(Stage::TrainFine);
 
         let largest_meso = (0..meso.n_meso())
             .map(|m| meso.meso_rows(m).len())
@@ -350,6 +372,7 @@ impl IvfClusterer for SuperKMeansClusterer {
                         &kept.values[rows.start * dim..rows.end * dim],
                         rows.len(),
                     );
+                    tally_fine(&fine);
                     centroids.extend_from_slice(&fine.centroids);
                 }
             }
@@ -373,6 +396,7 @@ impl IvfClusterer for SuperKMeansClusterer {
                             &group.values[rows.start * dim..rows.end * dim],
                             rows.len(),
                         );
+                        tally_fine(&fine);
                         centroids.extend_from_slice(&fine.centroids);
                     }
                     start = end;

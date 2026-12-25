@@ -16,9 +16,11 @@ use crate::vector::diagnostics::{
 };
 use crate::vector::distance::maybe_normalize_bytes;
 use crate::vector::params::{LocatedPath, ProbeParams};
+use crate::vector::reader_thread::ReaderThreadDirectory;
 use crate::vector::search::prepared::{QuantizedQueryCtx, VectorQuery};
 use crate::vector::storage::blocks::block_len;
 use crate::vector::storage::header::{write_vector_header, VectorEntry, VEC_EXT};
+use crate::vector::storage::io::test_support::MergeThreadDirectory;
 use crate::vector::storage::metadata::SlotType;
 use crate::vector::test_support::{Fixture, FixtureSpec, Lcg};
 use crate::vector::tests::{ground_truth, routed_exhaustive_params};
@@ -119,18 +121,20 @@ fn check_two_field_entries(empty_second: bool) -> crate::Result<()> {
         &opts,
         vec![VectorQuantizationLayer { bits: 1, seed: 17 }],
     )?;
+    let directory = MergeThreadDirectory::default();
     let index = Index::builder()
         .schema(schema.build())
         .settings(IndexSettings {
             vector_clustering_threshold: 1,
             vector_quantization: vec![config],
+            docstore_compress_dedicated_thread: false,
             ..Default::default()
         })
         .ivf_clusterer(Arc::new(QuantFixtureClusterer {
             dim: 65,
             metric: Metric::L2,
         }))
-        .create_in_ram()?;
+        .create(directory.guarded())?;
     let mut writer = index.writer_with_num_threads(1, 30_000_000)?;
     writer.set_merge_policy(Box::new(NoMergePolicy));
     for doc in 0..7 {
@@ -147,7 +151,7 @@ fn check_two_field_entries(empty_second: bool) -> crate::Result<()> {
         }
     }
     writer.commit()?;
-    writer.merge(&index.searchable_segment_ids()?).wait()?;
+    directory.merge(&mut writer, &index.searchable_segment_ids()?)?;
     writer.wait_merging_threads()?;
     let reader = index.reader()?;
     let searcher = reader.searcher();
@@ -581,7 +585,7 @@ fn build_quantized_fixture_in_directory_with_router(
     let schema = schema_builder.build();
     let mut settings = IndexSettings {
         vector_clustering_threshold: 1,
-        ..Default::default()
+        ..ReaderThreadDirectory::index_settings()
     };
     if quantized {
         settings.vector_quantization = vec![quant_fixture_config_for(dim, metric, schedule)];
@@ -591,7 +595,7 @@ fn build_quantized_fixture_in_directory_with_router(
         .settings(settings)
         .ivf_clusterer(Arc::new(QuantFixtureClusterer { dim, metric }))
         .ivf_router(router)
-        .create(directory)?;
+        .create(ReaderThreadDirectory::new(directory))?;
     let mut writer = index.writer_with_num_threads(1, 30_000_000)?;
     writer.set_merge_policy(Box::new(NoMergePolicy));
     let mut segments = Vec::new();
@@ -629,12 +633,14 @@ fn build_flat_quantized_fixture(dim: usize) -> crate::Result<Index> {
     let settings = IndexSettings {
         vector_clustering_threshold: usize::MAX,
         vector_quantization: vec![quant_fixture_config(dim)],
+        docstore_compress_dedicated_thread: false,
         ..Default::default()
     };
+    let directory = MergeThreadDirectory::default();
     let index = Index::builder()
         .schema(schema)
         .settings(settings)
-        .create_in_ram()?;
+        .create(directory.guarded())?;
     let mut writer = index.writer_with_num_threads(1, 30_000_000)?;
     writer.set_merge_policy(Box::new(NoMergePolicy));
     for doc in 0..8 {

@@ -191,6 +191,34 @@ impl<'d> RecordRuns<'d> {
     }
 }
 
+#[cfg(feature = "unstable")]
+impl RecordRuns<'_> {
+    /// Keeps the spilled runs and the buffered records.
+    pub(super) fn save(&mut self, out: &mut super::stage_bench::Arrays) -> io::Result<()> {
+        let lens: Vec<u64> = self.runs.iter().map(|&(_, len)| len as u64).collect();
+        out.aside("run-lens", &lens)?;
+        for (at, (file, _)) in self.runs.iter_mut().enumerate() {
+            let mut run = Vec::new();
+            file.seek(SeekFrom::Start(0))?;
+            file.read_to_end(&mut run)?;
+            out.aside(&format!("run-{at}"), &run)?;
+        }
+        out.aside("buffered", &self.records)
+    }
+
+    /// The runs [`Self::save`] kept: each in a temporary file of its own, the buffered records in
+    /// memory.
+    pub(super) fn load(&mut self, from: &super::stage_bench::Arrays) -> io::Result<()> {
+        for (at, len) in from.get::<u64>("run-lens")?.into_iter().enumerate() {
+            let mut file = self.directory.open_temp_file()?;
+            file.write_all(&from.get::<u8>(&format!("run-{at}"))?)?;
+            self.runs.push((file, len as usize));
+        }
+        self.records = from.get("buffered")?;
+        Ok(())
+    }
+}
+
 /// One sorted input of the merge.
 enum Source {
     Run {
