@@ -13,6 +13,7 @@ use crate::query::{
     UnpositionedScorer, Weight,
 };
 use crate::schema::Field;
+use crate::vector::params::Prefetch;
 use crate::vector::storage::reader::VectorIndexReader;
 use crate::vector::telemetry::enter_vector_stage;
 use crate::vector::{BlockAddress, Candidate, VectorSegment, VectorStage};
@@ -188,14 +189,15 @@ impl VectorFilterStrategy {
         }
     }
 
-    /// Resolves Post before quantized scoring from routed candidates; other stages keep their
-    /// filter.
+    /// Resolves Post before quantized scoring from routed candidates, hinting their DocIds
+    /// ahead; other stages keep their filter.
     pub(crate) fn filter_routed_clusters(
         self,
         weight: &dyn Weight,
         segment: &SegmentReader,
         vectors: &VectorIndexReader,
         candidates: impl Iterator<Item = Candidate>,
+        prefetch: Prefetch,
     ) -> Result<Option<DocFilter>> {
         match self {
             Self::Pre { .. }
@@ -208,7 +210,8 @@ impl VectorFilterStrategy {
                 ..
             } => {
                 let _filter = enter_vector_stage(VectorStage::NonVectorSearch);
-                Self::filter_post_clusters(vectors, weight, segment, candidates).map(Some)
+                Self::filter_post_clusters(vectors, weight, segment, candidates.collect(), prefetch)
+                    .map(Some)
             }
         }
     }
@@ -391,14 +394,23 @@ impl VectorFilterStrategy {
         vectors: &VectorIndexReader,
         weight: &dyn Weight,
         segment: &SegmentReader,
-        candidates: impl Iterator<Item = Candidate>,
+        candidates: Vec<Candidate>,
+        prefetch: Prefetch,
     ) -> Result<DocFilter> {
-        let mut candidates = candidates.peekable();
         let mut docs = BitSet::with_max_value(0);
-        if candidates.peek().is_some() {
+        if !candidates.is_empty() {
             docs = BitSet::with_max_value(segment.max_doc());
             let mut scratch = Vec::new();
-            for candidate in candidates {
+            let mut ahead = prefetch.look_ahead();
+            let mut hinted = 0;
+            for (position, candidate) in candidates.iter().enumerate() {
+                ahead.advance(
+                    &mut hinted,
+                    position,
+                    candidates.len(),
+                    usize::MAX,
+                    |next| vectors.prefetch_cluster(candidates[next].node as usize, true, false),
+                );
                 vectors.read_doc_ids(candidate.node as usize, &mut scratch)?;
                 for &doc in &scratch {
                     docs.insert(doc);
@@ -523,7 +535,7 @@ pub(crate) enum RowGate<'a> {
 }
 
 /// What a gate kept of one cluster.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GatedRows {
     /// Every row is kept; the offsets are left empty.
     pub(crate) all: bool,

@@ -812,6 +812,32 @@ impl QuantizedClusterReader<'_> {
         Ok(cost)
     }
 
+    // --- Hints ---
+
+    /// Hints the whole band; returns whether storage started any I/O.
+    pub(crate) fn prefetch_band(&self) -> bool {
+        self.block.prefetch(self.block.band_range(self.layer.layer))
+    }
+
+    /// Hints a sparse read: the planned code `runs`, the sidecar span and, with norms, the norms
+    /// column. Returns whether storage started any I/O.
+    pub(crate) fn prefetch_sparse(&self, runs: &[Range<usize>]) -> bool {
+        let stride = self.layer.code_stride;
+        let origin = self.rows.start;
+        let codes = runs.iter().map(|run| {
+            self.codes
+                .prefetch((run.start - origin) * stride..(run.end - origin) * stride)
+        });
+        // A column that does not resolve is reported by its read.
+        let spans = std::iter::once(self.sidecar_slice())
+            .chain(self.layer.has_norms().then(|| self.norms_slice()))
+            .flatten()
+            .map(|span| span.prefetch(0..span.len()));
+        codes
+            .chain(spans)
+            .fold(false, |started, hint| hint | started)
+    }
+
     // --- Reads ---
 
     /// Pins the band's columns for the cluster-local `rows` in one request.

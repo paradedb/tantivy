@@ -25,6 +25,7 @@ use crate::vector::storage::header::{
 };
 use crate::vector::storage::id_map::IdMap;
 use crate::vector::storage::io::{VectorRead, VectorReadKind};
+use crate::vector::storage::look_ahead::LookAhead;
 use crate::vector::storage::metadata::{Partition, SlotType, VectorColMetadata};
 use crate::vector::storage::quantized::{
     exact_read_cost, push_consecutive_runs, range_cost, rows_read_cost, QuantizedFieldReader,
@@ -300,14 +301,15 @@ impl FlatRows<'_> {
             .expect("flat rows have a uniform partition")
     }
 
-    /// Reads the rows of ascending `docs` as one range read per run of consecutive rows,
-    /// addressed by row within the contiguous span; the batch yields them in document order,
-    /// keyed by flat row.
+    /// Reads the rows of ascending `docs` as one range read per run of consecutive rows, hinting
+    /// the runs `ahead` of the one it reads. The rows are addressed within the contiguous span;
+    /// the batch yields them in document order, keyed by flat row.
     pub(crate) fn read_docs<'s>(
         &self,
         docs: &[DocId],
         stride: usize,
         scratch: &'s mut ReadScratch,
+        ahead: &mut LookAhead,
     ) -> crate::Result<VectorRowBatch<'s>> {
         let ReadScratch {
             rows, runs, chunks, ..
@@ -317,7 +319,11 @@ impl FlatRows<'_> {
         self.rows_of(docs, rows)?;
         let span = self.span(stride);
         push_consecutive_runs(rows, runs);
-        for range in runs.iter().cloned() {
+        let mut hinted = 0;
+        for (run, range) in runs.iter().cloned().enumerate() {
+            ahead.advance(&mut hinted, run, runs.len(), usize::MAX, |next| {
+                span.prefetch(runs[next].start * stride..runs[next].end * stride)
+            });
             let bytes = span.read_vector_bytes_slice(
                 range.start * stride..range.end * stride,
                 VectorReadKind::FullPrecision,
@@ -328,6 +334,21 @@ impl FlatRows<'_> {
             rows,
             chunks,
             stride,
+        })
+    }
+
+    /// Hints what [`Self::read_docs`] reads for `docs`; returns whether storage started any I/O.
+    fn prefetch_docs(&self, docs: &[DocId], stride: usize, scratch: &mut ReadScratch) -> bool {
+        let ReadScratch { rows, runs, .. } = scratch;
+        // A document without a row is reported by its read.
+        if self.rows_of(docs, rows).is_err() {
+            return false;
+        }
+        runs.clear();
+        push_consecutive_runs(rows, runs);
+        let span = self.span(stride);
+        runs.iter().fold(false, |started, run| {
+            span.prefetch(run.start * stride..run.end * stride) | started
         })
     }
 
@@ -857,10 +878,28 @@ impl VectorIndexReader {
         docs: &[DocId],
         scratch: &'s mut ReadScratch,
     ) -> crate::Result<VectorRowBatch<'s>> {
+        self.read_exact_docs_ahead(docs, scratch, &mut LookAhead::new(0))
+    }
+
+    /// [`Self::read_exact_docs`], hinting the reads `ahead` of the one it makes.
+    pub(crate) fn read_exact_docs_ahead<'s>(
+        &self,
+        docs: &[DocId],
+        scratch: &'s mut ReadScratch,
+        ahead: &mut LookAhead,
+    ) -> crate::Result<VectorRowBatch<'s>> {
         let flat = self.flat_rows().ok_or_else(|| {
             DataCorruption::comment_only("document-ordered rows need a flat entry")
         })?;
-        flat.read_docs(docs, self.options.bytes_per_vector(), scratch)
+        flat.read_docs(docs, self.options.bytes_per_vector(), scratch, ahead)
+    }
+
+    /// Hints what [`Self::read_exact_docs`] reads for ascending `docs`; returns whether storage
+    /// started any I/O.
+    pub(crate) fn prefetch_exact_docs(&self, docs: &[DocId], scratch: &mut ReadScratch) -> bool {
+        let stride = self.options.bytes_per_vector();
+        self.flat_rows()
+            .is_some_and(|flat| flat.prefetch_docs(docs, stride, scratch))
     }
 
     /// An upper bound on the cost of reading `rows` document-ordered rows whose documents are not
@@ -1022,12 +1061,7 @@ impl VectorIndexReader {
         if block.num_rows() == 0 {
             return Ok(());
         }
-        let idx = blocks
-            .schema
-            .iter()
-            .position(|slot| matches!(slot.slot_type, SlotType::DocIds))
-            .ok_or_else(|| DataCorruption::comment_only("missing DocIds column"))?;
-        let bytes = block.read_column(idx, block.row_range())?;
+        let bytes = block.read_column(blocks.doc_ids_column()?, block.row_range())?;
         out.reserve(block.num_rows());
         out.extend(
             bytes
@@ -1035,6 +1069,29 @@ impl VectorIndexReader {
                 .map(|chunk| DocId::from_le_bytes(chunk.try_into().unwrap())),
         );
         Ok(())
+    }
+
+    /// Hints the reads that open `cluster`: its DocIds with `doc_ids`, and layer 0's band with
+    /// `layer0`, which follows them in the block; the two together are one range. Returns whether
+    /// storage started any I/O. A cluster whose address does not read is not hinted: opening it
+    /// reports the error.
+    pub(crate) fn prefetch_cluster(&self, cluster: usize, doc_ids: bool, layer0: bool) -> bool {
+        if !doc_ids && !layer0 {
+            return false;
+        }
+        let blocks = &self.rows_slice;
+        let (Ok(block), Ok(column)) = (blocks.block(cluster), blocks.doc_ids_column()) else {
+            return false;
+        };
+        if block.num_rows() == 0 {
+            return false;
+        }
+        let docs = block.column_range(column);
+        block.prefetch(match layer0 {
+            false => docs,
+            true if doc_ids => docs.start..block.band_range(0).end,
+            true => block.band_range(0),
+        })
     }
 
     /// The cost of reading a plain cluster's full-precision rows at `offsets` exactly; `None`

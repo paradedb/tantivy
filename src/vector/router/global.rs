@@ -78,6 +78,7 @@ impl GlobalRanking {
             },
             OutputPrecision::Exact,
             AllScored::default(),
+            params.prefetch.look_ahead(),
         );
         leaves.extend(ranking.candidates.into_iter().map(|candidate| {
             (
@@ -122,11 +123,13 @@ mod tests {
     use crate::directory::FileSlice;
     use crate::schema::{Metric, VectorOptions};
     use crate::vector::clustering::{IvfCentroids, IvfMatrix};
+    use crate::vector::params::Prefetch;
     use crate::vector::router::stacked::levels::{
         ClusterId, InMemoryStore, StackedIvf, StackedIvfConfig,
     };
     use crate::vector::router::stacked::search::TopK;
     use crate::vector::router::RouterKind;
+    use crate::vector::storage::look_ahead::LookAhead;
 
     fn open_line_router(base: f32, count: u64, nested: bool) -> crate::Result<OpenedRouter> {
         let options = VectorOptions::new(1, Metric::L2);
@@ -305,6 +308,7 @@ mod tests {
                         },
                         OutputPrecision::Exact,
                         TopK,
+                        LookAhead::new(0),
                     );
                     let best: Vec<_> = global
                         .candidates
@@ -334,6 +338,7 @@ mod tests {
                         },
                         OutputPrecision::Exact,
                         AllScored::default(),
+                        LookAhead::new(0),
                     );
                     assert_eq!(all.stats[1].lists_scanned, stats.lists_scanned);
                     assert_eq!(all.stats[1].members_scored, stats.members_scored);
@@ -650,7 +655,7 @@ mod tests {
                 rerank_factor: 1.5,
                 aps: false,
                 min_beam_fraction: 1.0,
-                flat: false,
+                ..Default::default()
             },
             &mut totals,
             &mut |_| {},
@@ -676,6 +681,123 @@ mod tests {
                 candidate.sim,
                 Metric::L2.similarity(query.widened(), &values[candidate.node as usize * 8..][..8])
             );
+        }
+        Ok(())
+    }
+
+    /// Storage accesses in order: the file, its range, and whether it was a hint.
+    type Accesses = Arc<std::sync::Mutex<Vec<(usize, std::ops::Range<usize>, bool)>>>;
+
+    /// A file that records every access. Its hints report started I/O while `cold`.
+    #[derive(Debug)]
+    struct HintedFile {
+        file: usize,
+        bytes: common::OwnedBytes,
+        cold: bool,
+        accesses: Accesses,
+    }
+
+    impl common::HasLen for HintedFile {
+        fn len(&self) -> usize {
+            self.bytes.len()
+        }
+    }
+
+    impl crate::directory::FileHandle for HintedFile {
+        fn read_bytes(&self, range: std::ops::Range<usize>) -> std::io::Result<common::OwnedBytes> {
+            let access = (self.file, range.clone(), false);
+            self.accesses.lock().unwrap().push(access);
+            Ok(self.bytes.slice(range))
+        }
+
+        fn prefetch(&self, range: std::ops::Range<usize>) -> bool {
+            self.accesses.lock().unwrap().push((self.file, range, true));
+            self.cold
+        }
+    }
+
+    /// Hints change neither the ranking nor its reads. Over cold storage the walk hints exactly
+    /// what it reads, each range ahead of its read, with and without the early stop.
+    #[test]
+    fn hints_name_the_reads_of_every_level_and_change_nothing() -> crate::Result<()> {
+        let dim = 16;
+        let options = VectorOptions::new(dim, Metric::L2);
+        for kind in [RouterKind::Stacked, RouterKind::QuantizedStacked] {
+            for cold in [true, false] {
+                let accesses = Accesses::default();
+                let file = |file, bytes: Vec<u8>| {
+                    FileSlice::new(Arc::new(HintedFile {
+                        file,
+                        bytes: common::OwnedBytes::new(bytes),
+                        cold,
+                        accesses: accesses.clone(),
+                    }))
+                };
+                let mut routers = Vec::new();
+                for (segment, rows) in [700, 300].into_iter().enumerate() {
+                    let mut centroids = IvfCentroids::F32(IvfMatrix {
+                        values: (0..rows * dim)
+                            .map(|i| (((i + segment) * 7919 % 10_007) as f32 * 0.01).sin())
+                            .collect(),
+                        rows,
+                        dims: dim,
+                    });
+                    let mut payload = Vec::new();
+                    kind.build(&options, &mut centroids)?
+                        .serialize(&mut payload)?;
+                    let IvfCentroids::F32(matrix) = centroids;
+                    let raw = matrix.values.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    routers.push(RouterKind::open(
+                        file(2 * segment, payload),
+                        file(2 * segment + 1, raw),
+                        &options,
+                    )?);
+                }
+                let routers: Vec<_> = routers.iter().map(Some).collect();
+                let query = VectorQuery::new(Metric::L2, Arc::new(vec![0.3; dim])).unwrap();
+                for (k, aps) in [(10, true), (10, false), (200, true), (200, false)] {
+                    let case = format!("{kind} cold {cold} k {k} aps {aps}");
+                    let rank = |clusters| {
+                        accesses.lock().unwrap().clear();
+                        let ranking = GlobalRanking::from(
+                            &routers,
+                            &[],
+                            &query,
+                            RoutingParams {
+                                k,
+                                aps,
+                                rerank_factor: 2.0,
+                                prefetch: Prefetch { clusters },
+                                ..Default::default()
+                            },
+                            &mut [StageTotals::default(), StageTotals::default()],
+                            &mut |_| {},
+                        );
+                        (ranking.clusters, accesses.lock().unwrap().clone())
+                    };
+                    let (off, plain) = rank(0);
+                    let (on, traced) = rank(4);
+                    assert_eq!(on, off, "{case}");
+                    assert!(plain.iter().all(|access| !access.2), "{case}");
+                    let reads: Vec<_> = traced.iter().filter(|a| !a.2).cloned().collect();
+                    assert_eq!(reads, plain, "{case}");
+                    let hints: Vec<_> = traced.iter().enumerate().filter(|(_, a)| a.2).collect();
+                    assert!(!hints.is_empty(), "{case}");
+                    for (at, (file, range, _)) in &hints {
+                        let read = (*file, range.clone(), false);
+                        assert!(
+                            traced[at + 1..].contains(&read),
+                            "{case}: {range:?} is never read"
+                        );
+                    }
+                    if cold {
+                        assert_eq!(hints.len(), reads.len(), "{case}");
+                    } else if k == 200 {
+                        // Long enough for the look-ahead to rest over cached data.
+                        assert!(hints.len() < reads.len(), "{case}");
+                    }
+                }
+            }
         }
         Ok(())
     }

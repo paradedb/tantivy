@@ -11,6 +11,7 @@ use crate::vector::search::scan::bound::{Candidate, GroupKey, PruningBound};
 use crate::vector::search::scan::heap::{ResultHeap, TieBreakHits};
 use crate::vector::search::scan::histogram::Fold;
 use crate::vector::search::scan::keys::RowKeys;
+use crate::vector::storage::look_ahead::LookAhead;
 use crate::vector::storage::quantized::ReadScratch;
 use crate::vector::storage::reader::{VectorIndexReader, VectorRowBatch};
 use crate::vector::telemetry::enter_vector_stage;
@@ -151,13 +152,14 @@ where
     }
 
     /// Scores `candidates`, rows of any clusters with their documents, whose identities are
-    /// unread.
+    /// unread; hints the rows `ahead` of the one it reads.
     pub(super) fn score_candidates(
         &mut self,
         candidates: &[(DocId, BlockAddress)],
         scratch: &mut ReadScratch,
         bound: &mut PruningBound<G::By>,
         keys: &mut G,
+        ahead: &mut LookAhead,
     ) -> crate::Result<usize> {
         if candidates.is_empty() {
             return Ok(0);
@@ -167,7 +169,8 @@ where
             .extend(candidates.iter().map(|&(doc, _)| doc));
         let rows = {
             let _fetch = enter_vector_stage(VectorStage::ExactFetch);
-            self.reader.read_exact_docs(&self.selected_docs, scratch)?
+            self.reader
+                .read_exact_docs_ahead(&self.selected_docs, scratch, ahead)?
         };
         let _score = enter_vector_stage(VectorStage::ExactScore);
         for (&(doc, address), (_, bytes)) in candidates.iter().zip(rows.iter()) {
@@ -469,6 +472,24 @@ where
                 )
             }
         })
+    }
+
+    /// Hints what [`ExactScorer::score`] reads for `selected` on quantized storage: its documents'
+    /// rows, or the cluster's DocIds while the documents are not in hand. Returns whether storage
+    /// started any I/O.
+    pub(super) fn prefetch(&self, selected: &ClusterRows<'_>, scratch: &mut ReadScratch) -> bool {
+        if let Some(docs) = selected.docs {
+            return self.reader.prefetch_exact_docs(docs, scratch);
+        }
+        let kept = self
+            .kept_docs
+            .iter()
+            .find(|(cluster, _)| *cluster == selected.cluster);
+        let Some((_, column)) = kept else {
+            return self.reader.prefetch_cluster(selected.cluster, true, false);
+        };
+        let docs: Vec<_> = selected.local_rows().map(|row| column[row]).collect();
+        self.reader.prefetch_exact_docs(&docs, scratch)
     }
 
     /// The heap's hits, best first, tagged with `segment_ord`, with each hit's key under a keyed

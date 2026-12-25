@@ -31,6 +31,7 @@ use crate::vector::search::source::router::RouterClusters;
 use crate::vector::search::source::SourceReport;
 use crate::vector::search::SegmentSearcher;
 use crate::vector::stats::SegmentReport;
+use crate::vector::storage::look_ahead::LookAhead;
 use crate::vector::storage::metadata::VectorColMetadata;
 use crate::vector::storage::reader::VectorIndexReader;
 use crate::vector::telemetry::{enter_vector_stage, measure, StageTotals};
@@ -83,9 +84,20 @@ struct Shared<By: Unique> {
     topk: Option<TopK<By>>,
     /// The refinement schedule and admission rate over the ranked clusters.
     rate: Option<RateApsState>,
+    /// Hints each pass's reads, over the clusters of every segment.
+    ahead: LookAhead,
     meter: WorkMeter,
     /// Whether the admission rate ended the search before its budget.
     recall_reached: bool,
+}
+
+/// How far a walk over ranked clusters has hinted: one past the last cluster of each kind.
+#[derive(Default)]
+struct HintedClusters {
+    /// Clusters whose opening reads are hinted.
+    opened: usize,
+    /// Clusters whose rows are checked by document and whose kept rows are hinted.
+    checked: usize,
 }
 
 struct GlobalSearch<'r, 'a, T, S, G>
@@ -102,6 +114,8 @@ where
     segments: Vec<Option<GlobalSegment<'a, T, S, G>>>,
     open_scan: &'r OpenScan<'a, T, S, G>,
     shared: Shared<G::By>,
+    /// Hints the kept rows of clusters whose rows are checked by document; off when none are.
+    checked_ahead: LookAhead,
     totals: &'r mut [StageTotals],
     on_segment: &'r mut dyn FnMut(usize),
 }
@@ -225,6 +239,10 @@ where
         )
         .map(|scan| scan.with_late_filter(searcher.late_filter(weight)))
     };
+    let prefetch = collector.probe_params.prefetch;
+    let checks_rows = open.iter().flatten().any(
+        |segment| matches!(&segment.source, GlobalSource::Router(source) if source.checks_rows()),
+    );
     let mut search = GlobalSearch {
         collector,
         weight,
@@ -235,6 +253,7 @@ where
         shared: Shared {
             topk,
             rate: None,
+            ahead: prefetch.look_ahead(),
             meter: WorkMeter::new(
                 WorkBudget {
                     total: WorkUnits::new((budget.total.get() - reserved.get()).max(0.0)),
@@ -243,6 +262,10 @@ where
                 None,
             ),
             recall_reached: false,
+        },
+        checked_ahead: match checks_rows {
+            true => prefetch.look_ahead(),
+            false => LookAhead::new(0),
         },
         totals,
         on_segment,
@@ -341,6 +364,7 @@ where
         let config = ScanConfig {
             adaptive_probing: routed.then_some(params.adaptive_probing).flatten(),
             source_may_repeat_docs: routed,
+            prefetch: params.prefetch,
             top_n: collector.segment_top_n(),
             capacity: input.capacity_hint(),
             exact_plan: params.exact_plan,
@@ -364,7 +388,10 @@ where
                 let clusters =
                     RouterClusters::for_global(reader, budget, filter, &segment.reader, metrics)
                         .with_rejected_docs(rejected_docs)
-                        .with_doc_ids_for(G::KEYED);
+                        .with_doc_ids_for(G::KEYED)
+                        .with_layer0_reads(
+                            collector.max_scan_levels > 0 && reader.has_quantized_storage(),
+                        );
                 (report, GlobalSource::Router(clusters))
             }
             ScanInput::Located {
@@ -453,7 +480,7 @@ where
 }
 
 impl<By: Unique> Shared<By> {
-    /// Runs `step` on `scan` with the shared top k and rate in place of the scan's own.
+    /// Runs `step` on `scan` with the shared top k, rate and look-ahead in place of the scan's own.
     fn lend<'a, T, K, C, G, R>(
         &mut self,
         scan: &mut SegmentScan<'a, T, K, C, G>,
@@ -465,9 +492,9 @@ impl<By: Unique> Shared<By> {
         C: Comparator<K::SegmentSortKey>,
         G: RowKeys<By = By>,
     {
-        scan.swap_shared(self.topk.as_mut(), &mut self.rate);
+        scan.swap_shared(self.topk.as_mut(), &mut self.rate, &mut self.ahead);
         let result = step(scan, &mut self.meter);
-        scan.swap_shared(self.topk.as_mut(), &mut self.rate);
+        scan.swap_shared(self.topk.as_mut(), &mut self.rate, &mut self.ahead);
         result
     }
 }
@@ -544,6 +571,7 @@ where
     /// Checks a filter that runs before scoring over the documents of `clusters`.
     fn filter_routed(&mut self, clusters: &[RankedCluster]) -> Result<()> {
         let strategy = self.collector.inputs.prepared.filter_strategy;
+        let prefetch = self.collector.probe_params.prefetch;
         if !strategy.filters_routed_clusters() || self.shared.meter.exhausted() {
             return Ok(());
         }
@@ -558,7 +586,8 @@ where
                 let weight = search.weight;
                 let (segment, _) = search.segment(i);
                 let docs = &segment.segment.reader;
-                let matches = strategy.filter_routed_clusters(weight, docs, segment.reader, own)?;
+                let matches =
+                    strategy.filter_routed_clusters(weight, docs, segment.reader, own, prefetch)?;
                 if let (Some(matches), GlobalSource::Router(source)) =
                     (matches, &mut segment.source)
                 {
@@ -574,12 +603,14 @@ where
     /// says the rest hold too few of the top k. Scores the best candidates exactly each time a
     /// refinement is due.
     fn shortlist(&mut self, clusters: &[RankedCluster], late_filter: bool) -> Result<()> {
-        for &(i, cluster) in clusters {
+        let mut hinted = HintedClusters::default();
+        for (position, &(i, cluster)) in clusters.iter().enumerate() {
             if self.shared.meter.exhausted() || self.shared.recall_reached {
                 break;
             }
             self.measured(i, |search| {
                 search.start_scan(i)?;
+                search.hint_ahead(clusters, position, &mut hinted)?;
                 let (segment, shared) = search.segment(i);
                 segment.probe(cluster, shared)
             })?;
@@ -635,6 +666,7 @@ where
                 min_beam_fraction: params.router_min_beam_fraction,
                 aps: params.router_aps,
                 flat: params.router_flat,
+                prefetch: params.prefetch,
             },
             self.totals,
             &mut self.on_segment,
@@ -689,6 +721,69 @@ where
             segment.scan = Some((self.open_scan)(i, pending)?);
         }
         Ok(())
+    }
+
+    /// Hints the reads of the cluster at `position` of `clusters` and of those after it, of
+    /// whichever segments. Which payload a cluster needs is known once its rows are checked, so a
+    /// second look-ahead reads the DocIds the first one hinted and hints the rows they keep.
+    fn hint_ahead(
+        &mut self,
+        clusters: &[RankedCluster],
+        position: usize,
+        hinted: &mut HintedClusters,
+    ) -> Result<()> {
+        if !self.collector.probe_params.prefetch.enabled() {
+            return Ok(());
+        }
+        let segment = self.segments[clusters[position].0].as_ref();
+        let scan = segment.and_then(|segment| segment.scan.as_ref());
+        let _stage = scan.map(|scan| enter_vector_stage(scan.shortlist_stage()));
+        self.hint_opening(clusters, position, position, &mut hinted.opened);
+        let limit = self.shared.meter.clusters_after_next();
+        let mut started = Ok(());
+        let mut ahead = std::mem::replace(&mut self.checked_ahead, LookAhead::new(0));
+        ahead.advance(&mut hinted.checked, position, clusters.len(), limit, |at| {
+            self.hint_opening(clusters, position, at, &mut hinted.opened);
+            let (i, cluster) = clusters[at];
+            if started.is_ok() {
+                started = self.start_scan(i);
+            }
+            let (segment, _) = self.segment(i);
+            let (GlobalSource::Router(source), Some(scan)) =
+                (&mut segment.source, &mut segment.scan)
+            else {
+                return false;
+            };
+            source.checks_rows()
+                && source
+                    .gate_ahead(cluster)
+                    .is_some_and(|rows| scan.prefetch(&rows))
+        });
+        self.checked_ahead = ahead;
+        started
+    }
+
+    /// Hints what the scan reads of every cluster it opens, for the cluster at `from` and those
+    /// after it, while the one at `position` is scanned.
+    fn hint_opening(
+        &mut self,
+        clusters: &[RankedCluster],
+        position: usize,
+        from: usize,
+        hinted: &mut usize,
+    ) {
+        if !self.collector.probe_params.probe_look_ahead().enabled() {
+            return;
+        }
+        let limit = self.shared.meter.clusters_after_next();
+        let limit = limit.saturating_sub(from - position);
+        let segments = &self.segments;
+        let ahead = &mut self.shared.ahead;
+        ahead.advance(hinted, from, clusters.len(), limit, |next| {
+            let (i, next) = clusters[next];
+            matches!(&segments[i], Some(GlobalSegment { source: GlobalSource::Router(source), .. })
+                if source.open_reads().prefetch(next.node as usize))
+        });
     }
 
     /// Runs `step` on every started scan in turn, each with the shared state.

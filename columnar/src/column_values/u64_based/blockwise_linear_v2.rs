@@ -302,13 +302,19 @@ pub(crate) struct BlockwiseLinearV2Reader {
     cache: BlockCache,
 }
 
+/// Where the footer keeps a block's metadata.
+#[inline(always)]
+fn block_meta_range(block_id: usize) -> Range<usize> {
+    let start = block_id * BLOCK_META_SIZE;
+    start..start + BLOCK_META_SIZE
+}
+
 impl BlockwiseLinearV2Reader {
     #[inline(always)]
     fn block_meta(&self, block_id: usize) -> BlockMeta {
-        let off = block_id * BLOCK_META_SIZE;
         let entry = self
             .footer
-            .slice(off..off + BLOCK_META_SIZE)
+            .slice(block_meta_range(block_id))
             .read_bytes()
             .expect("failed to read block meta");
         parse_block_meta(&entry)
@@ -341,6 +347,24 @@ impl ColumnValues for BlockwiseLinearV2Reader {
                 .gcd
                 .get()
                 .wrapping_mul(interpoled_val.wrapping_add(bitpacked_diff))
+    }
+
+    /// The metadata of every block is hinted before any is read, which finding the blocks' data
+    /// takes.
+    fn prefetch(&self, indexes: &[u32]) {
+        let mut blocks: Vec<usize> = indexes
+            .iter()
+            .map(|&idx| (idx / BLOCK_SIZE) as usize)
+            .collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        for &block in &blocks {
+            self.footer.prefetch(block_meta_range(block));
+        }
+        for &block in &blocks {
+            let data = self.block_meta(block).data_byte_range(self.data.len());
+            self.data.prefetch(data);
+        }
     }
 
     fn get_row_ids_for_value_range(
@@ -422,8 +446,75 @@ impl ColumnValues for BlockwiseLinearV2Reader {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use common::file_slice::FileHandle;
+
     use super::*;
     use crate::column_values::u64_based::tests::create_and_validate;
+    use crate::column_values::u64_based::{
+        CodecType, load_u64_based_column_values, serialize_u64_based_column_values,
+    };
+
+    /// A file that logs its reads and hints: the reads, and each hint with the reads before it.
+    #[derive(Debug, Default)]
+    struct LoggedFile {
+        bytes: Vec<u8>,
+        log: Mutex<(Vec<Range<usize>>, Vec<(usize, Range<usize>)>)>,
+    }
+
+    impl HasLen for LoggedFile {
+        fn len(&self) -> usize {
+            self.bytes.len()
+        }
+    }
+
+    impl FileHandle for LoggedFile {
+        fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+            self.log.lock().unwrap().0.push(range.clone());
+            Ok(OwnedBytes::new(self.bytes[range].to_vec()))
+        }
+
+        fn prefetch(&self, range: Range<usize>) -> bool {
+            let mut log = self.log.lock().unwrap();
+            let reads = log.0.len();
+            log.1.push((reads, range));
+            true
+        }
+    }
+
+    #[test]
+    fn prefetch_hints_every_block_a_fetch_reads() {
+        let vals: Vec<i64> = (0..20 * i64::from(BLOCK_SIZE))
+            .map(|i| i * 3 + i * i % 1000)
+            .collect();
+        let mut bytes = Vec::new();
+        serialize_u64_based_column_values(&&vals[..], &[CodecType::BlockwiseLinearV2], &mut bytes)
+            .unwrap();
+        let file = Arc::new(LoggedFile {
+            bytes,
+            ..Default::default()
+        });
+        let column = load_u64_based_column_values::<i64>(FileSlice::new(file.clone())).unwrap();
+        *file.log.lock().unwrap() = Default::default();
+
+        // Two rows of one block, and blocks out of order.
+        let rows = [BLOCK_SIZE * 7 + 1, 3, BLOCK_SIZE * 7 + 9, BLOCK_SIZE * 19];
+        column.prefetch(&rows);
+        let (reads, hints) = std::mem::take(&mut *file.log.lock().unwrap());
+        // The metadata of the three blocks is hinted before any of it is read, then their data.
+        assert_eq!((reads.len(), hints.len()), (3, 6));
+        assert!(hints[..3].iter().all(|&(before, _)| before == 0));
+
+        let mut got = [0; 4];
+        column.get_vals(&rows, &mut got);
+        assert_eq!(got, rows.map(|row| vals[row as usize]));
+        let (fetched, _) = std::mem::take(&mut *file.log.lock().unwrap());
+        assert!(!fetched.is_empty());
+        for read in fetched {
+            assert!(hints.iter().any(|(_, hint)| *hint == read), "{read:?}");
+        }
+    }
 
     #[test]
     fn test_v2_simple() {

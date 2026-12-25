@@ -6,6 +6,7 @@ pub(crate) mod centroids;
 pub(crate) mod header;
 pub(crate) mod id_map;
 pub(crate) mod io;
+pub(crate) mod look_ahead;
 pub(crate) mod metadata;
 pub(crate) mod quantized;
 pub(crate) mod reader;

@@ -1018,6 +1018,13 @@ impl Fixture {
     pub(crate) fn clear_reads(&self) {
         self.log().reads.lock().unwrap().clear();
         self.log().centroid_reads.lock().unwrap().clear();
+        self.log().hints.lock().unwrap().clear();
+    }
+
+    /// The vector file's prefetched ranges since the last clear, each after the number of reads
+    /// logged before it.
+    pub(crate) fn hints(&self) -> Vec<(usize, Range<usize>)> {
+        self.log().hints.lock().unwrap().clone()
     }
 
     /// The requests logged since the last clear.

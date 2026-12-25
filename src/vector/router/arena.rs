@@ -37,6 +37,12 @@ pub trait VectorArena {
         rows: Range<usize>,
         out: &mut Vec<Similarity>,
     );
+
+    /// Hints `rows`, `dim` elements each, ahead of scoring them. Returns whether storage started
+    /// any I/O; rows held in memory never do.
+    fn prefetch_rows(&self, _dim: usize, _rows: Range<usize>) -> bool {
+        false
+    }
 }
 
 /// Any `[T]`-shaped storage (`&[T]`, `Vec<T>`, …), scored with the typed kernels.
@@ -148,6 +154,11 @@ impl<T: VectorElement> VectorArena for FileSliceArena<T> {
                 .chunks_exact(stride)
                 .map(|row| metric.similarity_bytes_with_query_norm(query, row, query_norm)),
         );
+    }
+
+    fn prefetch_rows(&self, dim: usize, rows: Range<usize>) -> bool {
+        let stride = dim * T::SIZE_BYTES;
+        self.slice.prefetch(rows.start * stride..rows.end * stride)
     }
 }
 

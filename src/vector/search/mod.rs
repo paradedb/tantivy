@@ -185,6 +185,7 @@ impl<T: VectorElement> SegmentSearcher<T> {
                     &self.segment.reader,
                     &self.reader,
                     self.ranked.iter().copied(),
+                    self.probe_params.prefetch,
                 )?
             {
                 *filter = matches;
@@ -348,6 +349,7 @@ impl<T: VectorElement> SegmentSearcher<T> {
         let config = ScanConfig {
             adaptive_probing,
             source_may_repeat_docs: matches!(input, ScanInput::Routed { .. }),
+            prefetch: self.probe_params.prefetch,
             top_n,
             capacity,
             exact_plan: self.probe_params.exact_plan,
@@ -392,7 +394,9 @@ impl<T: VectorElement> SegmentSearcher<T> {
                     self.shared_work.clone(),
                 )
                 .with_rejected_docs(self.segment.rejected_docs())
-                .with_doc_ids_for(G::KEYED);
+                .with_doc_ids_for(G::KEYED)
+                .with_layer0_reads(self.quantized.is_some())
+                .with_look_ahead(self.probe_params.probe_look_ahead());
                 scan.run(&mut clusters)?;
                 let mut window = self.ranked.len().max(1);
                 while scan.needs_more_matches()
@@ -410,6 +414,7 @@ impl<T: VectorElement> SegmentSearcher<T> {
                             min_beam_fraction: self.probe_params.router_min_beam_fraction,
                             aps: self.probe_params.router_aps,
                             flat: self.probe_params.router_flat,
+                            prefetch: self.probe_params.prefetch,
                         },
                         &mut [StageTotals::default()],
                         &mut |_| {},

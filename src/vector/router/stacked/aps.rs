@@ -18,6 +18,10 @@ pub(crate) trait Aps {
     /// `kth` is the worst similarity in a full size-`k` heap, `None` until the
     /// heap fills. `true` stops the walk. One call is one list.
     fn observe(&mut self, kth: Option<Similarity>) -> bool;
+
+    /// How many of the lists after the last one observed are scanned whatever they hold, when the
+    /// heap needs at least `to_fill` lists to fill. Counts past the end of the walk.
+    fn certain(&self, to_fill: usize) -> usize;
 }
 
 /// Builds the stop for one level. The patience window is [`PATIENCE_LISTS`]
@@ -70,6 +74,14 @@ impl Aps for Patience {
         }
         self.stagnant >= self.window
     }
+
+    fn certain(&self, to_fill: usize) -> usize {
+        match self.last {
+            // The list that fills the heap opens the window.
+            None => to_fill.max(1).saturating_add(self.window),
+            Some(_) => self.window.saturating_sub(self.stagnant),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -79,6 +91,29 @@ mod tests {
 
     fn sim(bits: u32) -> Similarity {
         Similarity::new(f32::from_bits(bits))
+    }
+
+    /// The certain count is exact when every later list is quiet.
+    #[test]
+    fn certain_lists_are_those_a_quiet_walk_scans() {
+        for filling in [1, 3] {
+            for improvements in [0, 2] {
+                let mut stop = Patience::new(PATIENCE_LISTS);
+                let quiet = filling + improvements;
+                let mut promised = vec![stop.certain(filling)];
+                let mut scanned = 0;
+                loop {
+                    let kth = (scanned + 1 >= filling).then(|| sim(scanned.min(quiet) as u32));
+                    scanned += 1;
+                    if stop.observe(kth) {
+                        break;
+                    }
+                    promised.push(scanned + stop.certain(filling.saturating_sub(scanned)));
+                }
+                assert!(promised.iter().all(|&lists| lists <= scanned));
+                assert_eq!(promised.last(), Some(&scanned));
+            }
+        }
     }
 
     #[test]

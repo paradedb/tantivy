@@ -68,6 +68,15 @@ pub trait FileHandle: 'static + Send + Sync + HasLen + fmt::Debug {
         None
     }
 
+    /// Asks the backend to start reading `range`, which a later `read_bytes` is expected to cover,
+    /// and returns without waiting. Returns whether the backend started any I/O: `false` means the
+    /// bytes are already at hand, or that the backend takes no hints, which is the default.
+    ///
+    /// A hint never fails and never changes what a read returns.
+    fn prefetch(&self, _range: Range<usize>) -> bool {
+        false
+    }
+
     /// Logical byte capacity of one independently pinnable storage block.
     ///
     /// Backends with page-granular caches expose their payload size so range
@@ -332,6 +341,19 @@ impl FileSlice {
         Some(&all[self.range.clone()])
     }
 
+    /// Hints that `range` of this slice is read soon; see [`FileHandle::prefetch`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `range` exceeds the slice.
+    pub fn prefetch(&self, range: Range<usize>) -> bool {
+        if range.is_empty() {
+            return false;
+        }
+        self.data
+            .prefetch(combine_ranges(self.range.clone(), range))
+    }
+
     /// Storage-block ordinal containing `offset`, accounting for this
     /// slice's absolute position in the underlying file handle.
     pub fn storage_block_ord(&self, offset: usize) -> Option<usize> {
@@ -457,6 +479,10 @@ impl FileHandle for FileSlice {
     fn as_slice(&self) -> Option<&[u8]> {
         self.as_slice()
     }
+
+    fn prefetch(&self, range: Range<usize>) -> bool {
+        FileSlice::prefetch(self, range)
+    }
 }
 
 impl HasLen for FileSlice {
@@ -503,8 +529,8 @@ impl DeferredFileSlice {
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Bound;
-    use std::sync::Arc;
+    use std::ops::{Bound, Range};
+    use std::sync::{Arc, Mutex};
     use std::{fmt, io};
 
     use super::{FileHandle, FileSlice};
@@ -648,6 +674,42 @@ mod tests {
         fn storage_block_len(&self) -> Option<usize> {
             Some(4)
         }
+    }
+
+    /// Logs the ranges it is asked to prefetch, and starts I/O for those past byte 4.
+    #[derive(Debug, Default)]
+    struct HintedHandle(Mutex<Vec<Range<usize>>>);
+
+    impl HasLen for HintedHandle {
+        fn len(&self) -> usize {
+            12
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FileHandle for HintedHandle {
+        fn read_bytes(&self, _: Range<usize>) -> io::Result<OwnedBytes> {
+            panic!("a hint reads nothing");
+        }
+
+        fn prefetch(&self, range: Range<usize>) -> bool {
+            let started = range.end > 4;
+            self.0.lock().unwrap().push(range);
+            started
+        }
+    }
+
+    #[test]
+    fn prefetch_reaches_the_handle_at_file_offsets() {
+        let handle = Arc::new(HintedHandle::default());
+        let slice = FileSlice::new(handle.clone()).slice(1..11).slice_from(1);
+        let nested = FileSlice::new(Arc::new(slice.clone())).slice(1..8);
+        assert!(!slice.prefetch(0..2));
+        assert!(slice.prefetch(0..3));
+        assert!(!slice.prefetch(5..5));
+        assert!(nested.prefetch(2..4));
+        assert_eq!(*handle.0.lock().unwrap(), [2..4, 2..5, 5..7]);
+        assert!(!FileSlice::from(b"abc".to_vec()).prefetch(0..3));
     }
 
     #[test]

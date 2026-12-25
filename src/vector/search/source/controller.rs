@@ -135,6 +135,8 @@ pub(crate) struct WorkMeter {
     budget: WorkBudget,
     charged: WorkUnits,
     last_active_work: WorkUnits,
+    /// Whether the last cluster left the adaptive estimate quiet.
+    quiet: bool,
     shared: Option<Arc<dyn SharedVectorWork>>,
 }
 
@@ -144,6 +146,7 @@ impl WorkMeter {
             budget,
             charged: WorkUnits::ZERO,
             last_active_work: WorkUnits::ZERO,
+            quiet: false,
             shared,
         }
     }
@@ -167,23 +170,56 @@ impl WorkMeter {
 
     /// Whether the charges have reached the budget.
     pub(crate) fn exhausted(&self) -> bool {
+        self.spent() >= self.budget.total.get()
+    }
+
+    /// Whether the charges will have reached the budget once `clusters` more are open and `rows`
+    /// more are scored.
+    pub(crate) fn exhausted_after(&self, clusters: usize, rows: usize) -> bool {
+        let work = self.budget.per_cluster * clusters as f64 + self.budget.per_row * rows as f64;
+        self.spent() + work.get() >= self.budget.total.get()
+    }
+
+    /// The work charged against the budget, by every participant where it is shared.
+    fn spent(&self) -> f64 {
         self.shared
             .as_ref()
             .map_or(self.charged.get(), |shared| shared.charged())
-            >= self.budget.total.get()
     }
 
-    /// Ramps patience from 0% at 500 work units to 5% at 2,000.
+    /// Whether an adaptive scan stops after a cluster that left its estimate `quiet` or not.
     pub(crate) fn adaptive_stop(&mut self, quiet: bool) -> bool {
+        self.quiet = quiet;
         if !quiet {
             self.last_active_work = self.charged;
             return false;
         }
+        self.quiet_work() >= self.patience()
+    }
+
+    /// The work charged since the adaptive estimate was last active.
+    fn quiet_work(&self) -> f64 {
+        self.charged.get() - self.last_active_work.get()
+    }
+
+    /// The quiet work that stops an adaptive scan. Ramps from 0% of the budget at 500 work units
+    /// to 5% at 2,000.
+    fn patience(&self) -> f64 {
         let budget = self.budget.total.get();
         let ramp = (budget - ADAPTIVE_PATIENCE_START_WORK)
             / (ADAPTIVE_PATIENCE_END_WORK - ADAPTIVE_PATIENCE_START_WORK);
-        let fraction = ADAPTIVE_PATIENCE_MAX_FRACTION * ramp.clamp(0.0, 1.0);
-        self.charged.get() - self.last_active_work.get() >= fraction * budget
+        ADAPTIVE_PATIENCE_MAX_FRACTION * ramp.clamp(0.0, 1.0) * budget
+    }
+
+    /// How many clusters may open after the next one before the probe loop stops, for clusters of
+    /// average work: up to the budget and, while the adaptive estimate is quiet, up to the end of
+    /// its patience. Clusters whose rows are mostly filtered out charge less, so more may open.
+    pub(crate) fn clusters_after_next(&self) -> usize {
+        let mut left = self.budget.total.get() - self.spent();
+        if self.quiet {
+            left = left.min(self.patience() - self.quiet_work());
+        }
+        (left.ceil() as usize).saturating_sub(1)
     }
 
     /// The work charged so far.
@@ -287,6 +323,49 @@ mod shared_work_tests {
         meter.open();
         meter.rows(1);
         assert!(!meter.adaptive_stop(true));
+    }
+
+    #[test]
+    fn clusters_after_next_end_at_the_budget_and_at_the_patience() {
+        let mut meter = WorkMeter::new(
+            WorkBudget {
+                total: WorkUnits::new(2000.0),
+                per_cluster: WorkUnits::new(0.5),
+                per_row: WorkUnits::new(0.5),
+            },
+            None,
+        );
+        let mut open = |quiet: Option<bool>| {
+            meter.open();
+            meter.rows(1);
+            let stopped = quiet.is_some_and(|quiet| meter.adaptive_stop(quiet));
+            (stopped, meter.clusters_after_next())
+        };
+        assert_eq!(open(None), (false, 1998));
+        assert_eq!(open(Some(false)), (false, 1997));
+        // Quiet: 100 units of patience, of which this cluster spent one.
+        assert_eq!(open(Some(true)), (false, 98));
+        for left in (0..98).rev() {
+            assert_eq!(open(Some(true)), (false, left));
+        }
+        assert_eq!(open(Some(true)), (true, 0));
+        // Activity restores the budget's bound.
+        assert_eq!(open(Some(false)), (false, 2000 - 103 - 1));
+
+        let shared: Arc<dyn SharedVectorWork> = Arc::new(AtomicVectorWork::default());
+        let budget = WorkBudget {
+            total: WorkUnits::new(10.0),
+            per_cluster: WorkUnits::new(1.0),
+            per_row: WorkUnits::ZERO,
+        };
+        let mut other = WorkMeter::new(budget, Some(Arc::clone(&shared)));
+        let meter = WorkMeter::new(budget, Some(shared));
+        for left in (0..9).rev() {
+            other.open();
+            assert_eq!(meter.clusters_after_next(), left);
+        }
+        other.open();
+        assert_eq!(meter.clusters_after_next(), 0);
     }
 
     #[test]

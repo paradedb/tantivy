@@ -1,10 +1,12 @@
 //! The router cluster source: clusters in the router's order, admitted under the work budget,
 //! and the filter.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use common::BitSet;
 
+use crate::vector::distance::Similarity;
 use crate::vector::filter::{DocFilter, GatedRows, RowGate};
 use crate::vector::router::candidate::Candidate;
 use crate::vector::router::{RouterIter, RouterMetrics};
@@ -13,6 +15,7 @@ use crate::vector::search::source::controller::{
     ProbeController, ProbeOutcome, SharedVectorWork, WorkBudget, WorkMeter,
 };
 use crate::vector::storage::centroids::ClusterIndex;
+use crate::vector::storage::look_ahead::LookAhead;
 use crate::vector::storage::reader::VectorIndexReader;
 use crate::vector::telemetry::enter_vector_stage;
 use crate::vector::VectorStage;
@@ -47,6 +50,44 @@ pub(crate) struct RouterReport {
     pub(crate) probe: ProbeOutcome,
 }
 
+/// A cluster's rows after the gate.
+#[derive(Default)]
+struct GatedCluster {
+    cluster: usize,
+    /// The router's score of the cluster's centroid.
+    centroid: Option<Similarity>,
+    /// Rows of the cluster, kept or not.
+    rows: usize,
+    gated: GatedRows,
+    /// Offsets of the kept rows; empty with every row kept.
+    offsets: Vec<u32>,
+    /// Doc ids of the kept rows, read when the gate or the scan needs them.
+    docs: Vec<DocId>,
+}
+
+impl GatedCluster {
+    /// Number of rows kept.
+    fn kept(&self) -> usize {
+        if self.gated.all {
+            self.rows
+        } else {
+            self.offsets.len()
+        }
+    }
+
+    /// The kept rows as the scan takes them. With every row kept they carry doc ids only when
+    /// the scan takes every cluster's, `hands_docs`.
+    fn rows(&self, hands_docs: bool) -> ClusterRows<'_> {
+        ClusterRows {
+            cluster: self.cluster,
+            rows: 0..self.rows,
+            offsets: (!self.gated.all).then_some(&self.offsets[..]),
+            docs: (!self.gated.all || hands_docs).then_some(&self.docs[..]),
+            centroid: self.centroid,
+        }
+    }
+}
+
 /// Clusters in the router's order, admitted under the work budget and the filter.
 pub(crate) struct RouterClusters<'a> {
     index: &'a ClusterIndex,
@@ -60,12 +101,38 @@ pub(crate) struct RouterClusters<'a> {
     /// document may sit in two clusters, to score each document once, and under a keyed search,
     /// to read its rows' keys.
     hands_docs: bool,
-    /// Doc IDs for the current cluster, read when the gate or the scan needs them.
-    docs: Vec<DocId>,
-    offsets: Vec<u32>,
-    selected_docs: Vec<DocId>,
+    current: GatedCluster,
+    /// Clusters gated before their turn, in the order the walk opens them.
+    held: VecDeque<GatedCluster>,
+    /// Buffers of clusters the walk is past.
+    spare: Vec<GatedCluster>,
     counters: RouterCounters,
     visited: BitSet,
+    /// Clusters pulled from `ranked`.
+    pulled: usize,
+    ahead: LookAhead,
+    /// One past the last cluster of `ranked` hinted.
+    hinted: usize,
+    /// One past the last cluster of `ranked` gated before its turn.
+    gated: usize,
+    /// Whether the scan shortlists clusters from layer 0's band.
+    reads_layer0: bool,
+}
+
+/// What the scan reads of every cluster it opens, whatever the cluster holds.
+#[derive(Clone, Copy)]
+pub(crate) struct OpenReads<'a> {
+    reader: &'a VectorIndexReader,
+    doc_ids: bool,
+    layer0: bool,
+}
+
+impl OpenReads<'_> {
+    /// Hints these reads of `cluster`; returns whether storage started any I/O.
+    pub(crate) fn prefetch(&self, cluster: usize) -> bool {
+        self.reader
+            .prefetch_cluster(cluster, self.doc_ids, self.layer0)
+    }
 }
 
 impl<'a> RouterClusters<'a> {
@@ -87,12 +154,29 @@ impl<'a> RouterClusters<'a> {
             gate: RowGate::new(filter, segment.alive_bitset()),
             rejected_docs: &[],
             hands_docs: reader.replicated(),
-            docs: Vec::new(),
-            offsets: Vec::new(),
-            selected_docs: Vec::new(),
+            current: GatedCluster::default(),
+            held: VecDeque::new(),
+            spare: Vec::new(),
             counters: RouterCounters::default(),
             visited: BitSet::with_max_value(index.num_clusters() as u32),
+            pulled: 0,
+            ahead: LookAhead::new(0),
+            hinted: 0,
+            gated: 0,
+            reads_layer0: false,
         }
+    }
+
+    /// Hints the clusters `ahead` of the one the walk opens.
+    pub(crate) fn with_look_ahead(mut self, ahead: LookAhead) -> Self {
+        self.ahead = ahead;
+        self
+    }
+
+    /// Tells the hints whether the scan shortlists clusters from layer 0's band.
+    pub(crate) fn with_layer0_reads(mut self, layer0: bool) -> Self {
+        self.reads_layer0 = layer0;
+        self
     }
 
     pub(crate) fn with_rejected_docs(mut self, docs: &'a [DocId]) -> Self {
@@ -108,6 +192,10 @@ impl<'a> RouterClusters<'a> {
 
     pub(crate) fn replace_ranking(&mut self, ranked: RouterIter) {
         self.ranked = ranked;
+        self.pulled = 0;
+        self.hinted = 0;
+        self.gated = 0;
+        self.spare.extend(self.held.drain(..));
     }
 
     pub(crate) fn exhausted(&self) -> bool {
@@ -142,73 +230,116 @@ impl<'a> RouterClusters<'a> {
         &mut self,
         candidate: Candidate,
     ) -> crate::Result<Option<ClusterRows<'_>>> {
-        let Candidate { sim, node } = candidate;
-        let cluster = node as usize;
         self.meter.open();
-        let rows = 0..self.open_cluster(cluster)?;
-        if rows.is_empty() {
+        self.open_cluster(candidate)?;
+        if self.current.kept() == 0 {
             self.skip_empty();
             return Ok(None);
         }
-        let gated = self.gate_cluster(rows.len());
-        if !gated.all && self.offsets.is_empty() {
-            self.skip_empty();
-            return Ok(None);
-        }
-        let (offsets, docs) = self.selection(gated);
-        Ok(Some(ClusterRows {
-            cluster,
-            rows,
-            offsets,
-            docs,
-            centroid: Some(sim),
-        }))
+        Ok(Some(self.current.rows(self.hands_docs)))
     }
 
-    /// The gated selection as the scan takes it: offsets and doc ids of the kept rows, or, with
-    /// every row kept, no offsets and the whole DocIds column when the scan takes every cluster's.
-    fn selection(&mut self, gated: GatedRows) -> (Option<&[u32]>, Option<&[DocId]>) {
-        if gated.all {
-            return (None, self.hands_docs.then_some(&self.docs[..]));
-        }
-        self.selected_docs.clear();
-        self.selected_docs.extend(
-            self.offsets
-                .iter()
-                .map(|&offset| self.docs[offset as usize]),
-        );
-        (Some(&self.offsets[..]), Some(&self.selected_docs[..]))
+    /// Reads and gates `candidate`, which a later [`Self::probe_global`] opens, and returns its
+    /// rows when any is kept. Candidates are gated in the order they are opened.
+    pub(crate) fn gate_ahead(&mut self, candidate: Candidate) -> Option<ClusterRows<'_>> {
+        let mut next = self.spare.pop().unwrap_or_default();
+        // An error here is met again, and reported, when the cluster is opened.
+        self.gate_cluster(candidate, &mut next).ok()?;
+        self.held.push_back(next);
+        let next = self.held.back()?;
+        (next.kept() > 0).then(|| next.rows(self.hands_docs))
     }
 
-    /// The row count of `cluster`, with its DocIds column in `docs` when the gate or the scan
-    /// needs it: the count then comes from the block lookup that reads the column.
-    fn open_cluster(&mut self, cluster: usize) -> crate::Result<usize> {
-        // DocIds alone, then the gate, before any payload read; a replicated segment reads them for
-        // every cluster so the scan can drop a document's second copy.
-        if self.needs_doc_ids() {
-            self.reader.read_doc_ids(cluster, &mut self.docs)?;
-            Ok(self.docs.len())
+    /// Makes the cluster of `candidate` the current one and counts what the gate pruned. Its rows
+    /// are taken from `held` when they were gated before its turn.
+    fn open_cluster(&mut self, candidate: Candidate) -> crate::Result<()> {
+        let cluster = candidate.node as usize;
+        if let Some(place) = self.held.iter().position(|held| held.cluster == cluster) {
+            // Clusters before it were gated for a turn that never came.
+            self.spare.extend(self.held.drain(..place));
+            if let Some(next) = self.held.pop_front() {
+                self.spare.push(std::mem::replace(&mut self.current, next));
+            }
         } else {
-            self.index.cluster_num_rows(cluster)
+            let mut current = std::mem::take(&mut self.current);
+            self.gate_cluster(candidate, &mut current)?;
+            self.current = current;
         }
+        self.counters.vectors_visited += self.current.rows;
+        self.counters.pruned_filter += self.current.gated.pruned_filter;
+        self.counters.pruned_dead += self.current.gated.pruned_dead;
+        Ok(())
+    }
+
+    /// Reads a cluster's DocIds column when the gate or the scan needs it, before any payload read,
+    /// and gates the rows into `into`. A replicated segment reads it for every cluster so the scan
+    /// can drop a document's second copy.
+    fn gate_cluster(&self, candidate: Candidate, into: &mut GatedCluster) -> crate::Result<()> {
+        let cluster = candidate.node as usize;
+        into.cluster = cluster;
+        into.centroid = Some(candidate.sim);
+        into.docs.clear();
+        into.rows = if self.needs_doc_ids() {
+            // The block lookup that reads the column gives the row count.
+            self.reader.read_doc_ids(cluster, &mut into.docs)?;
+            into.docs.len()
+        } else {
+            self.index.cluster_num_rows(cluster)?
+        };
+        let _routing = enter_vector_stage(VectorStage::Routing);
+        into.gated = self
+            .gate
+            .select(&into.docs, &mut into.offsets, self.rejected_docs);
+        if !into.gated.all {
+            for (kept, &offset) in into.offsets.iter().enumerate() {
+                into.docs[kept] = into.docs[offset as usize];
+            }
+            into.docs.truncate(into.offsets.len());
+        }
+        Ok(())
     }
 
     fn needs_doc_ids(&self) -> bool {
-        !self.gate.is_open() || self.hands_docs || !self.rejected_docs.is_empty()
+        self.checks_rows() || self.hands_docs
     }
 
-    /// Selects the opened cluster's `rows` into `offsets` and counts what the gate pruned.
-    fn gate_cluster(&mut self, rows: usize) -> GatedRows {
-        debug_assert!(!self.needs_doc_ids() || self.docs.len() == rows);
-        let gated = {
-            let _routing = enter_vector_stage(VectorStage::Routing);
-            self.gate
-                .select(&self.docs, &mut self.offsets, self.rejected_docs)
-        };
-        self.counters.vectors_visited += rows;
-        self.counters.pruned_filter += gated.pruned_filter;
-        self.counters.pruned_dead += gated.pruned_dead;
-        gated
+    /// Whether a row may be dropped by its doc id, before its payload is read.
+    pub(crate) fn checks_rows(&self) -> bool {
+        !self.gate.is_open() || !self.rejected_docs.is_empty()
+    }
+
+    /// The reads every opened cluster gets. Rows checked by doc id leave only the DocIds: which
+    /// payload is read depends on the check.
+    pub(crate) fn open_reads(&self) -> OpenReads<'a> {
+        OpenReads {
+            reader: self.reader,
+            doc_ids: self.needs_doc_ids(),
+            layer0: self.reads_layer0 && !self.checks_rows(),
+        }
+    }
+
+    /// Hints the opening reads of `cluster`, at `position` in the ranking, and of the clusters
+    /// ranked after it. The cluster is the one just pulled or one to come.
+    fn look_ahead(&mut self, position: usize, cluster: usize) {
+        if !self.ahead.enabled() {
+            return;
+        }
+        let reads = self.open_reads();
+        let (first, upcoming) = (self.pulled, self.ranked.upcoming());
+        let limit = self.meter.clusters_after_next();
+        self.ahead.advance(
+            &mut self.hinted,
+            position,
+            first + upcoming.len(),
+            limit.saturating_sub(position.saturating_sub(first)),
+            |item| {
+                reads.prefetch(if item == position {
+                    cluster
+                } else {
+                    upcoming[item - first].node.into()
+                })
+            },
+        );
     }
 
     /// Counts an opened cluster that contributes no rows.
@@ -238,38 +369,57 @@ impl ClusterSource for RouterClusters<'_> {
                 let _routing = enter_vector_stage(VectorStage::Routing);
                 self.ranked.next()
             };
-            let Some(Candidate { sim, node }) = next else {
+            let Some(candidate) = next else {
                 return Ok(None);
             };
-            if !self.visited.insert(node) {
+            self.pulled += 1;
+            if !self.visited.insert(candidate.node) {
                 continue;
             }
             if !self.controller.admit(&self.meter) {
                 return Ok(None);
             }
-            let cluster = node as usize;
+            self.look_ahead(self.pulled - 1, candidate.node as usize);
 
             self.meter.open();
-            let rows = 0..self.open_cluster(cluster)?;
-            if rows.is_empty() {
+            self.open_cluster(candidate)?;
+            if self.current.kept() == 0 {
                 self.skip_empty();
                 continue;
             }
-
-            let gated = self.gate_cluster(rows.len());
-            if !gated.all && self.offsets.is_empty() {
-                self.skip_empty();
-                continue;
-            }
-            let (offsets, docs) = self.selection(gated);
-            return Ok(Some(ClusterRows {
-                cluster,
-                rows,
-                offsets,
-                docs,
-                centroid: Some(sim),
-            }));
+            return Ok(Some(self.current.rows(self.hands_docs)));
         }
+    }
+
+    /// Only rows that are checked are gated ahead: the payload of the others is hinted with the
+    /// DocIds.
+    fn peek(&mut self, ahead: usize) -> Option<ClusterRows<'_>> {
+        if !self.checks_rows() {
+            return None;
+        }
+        let mut kept = self.held.iter().filter(|held| held.kept() > 0).count();
+        let mut rows = self.held.iter().map(GatedCluster::kept).sum();
+        while kept <= ahead {
+            if self.meter.exhausted_after(self.held.len(), rows) {
+                return None;
+            }
+            let position = self.gated.max(self.pulled);
+            let place = position - self.pulled;
+            let Candidate { sim, node } = *self.ranked.upcoming().get(place)?;
+            let candidate = Candidate { sim, node: node.0 };
+            self.gated = position + 1;
+            if !self.visited.contains(candidate.node) {
+                self.look_ahead(position, candidate.node as usize);
+                let gated = self.gate_ahead(candidate).map_or(0, |rows| rows.len());
+                rows += gated;
+                kept += usize::from(gated > 0);
+            }
+        }
+        self.held
+            .iter()
+            .filter(|held| held.kept() > 0)
+            .nth(ahead)
+            .map(|held| held.rows(self.hands_docs))
     }
 
     fn admitted(&mut self, rows: usize) -> crate::Result<()> {

@@ -1,14 +1,17 @@
 use std::collections::BinaryHeap;
+use std::ops::Range;
 
 use super::levels::{ClusterId, StackedIvf, StackedSearchStats};
 use crate::vector::router::arena::VectorArena;
 use crate::vector::router::candidate::Candidate;
-use crate::vector::router::scoring::{score_initial, RouterQueries};
+use crate::vector::router::scoring::{prefetch_initial, score_initial, RouterQueries};
 use crate::vector::router::search::{
-    lists_to_open, rerank_exact, OutputPrecision, ScoreBuffer, SearchPolicy, TopCandidates,
+    contiguous_runs, lists_to_open, rerank_exact, OutputPrecision, ScoreBuffer, SearchPolicy,
+    TopCandidates,
 };
 use crate::vector::router::source::VectorSource;
 use crate::vector::search::prepared::VectorQuery;
+use crate::vector::storage::look_ahead::LookAhead;
 use crate::vector::telemetry::{enter_vector_stage, measure, StageTotals};
 use crate::vector::{VectorElement, VectorStage};
 
@@ -26,21 +29,32 @@ pub(crate) enum StackedRouting<'a, S> {
 
 /// A level's lists in descending `Candidate` order, produced as the walk takes them.
 ///
-/// The sequence equals a stable descending sort of the same candidates; lists after an early stop
-/// are never ordered.
-struct ListOrder(BinaryHeap<Candidate<(usize, u32)>>);
+/// The sequence equals a stable descending sort of the same candidates; lists after an early stop,
+/// beyond those already looked at, are never ordered.
+struct ListOrder {
+    ordered: Vec<Candidate<(usize, u32)>>,
+    rest: BinaryHeap<Candidate<(usize, u32)>>,
+}
 
 impl ListOrder {
     fn new(lists: Vec<Candidate<(usize, u32)>>) -> Self {
-        Self(BinaryHeap::from(lists))
+        Self {
+            ordered: Vec::new(),
+            rest: BinaryHeap::from(lists),
+        }
     }
-}
 
-impl Iterator for ListOrder {
-    type Item = Candidate<(usize, u32)>;
+    fn len(&self) -> usize {
+        self.ordered.len() + self.rest.len()
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.pop()
+    /// The list at `position`, ordering the lists up to it.
+    fn at(&mut self, position: usize) -> Candidate<(usize, u32)> {
+        while self.ordered.len() <= position {
+            let list = self.rest.pop().expect("a position within the order");
+            self.ordered.push(list);
+        }
+        self.ordered[position]
     }
 }
 
@@ -138,6 +152,35 @@ impl<S: VectorSource> RoutingLayer<'_, S> {
         }
     }
 
+    /// Hints the rows [`Self::score_centroids`] reads.
+    fn prefetch_centroids(&self, dim: usize) -> bool {
+        self.centroids()
+            .is_some_and(|centroids| prefetch_initial(centroids, dim, 0..self.sizes().0))
+    }
+
+    fn member_rows(&self, list: u32) -> Range<usize> {
+        match self {
+            Self::Stored(index) => {
+                let (start, end) = index.offsets[list as usize];
+                start as usize..end as usize
+            }
+            Self::Partition { child, .. } => 0..child.nlist(),
+        }
+    }
+
+    /// The members of its largest list.
+    fn largest_list(&self) -> usize {
+        match self {
+            Self::Stored(index) => index
+                .offsets
+                .iter()
+                .map(|&(start, end)| (end - start) as usize)
+                .max()
+                .unwrap_or(0),
+            Self::Partition { child, .. } => child.nlist(),
+        }
+    }
+
     fn score_members<T: VectorElement>(
         &self,
         list: u32,
@@ -145,14 +188,12 @@ impl<S: VectorSource> RoutingLayer<'_, S> {
         queries: &mut RouterQueries,
         out: &mut ScoreBuffer<ClusterId>,
     ) -> bool {
-        let rows = match self {
-            Self::Stored(index) => {
-                let (start, end) = index.offsets[list as usize];
-                start as usize..end as usize
-            }
-            Self::Partition { child, .. } => 0..child.nlist(),
-        };
-        score_initial(self.members(), query, queries, rows, out)
+        score_initial(self.members(), query, queries, self.member_rows(list), out)
+    }
+
+    /// Hints the rows [`Self::score_members`] reads.
+    fn prefetch_members(&self, list: u32, dim: usize) -> bool {
+        prefetch_initial(self.members(), dim, self.member_rows(list))
     }
 
     fn child_level(&self, level: usize) -> Option<usize> {
@@ -221,6 +262,7 @@ impl<'a, S: VectorSource> StackedRouting<'a, S> {
 
     /// Refines only retained identities, grouped by segment and contiguous row runs.
     /// Banks without raw rows keep their estimates until the final routing level.
+    #[allow(clippy::too_many_arguments)]
     fn refine<T: VectorElement>(
         &mut self,
         query: &VectorQuery<T>,
@@ -229,48 +271,64 @@ impl<'a, S: VectorSource> StackedRouting<'a, S> {
         sources: &[Option<&S>],
         stats: &mut [StackedSearchStats],
         leaf: bool,
+        ahead: &mut LookAhead,
     ) -> TopCandidates<(usize, u32)> {
         let mut selected = retained.into_unordered();
         selected.sort_unstable_by_key(|c| c.node);
         let mut best = TopCandidates::new(k);
-        let mut start = 0;
-        while start < selected.len() {
-            let segment = selected[start].node.0;
-            let end = start + selected[start..].partition_point(|c| c.node.0 == segment);
-            let source = sources[segment];
-            if let Some(raw) = source
+        // Every run is read, so the hints cross from one segment's runs into the next one's.
+        let mut runs = Vec::new();
+        let mut segments = Vec::new();
+        for group in selected.chunk_by(|a, b| a.node.0 == b.node.0) {
+            let segment = group[0].node.0;
+            let raw = sources[segment]
                 .filter(|source| source.compressed().is_some())
-                .and_then(VectorSource::raw)
-            {
-                let rows: Vec<_> = selected[start..end]
-                    .iter()
-                    .map(|c| Candidate {
-                        sim: c.sim,
-                        node: ClusterId(c.node.1),
-                    })
-                    .collect();
-                let exact = self.measure(segment, || rerank_exact(raw, query, &rows, rows.len()));
-                stats[segment].members_scored += rows.len();
-                if leaf {
-                    stats[segment].leaf_exact_scored += rows.len();
-                }
-                for candidate in exact {
-                    best.offer(Candidate {
-                        sim: candidate.sim,
-                        node: (segment, candidate.node.0),
-                    });
-                }
+                .and_then(VectorSource::raw);
+            if let Some(raw) = raw {
+                let first = runs.len();
+                runs.extend(contiguous_runs(group.iter().map(|c| c.node.1)));
+                segments.push((segment, raw, first..runs.len()));
             } else {
-                for &candidate in &selected[start..end] {
+                for &candidate in group {
                     best.offer(candidate);
                 }
             }
-            start = end;
+        }
+        let dim = query.widened().len();
+        let mut hinted = 0;
+        for (segment, raw, own) in &segments {
+            let exact = self.measure(*segment, || {
+                rerank_exact(*raw, query, &runs[own.clone()], |at| {
+                    ahead.advance(
+                        &mut hinted,
+                        own.start + at,
+                        runs.len(),
+                        usize::MAX,
+                        |next| {
+                            let owner = segments.partition_point(|(_, _, own)| own.end <= next);
+                            segments[owner].1.prefetch_rows(dim, runs[next].clone())
+                        },
+                    )
+                })
+            });
+            stats[*segment].members_scored += exact.len();
+            if leaf {
+                stats[*segment].leaf_exact_scored += exact.len();
+            }
+            for candidate in exact {
+                best.offer(Candidate {
+                    sim: candidate.sim,
+                    node: (*segment, candidate.node.0),
+                });
+            }
         }
         best
     }
 
     /// Descends shared layers, retaining one population across segments before refinement.
+    ///
+    /// `ahead` hints what each step reads next: the roots, a level's ranked lists as far as the
+    /// early stop is certain to let them be scanned, and the rows of a refinement.
     pub(crate) fn search<T: VectorElement>(
         mut self,
         query: &VectorQuery<T>,
@@ -278,7 +336,9 @@ impl<'a, S: VectorSource> StackedRouting<'a, S> {
         policy: SearchPolicy,
         precision: OutputPrecision,
         mut output: impl RoutingOutput,
+        mut ahead: LookAhead,
     ) -> StackedRanking {
+        let dim = query.widened().len();
         let levels = self.levels();
         let mut stats = vec![StackedSearchStats::default(); levels.len()];
         if k == 0 {
@@ -374,12 +434,17 @@ impl<'a, S: VectorSource> StackedRouting<'a, S> {
                         .flatten()
                 })
                 .collect();
-            for (segment, layer) in roots
+            let rooted: Vec<_> = roots
                 .iter()
                 .enumerate()
                 .filter_map(|(i, layer)| layer.map(|l| (i, l)))
-            {
+                .collect();
+            let mut hinted = 0;
+            for (at, &(segment, layer)) in rooted.iter().enumerate() {
                 let approximate = self.measure(segment, || {
+                    ahead.advance(&mut hinted, at, rooted.len(), usize::MAX, |next| {
+                        rooted[next].1.prefetch_centroids(dim)
+                    });
                     layer.score_centroids(query, &mut queries, &mut buffer)
                 });
                 let count = buffer.candidates.len();
@@ -418,11 +483,12 @@ impl<'a, S: VectorSource> StackedRouting<'a, S> {
                     &centroid_sources,
                     &mut stats,
                     false,
+                    &mut ahead,
                 )
             } else {
                 retained
             };
-            let lists = ListOrder::new(ranked.into_unordered());
+            let mut lists = ListOrder::new(ranked.into_unordered());
             let requested = if partition_level == Some(level) {
                 partition_beam
             } else if level == 0 {
@@ -453,11 +519,28 @@ impl<'a, S: VectorSource> StackedRouting<'a, S> {
             let capacity = padded_capacity(requested, members, refine, policy.rerank_factor);
             let mut probe = super::aps::open();
             let mut best = TopCandidates::new(capacity);
-            for candidate in lists {
-                let (segment, list) = candidate.node;
-                let layer = levels[segment][level].as_ref().unwrap();
+            let layer_of = |segment: usize| levels[segment][level].as_ref().unwrap();
+            let largest_list = levels
+                .iter()
+                .filter_map(|stack| stack.get(level).and_then(Option::as_ref))
+                .map(RoutingLayer::largest_list)
+                .max()
+                .unwrap_or(0)
+                .max(1);
+            let mut hinted = 0;
+            for at in 0..lists.len() {
+                let (segment, list) = lists.at(at).node;
+                let certain = if policy.aps {
+                    probe.certain((capacity - best.len()).div_ceil(largest_list))
+                } else {
+                    usize::MAX
+                };
                 let approximate = self.measure(segment, || {
-                    layer.score_members(list, query, &mut queries, &mut buffer)
+                    ahead.advance(&mut hinted, at, lists.len(), certain - 1, |next| {
+                        let (segment, list) = lists.at(next).node;
+                        layer_of(segment).prefetch_members(list, dim)
+                    });
+                    layer_of(segment).score_members(list, query, &mut queries, &mut buffer)
                 });
                 let scanned = buffer.candidates.len();
                 stats[segment].lists_scanned += 1;
@@ -488,7 +571,15 @@ impl<'a, S: VectorSource> StackedRouting<'a, S> {
                 }
             }
             if refine {
-                best = self.refine(query, best, requested, &sources, &mut stats, level == 0);
+                best = self.refine(
+                    query,
+                    best,
+                    requested,
+                    &sources,
+                    &mut stats,
+                    level == 0,
+                    &mut ahead,
+                );
             }
             if level == 0 {
                 return StackedRanking {
@@ -543,6 +634,12 @@ mod tests {
             .collect()
     }
 
+    fn walked(mut order: ListOrder) -> Vec<Candidate<(usize, u32)>> {
+        (0..order.len())
+            .map(|position| order.at(position))
+            .collect()
+    }
+
     proptest! {
         /// Few distinct scores and nodes force ties and repeats.
         #[test]
@@ -553,7 +650,7 @@ mod tests {
             let lists = candidates(raw);
             let mut sorted = lists.clone();
             sorted.sort_by(|a, b| b.cmp(a));
-            prop_assert_eq!(ListOrder::new(lists.clone()).collect::<Vec<_>>(), sorted);
+            prop_assert_eq!(walked(ListOrder::new(lists.clone())), sorted);
 
             let mut sorted_retained = TopCandidates::new(capacity);
             let mut popped_retained = TopCandidates::new(capacity);
@@ -562,7 +659,7 @@ mod tests {
                 popped_retained.offer(candidate);
             }
             prop_assert_eq!(
-                ListOrder::new(popped_retained.into_unordered()).collect::<Vec<_>>(),
+                walked(ListOrder::new(popped_retained.into_unordered())),
                 sorted_retained.into_sorted()
             );
         }

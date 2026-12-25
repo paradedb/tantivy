@@ -50,6 +50,11 @@ pub(crate) trait ClusterSource {
     fn work_meter(&mut self) -> &mut WorkMeter;
     /// The next cluster's rows, or `None` when the source stops.
     fn next(&mut self) -> crate::Result<Option<ClusterRows<'_>>>;
+    /// The rows of the cluster `ahead` places after the one `next` returns, for a hint of their
+    /// payload; `None` past the last cluster and from a source that hints the payload itself.
+    fn peek(&mut self, _ahead: usize) -> Option<ClusterRows<'_>> {
+        None
+    }
     /// Records that the last cluster was shortlisted with `rows` scored.
     fn admitted(&mut self, rows: usize) -> crate::Result<()>;
 }

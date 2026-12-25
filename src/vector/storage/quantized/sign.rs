@@ -136,6 +136,26 @@ impl SignVectors {
         Ok(batch)
     }
 
+    /// Hints the ranges [`Self::read`] takes for `rows`. Returns whether storage started any I/O.
+    pub(crate) fn prefetch(&self, rows: Range<usize>) -> bool {
+        let SignStorage::File {
+            codes,
+            coefficients,
+            norms_squared,
+        } = &self.storage
+        else {
+            return false;
+        };
+        let stride = self.dim.div_ceil(64) * 8;
+        let sidecar = rows.start * 4..rows.end * 4;
+        [
+            codes.prefetch(rows.start * stride..rows.end * stride),
+            coefficients.prefetch(sidecar.clone()),
+            norms_squared.prefetch(sidecar),
+        ]
+        .contains(&true)
+    }
+
     /// Columnar, fixed-stride representation. The containing format supplies
     /// dimension and rotation; all representations share canonical row numbers.
     pub(crate) fn serialize(&self, out: &mut (impl Write + ?Sized)) -> io::Result<()> {

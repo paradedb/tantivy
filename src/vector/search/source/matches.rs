@@ -102,6 +102,20 @@ impl<'a> MatchClusters<'a> {
         Ok(source)
     }
 
+    /// The located rows of the cluster at `position`.
+    fn rows(&self, position: usize) -> crate::Result<Option<ClusterRows<'_>>> {
+        let Some((cluster, positions)) = self.clusters.get(position).cloned() else {
+            return Ok(None);
+        };
+        Ok(Some(ClusterRows {
+            cluster,
+            rows: (0..self.index.cluster_num_rows(cluster)?),
+            offsets: Some(&self.offsets[positions.clone()]),
+            docs: Some(&self.docs[positions]),
+            centroid: None,
+        }))
+    }
+
     /// Ends the walk and reports what it counted and charged.
     pub(crate) fn finish(self) -> MatchReport {
         debug_assert_eq!(
@@ -122,18 +136,17 @@ impl ClusterSource for MatchClusters<'_> {
     }
 
     fn next(&mut self) -> crate::Result<Option<ClusterRows<'_>>> {
-        let Some((cluster, positions)) = self.clusters.get(self.next).cloned() else {
-            return Ok(None);
-        };
-        self.next += 1;
-        self.meter.open();
-        Ok(Some(ClusterRows {
-            cluster,
-            rows: (0..self.index.cluster_num_rows(cluster)?),
-            offsets: Some(&self.offsets[positions.clone()]),
-            docs: Some(&self.docs[positions]),
-            centroid: None,
-        }))
+        let position = self.next;
+        if position < self.clusters.len() {
+            self.next += 1;
+            self.meter.open();
+        }
+        self.rows(position)
+    }
+
+    fn peek(&mut self, ahead: usize) -> Option<ClusterRows<'_>> {
+        // A cluster whose size does not read is reported when it is served.
+        self.rows(self.next + ahead).ok().flatten()
     }
 
     fn admitted(&mut self, rows: usize) -> crate::Result<()> {
