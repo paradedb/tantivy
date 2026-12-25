@@ -4,7 +4,7 @@ use crate::fieldnorm::FieldNormReader;
 use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
 use crate::query::scorer::PruningScorer;
 use crate::query::term_query::TermScorer;
-use crate::query::{Bm25Weight, Scorer};
+use crate::query::{Bm25Pruning, Bm25Weight, Scorer};
 use crate::{DocId, DocSet, Score, TERMINATED};
 
 const WARMUP_BATCH_SIZE: usize = 64;
@@ -98,6 +98,7 @@ impl BlockWandIntersectionScorer {
         filter: Option<Box<dyn DocSet>>,
         filter_boost: Score,
     ) -> Self {
+        Bm25Pruning::record(|p| p.block_wand = true);
         assert!(scorers.len() >= 2);
 
         // Sort by cost (ascending). scorers[0] becomes the "leader" (rarest term).
