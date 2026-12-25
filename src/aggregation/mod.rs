@@ -144,6 +144,7 @@ mod segment_agg_result;
 mod value_source;
 use std::cmp::Ordering;
 use std::fmt::Display;
+use std::sync::atomic::{self, AtomicU64};
 use std::sync::Arc;
 
 #[cfg(feature = "jitexpr")]
@@ -205,6 +206,91 @@ pub type DocVisibilityFilter = Box<dyn Fn(crate::DocId) -> bool>;
 pub type DocVisibilityFilterFactory =
     Arc<dyn Fn(&crate::SegmentReader) -> Option<DocVisibilityFilter> + Send + Sync>;
 
+/// What the counts of a request have collected over all of its segments, for a caller
+/// that stops collecting once every [row count](metric::RowCountAggregation) is above its
+/// limit. See [`AggregationCollector::count_progress`].
+///
+/// A request made of row counts, and of filters that hold row counts, has one count for
+/// each of them: its documents.
+/// The collectors add to the progress every few blocks, or every few thousand documents
+/// when they are collected one by one, and at the end of a segment, so it can trail what
+/// was collected.
+pub struct CountProgress {
+    /// In the order of the aggregations' names, each followed by its sub-aggregations.
+    counts: Box<[CountTotal]>,
+}
+
+struct CountTotal {
+    collected: AtomicU64,
+    /// The limit of a row count. A filter has none.
+    up_to: Option<u64>,
+}
+
+impl CountProgress {
+    /// The progress of `request`. `None` when it has no row count, or holds anything but
+    /// row counts and the filters around them: another aggregation needs every document.
+    fn of(request: &agg_req::Aggregations) -> Option<Self> {
+        fn push(request: &agg_req::Aggregations, counts: &mut Vec<CountTotal>) -> Option<()> {
+            for (_, aggregation) in agg_data::in_name_order(request) {
+                let up_to = match &aggregation.agg {
+                    // A row count, which is a count with a limit.
+                    agg_req::AggregationVariants::RowCount(count) => Some(count.up_to.get()),
+                    // A filter around row counts: they have the limits, the filter has none.
+                    // The call below applies these rules to what it holds.
+                    agg_req::AggregationVariants::Filter(_)
+                        if !aggregation.sub_aggregation.is_empty() =>
+                    {
+                        None
+                    }
+                    // Anything else needs every document, a filter on its own included, so
+                    // this request cannot be stopped early.
+                    _ => return None,
+                };
+                counts.push(CountTotal {
+                    collected: AtomicU64::new(0),
+                    up_to,
+                });
+                push(&aggregation.sub_aggregation, counts)?;
+            }
+            Some(())
+        }
+        let mut counts = Vec::new();
+        push(request, &mut counts)?;
+        counts
+            .iter()
+            .any(|count| count.up_to.is_some())
+            .then(|| Self {
+                counts: counts.into(),
+            })
+    }
+
+    /// True once every row count is above its limit: collecting more cannot change the
+    /// result of a row count. A filter has no limit and does not hold this back: it is
+    /// there for the row counts beneath it, and a caller that stops here leaves the
+    /// filter's own document count short.
+    pub fn all_reached(&self) -> bool {
+        self.counts.iter().all(|count| {
+            count
+                .up_to
+                .is_none_or(|up_to| count.collected.load(atomic::Ordering::Relaxed) > up_to)
+        })
+    }
+
+    fn add(&self, count: usize, collected: u64) {
+        self.counts[count]
+            .collected
+            .fetch_add(collected, atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn collected(&self) -> Vec<u64> {
+        self.counts
+            .iter()
+            .map(|count| count.collected.load(atomic::Ordering::Relaxed))
+            .collect()
+    }
+}
+
 /// Context parameters for aggregation execution
 ///
 /// This struct holds shared resources needed during aggregation execution:
@@ -222,6 +308,8 @@ pub struct AggContextParams {
     pub value_sources: Arc<ValueSourceRegistry>,
     /// Optional per-segment doc visibility filter factory.
     pub doc_visibility_factory: Option<DocVisibilityFilterFactory>,
+    /// Set by the collector of a request with row counts, see [`CountProgress`].
+    pub(crate) count_progress: Option<Arc<CountProgress>>,
 }
 
 impl AggContextParams {
@@ -232,6 +320,7 @@ impl AggContextParams {
             tokenizers,
             value_sources: Arc::new(ValueSourceRegistry::default()),
             doc_visibility_factory: None,
+            count_progress: None,
         }
     }
 
@@ -244,6 +333,12 @@ impl AggContextParams {
     /// Attach a per-segment doc visibility filter factory.
     pub fn with_doc_visibility_factory(mut self, factory: DocVisibilityFilterFactory) -> Self {
         self.doc_visibility_factory = Some(factory);
+        self
+    }
+
+    /// For the collector of `request`: its segments add their counts to one progress.
+    fn tracking_counts_of(mut self, request: &agg_req::Aggregations) -> Self {
+        self.count_progress = CountProgress::of(request).map(Arc::new);
         self
     }
 }
