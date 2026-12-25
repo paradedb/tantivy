@@ -34,6 +34,8 @@ mod term_set_query;
 mod union;
 mod weight;
 
+#[cfg(all(test, feature = "plain_codec"))]
+mod mixed_codec_tests;
 #[cfg(test)]
 mod seek_danger_tests;
 #[cfg(test)]

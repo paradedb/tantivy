@@ -38,7 +38,7 @@ use super::term_set_bitset::bitset_from_postings_scorer;
 use super::term_set_gallop::TermSetGallopDocSet;
 #[cfg(feature = "plain_codec")]
 use super::term_set_plain::{
-    scan_costs_less_than_postings, ExplicitKeysPredicate, PlainColumnDocSet,
+    plain_scan_cost, scan_costs_less_than_postings, ExplicitKeysPredicate, PlainColumnDocSet,
 };
 use super::term_set_strategy::{
     max_admissible_bitset_keys, select_strategy, sorted_range_in_column, try_gallop_order,
@@ -79,6 +79,10 @@ const PREDICATE_TERM_COST_IN_VALUES: u64 = 2;
 /// `u64` column to cost less than the postings, in the `plain` tier of `term_set_queries`.
 #[cfg(feature = "plain_codec")]
 const PLAIN_SCAN_DENSITY_FACTOR: f64 = 4.0;
+
+/// The same factor for a column with fixed blocks, measured in the same tier.
+#[cfg(feature = "plain_codec")]
+const PLAIN_SCAN_DENSITY_FACTOR_FIXED: f64 = 2.0;
 
 #[derive(Clone, Debug)]
 enum ExplicitTyped {
@@ -791,8 +795,19 @@ impl TermSetWeight {
             ExactPostings::Available => Some(reader.inverted_index(self.field)?),
             ExactPostings::Unavailable => None,
         };
+        let candidate_size = candidate_hint.map(CandidateHint::upper_bound);
+        let first_block_value_num_bytes = if candidate_size.is_some() && column.has_fixed_blocks() {
+            handle.first_block_fixed_value_num_bytes()?
+        } else {
+            None
+        };
         if let Some(inverted_index) = &inverted_index {
-            if !self.prefers_plain_scan(inverted_index.terms(), &column, candidate_hint)? {
+            if !self.prefers_plain_scan(
+                inverted_index.terms(),
+                &column,
+                candidate_hint,
+                first_block_value_num_bytes,
+            )? {
                 return self
                     .dispatch_postings(reader, field_type, boost)
                     .map(UnpositionedScorer::from_positioned);
@@ -813,18 +828,15 @@ impl TermSetWeight {
         let distinct_values = inverted_index.map_or(u64::from(column.num_values()), |index| {
             index.terms().num_terms() as u64
         });
-        if candidate_hint.is_some() {
-            let docset =
-                PlainColumnDocSet::new_unpositioned(column, predicate, bounds, distinct_values);
-            Ok(UnpositionedScorer::from_unpositioned(Box::new(
-                ConstScorer::new(docset, boost),
-            )))
-        } else {
-            let docset = PlainColumnDocSet::new(column, predicate, bounds, distinct_values);
-            Ok(UnpositionedScorer::from_positioned(Box::new(
-                ConstScorer::new(docset, boost),
-            )))
-        }
+        Ok(PlainColumnDocSet::scorer(
+            column,
+            Some(predicate),
+            bounds,
+            distinct_values,
+            candidate_size,
+            first_block_value_num_bytes,
+            boost,
+        ))
     }
 
     #[cfg(feature = "plain_codec")]
@@ -833,6 +845,7 @@ impl TermSetWeight {
         terms: &TermDictionary,
         column: &PlainBytesColumn,
         candidate_hint: Option<CandidateHint>,
+        first_block_value_num_bytes: Option<usize>,
     ) -> crate::Result<bool> {
         match &self.filter {
             KeyFilter::Terms(explicit) => {
@@ -849,25 +862,32 @@ impl TermSetWeight {
                 } else {
                     cfg.bitset_max_density_unique
                 };
-                // A key costs as much as a scan of
-                // `1 / (max_density * PLAIN_SCAN_DENSITY_FACTOR)` values.
+                let density_factor = if column.has_fixed_blocks() {
+                    PLAIN_SCAN_DENSITY_FACTOR_FIXED
+                } else {
+                    PLAIN_SCAN_DENSITY_FACTOR
+                };
+                // A key costs as much as a scan of `1 / (max_density * density_factor)` values.
                 let num_keys = explicit.terms_bytes.len() as f64;
                 let scan_cost = f64::from(column.num_values());
-                Ok(scan_cost < num_keys / (max_density * PLAIN_SCAN_DENSITY_FACTOR))
+                Ok(scan_cost < num_keys / (max_density * density_factor))
             }
             KeyFilter::Predicate { .. } => {
-                let scan_cost = match candidate_hint {
-                    // Score pruning can leave far fewer probes than `upper_bound`.
-                    Some(CandidateHint::Pruned { .. }) => return Ok(true),
-                    Some(CandidateHint::Estimated(c)) => c.clamp(1, column.num_values()),
-                    None => column.num_values(),
-                };
+                // Score pruning can leave far fewer probes than `upper_bound`.
+                if let Some(CandidateHint::Pruned { .. }) = candidate_hint {
+                    return Ok(true);
+                }
+                let scan_cost = plain_scan_cost(
+                    u64::from(column.num_values()),
+                    candidate_hint.map(CandidateHint::upper_bound),
+                    first_block_value_num_bytes,
+                );
                 let (lower, upper) = self.filter.byte_bounds();
                 scan_costs_less_than_postings(
                     terms,
                     lower,
                     upper,
-                    u64::from(scan_cost),
+                    scan_cost,
                     PREDICATE_TERM_COST_IN_VALUES,
                 )
             }
