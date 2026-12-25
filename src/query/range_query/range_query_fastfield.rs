@@ -6,22 +6,44 @@ use std::net::Ipv6Addr;
 use std::ops::{Bound, RangeInclusive};
 
 use columnar::{
-    BytesColumn, Cardinality, Column, ColumnType, MonotonicallyMappableToU128,
-    MonotonicallyMappableToU64, NumericalType, StrColumn,
+    Cardinality, Column, ColumnType, MonotonicallyMappableToU128, MonotonicallyMappableToU64,
+    NumericalType, StrColumn,
 };
+#[cfg(feature = "plain_codec")]
+use columnar::{DynamicColumnHandle, StrColumnCodec};
 use common::bounds::{BoundsRange, TransformBound};
 
 use super::contiguous_doc_set::ContiguousDocSet;
 use super::fast_field_range_doc_set::RangeDocSet;
+#[cfg(feature = "plain_codec")]
+use super::range_query::InvertedIndexRangeWeight;
 use super::range_query::RangeQuery;
 use super::sorted_internals::sorted_doc_range_for_bounds;
+use crate::fastfield::FastFieldReaders;
 use crate::index::SegmentReader;
+#[cfg(feature = "plain_codec")]
+use crate::query::term_set_query::{
+    plain_scan_cost, scan_costs_less_than_postings, PlainColumnDocSet,
+};
 use crate::query::{
     AllScorer, CandidateHint, ConstScorer, EmptyScorer, EnableScoring, Explanation, Query, Scorer,
     UnpositionedScorer, Weight,
 };
+#[cfg(feature = "plain_codec")]
+use crate::schema::Field;
 use crate::schema::{FieldType, Type, ValueBytes};
+#[cfg(feature = "plain_codec")]
+use crate::tokenizer::MAX_TOKEN_LEN;
 use crate::{DocId, DocSet, Order, Result, Score, TantivyError, Term};
+
+/// In `pg_search`, the postings of a range spend about 300 times as long on a term as a scan of a
+/// fixed block of 16-byte values spends on a doc.
+#[cfg(feature = "plain_codec")]
+const RANGE_TERM_COST_IN_DOCS_FIXED: u64 = 300;
+
+/// The same ratio for strings in OnPair16 blocks, which scan slower.
+#[cfg(feature = "plain_codec")]
+const RANGE_TERM_COST_IN_DOCS: u64 = 25;
 
 #[derive(Clone, Debug)]
 /// `FastFieldRangeQuery` is the same as [RangeQuery] but only uses the fast field
@@ -72,8 +94,9 @@ impl FastFieldRangeWeight {
         &self,
         reader: &SegmentReader,
         boost: Score,
-        candidate_mode: bool,
+        candidate_hint: Option<CandidateHint>,
     ) -> crate::Result<UnpositionedScorer> {
+        let candidate_mode = candidate_hint.is_some();
         // Check if both bounds are Bound::Unbounded
         if self.bounds.is_unbounded() {
             return Ok(UnpositionedScorer::from_positioned(Box::new(
@@ -214,48 +237,36 @@ impl FastFieldRangeWeight {
                     ConstScorer::new(docset, boost),
                 )))
             }
-        } else if field_type.is_str() {
-            let Some(str_dict_column): Option<StrColumn> = reader.fast_fields().str(&field_name)?
+        } else if field_type.is_str() || field_type.is_bytes() {
+            let column_type = if field_type.is_str() {
+                ColumnType::Str
+            } else {
+                ColumnType::Bytes
+            };
+            let Some(handle) = reader
+                .fast_fields()
+                .dynamic_column_handle(&field_name, column_type)?
             else {
                 return Ok(UnpositionedScorer::from_positioned(Box::new(EmptyScorer)));
             };
-            let dict = str_dict_column.dictionary();
-
+            #[cfg(feature = "plain_codec")]
+            if handle.str_codec() == Some(StrColumnCodec::Plain) {
+                return self.search_on_plain_column(
+                    reader,
+                    term.field(),
+                    field_type,
+                    &handle,
+                    boost,
+                    candidate_hint,
+                );
+            }
+            let bytes_column = FastFieldReaders::open_dictionary_column(&handle)?;
             let bounds = self.bounds.map_bound(get_value_bytes);
-            let (lower_bound, upper_bound) =
-                dict.term_bounds_to_ord(bounds.lower_bound, bounds.upper_bound)?;
-            let fast_field_reader = reader.fast_fields();
-            let Some((column, _col_type)) =
-                fast_field_reader.u64_lenient_for_type(None, &field_name)?
-            else {
-                return Ok(UnpositionedScorer::from_positioned(Box::new(EmptyScorer)));
-            };
+            let (lower_bound, upper_bound) = bytes_column
+                .dictionary()
+                .term_bounds_to_ord(bounds.lower_bound, bounds.upper_bound)?;
             search_on_u64_ff(
-                column,
-                boost,
-                BoundsRange::new(lower_bound, upper_bound),
-                sort_order,
-                candidate_mode,
-            )
-        } else if field_type.is_bytes() {
-            let Some(bytes_column): Option<BytesColumn> =
-                reader.fast_fields().bytes(&field_name)?
-            else {
-                return Ok(UnpositionedScorer::from_positioned(Box::new(EmptyScorer)));
-            };
-            let dict = bytes_column.dictionary();
-
-            let bounds = self.bounds.map_bound(get_value_bytes);
-            let (lower_bound, upper_bound) =
-                dict.term_bounds_to_ord(bounds.lower_bound, bounds.upper_bound)?;
-            let fast_field_reader = reader.fast_fields();
-            let Some((column, _col_type)) =
-                fast_field_reader.u64_lenient_for_type(None, &field_name)?
-            else {
-                return Ok(UnpositionedScorer::from_positioned(Box::new(EmptyScorer)));
-            };
-            search_on_u64_ff(
-                column,
+                bytes_column.ords().clone(),
                 boost,
                 BoundsRange::new(lower_bound, upper_bound),
                 sort_order,
@@ -307,6 +318,76 @@ impl FastFieldRangeWeight {
             )
         }
     }
+
+    /// A plain column has no term dictionary, so a scan compares the bytes of each value. The
+    /// postings cost less when few terms are within the bounds.
+    #[cfg(feature = "plain_codec")]
+    fn search_on_plain_column(
+        &self,
+        reader: &SegmentReader,
+        field: Field,
+        field_type: &FieldType,
+        handle: &DynamicColumnHandle,
+        boost: Score,
+        candidate_hint: Option<CandidateHint>,
+    ) -> crate::Result<UnpositionedScorer> {
+        let bounds = self
+            .bounds
+            .map_bound(|term| term.serialized_value_bytes().to_vec());
+        let num_candidates = candidate_hint.map(CandidateHint::upper_bound);
+        let first_block_value_num_bytes = handle.first_block_fixed_value_num_bytes()?;
+        if postings_hold_fast_values(field_type, &bounds) {
+            let max_doc = u64::from(reader.max_doc());
+            let scan_cost = plain_scan_cost(max_doc, num_candidates, first_block_value_num_bytes);
+            let term_cost = match first_block_value_num_bytes {
+                Some(_) => RANGE_TERM_COST_IN_DOCS_FIXED,
+                None => RANGE_TERM_COST_IN_DOCS,
+            };
+            let scan_costs_less = scan_costs_less_than_postings(
+                reader.inverted_index(field)?.terms(),
+                bounds.lower_bound.as_ref().map(Vec::as_slice),
+                bounds.upper_bound.as_ref().map(Vec::as_slice),
+                scan_cost,
+                term_cost,
+            )?;
+            if !scan_costs_less {
+                let weight = InvertedIndexRangeWeight::new(
+                    field,
+                    &self.bounds.lower_bound,
+                    &self.bounds.upper_bound,
+                    None,
+                );
+                return weight
+                    .scorer(reader, boost)
+                    .map(UnpositionedScorer::from_positioned);
+            }
+        }
+        // Opening the column reads its column index, which the postings path does not need.
+        let column = FastFieldReaders::open_plain_column(handle)?;
+        let distinct_values = u64::from(column.num_values());
+        Ok(PlainColumnDocSet::scorer(
+            column,
+            None,
+            bounds,
+            distinct_values,
+            num_candidates,
+            first_block_value_num_bytes,
+            boost,
+        ))
+    }
+}
+
+/// A `Str` value longer than `MAX_TOKEN_LEN` has no term, and such a `Bytes` value has a cut term.
+/// A bound shorter than `MAX_TOKEN_LEN` compares the same with the cut term as with the value.
+#[cfg(feature = "plain_codec")]
+fn postings_hold_fast_values(field_type: &FieldType, bounds: &BoundsRange<Vec<u8>>) -> bool {
+    let is_short = |bound: &Bound<Vec<u8>>| match bound {
+        Bound::Included(bound) | Bound::Excluded(bound) => bound.len() < MAX_TOKEN_LEN,
+        Bound::Unbounded => true,
+    };
+    matches!(field_type, FieldType::Bytes(options) if options.is_indexed())
+        && is_short(&bounds.lower_bound)
+        && is_short(&bounds.upper_bound)
 }
 
 impl Weight for FastFieldRangeWeight {
@@ -318,13 +399,13 @@ impl Weight for FastFieldRangeWeight {
         &self,
         reader: &SegmentReader,
         boost: Score,
-        _candidate_hint: CandidateHint,
+        candidate_hint: CandidateHint,
     ) -> Result<UnpositionedScorer> {
-        self.scorer_impl(reader, boost, true)
+        self.scorer_impl(reader, boost, Some(candidate_hint))
     }
 
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
-        self.scorer_impl(reader, boost, false)
+        self.scorer_impl(reader, boost, None)
             .map(UnpositionedScorer::into_positioned)
     }
 
@@ -1662,51 +1743,6 @@ mod tests {
         assert_eq!(count, 2, "Expected 2 documents < [0x00,0x30]");
 
         Ok(())
-    }
-
-    #[cfg(feature = "plain_codec")]
-    #[test]
-    fn test_range_query_plain_codec_returns_error() {
-        use columnar::StrColumnCodec;
-
-        use crate::schema::{BytesOptions, STRING};
-
-        let mut schema_builder = Schema::builder();
-        let text_field =
-            schema_builder.add_text_field("text", STRING.set_fast_codec(StrColumnCodec::Plain));
-        let bytes_field = schema_builder.add_bytes_field(
-            "bytes",
-            BytesOptions::default()
-                .set_indexed()
-                .set_fast_codec(StrColumnCodec::Plain),
-        );
-        let index = Index::create_in_ram(schema_builder.build());
-        let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
-        index_writer
-            .add_document(doc!(text_field => "b", bytes_field => vec![2u8]))
-            .unwrap();
-        index_writer.commit().unwrap();
-        let searcher = index.reader().unwrap().searcher();
-
-        let text_range_query = RangeQuery::new(
-            Bound::Included(Term::from_field_text(text_field, "a")),
-            Bound::Included(Term::from_field_text(text_field, "c")),
-        );
-        let text_error = searcher.search(&text_range_query, &Count).unwrap_err();
-        assert!(
-            text_error.to_string().contains("plain codec"),
-            "{text_error}"
-        );
-
-        let bytes_range_query = RangeQuery::new(
-            Bound::Included(Term::from_field_bytes(bytes_field, &[1u8])),
-            Bound::Included(Term::from_field_bytes(bytes_field, &[3u8])),
-        );
-        let bytes_error = searcher.search(&bytes_range_query, &Count).unwrap_err();
-        assert!(
-            bytes_error.to_string().contains("plain codec"),
-            "{bytes_error}"
-        );
     }
 }
 

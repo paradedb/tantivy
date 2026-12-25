@@ -38,7 +38,7 @@ use super::term_set_bitset::bitset_from_postings_scorer;
 use super::term_set_gallop::TermSetGallopDocSet;
 #[cfg(feature = "plain_codec")]
 use super::term_set_plain::{
-    scan_costs_less_than_postings, ExplicitKeysPredicate, PlainColumnDocSet,
+    plain_scan_cost, scan_costs_less_than_postings, ExplicitKeysPredicate, PlainColumnDocSet,
 };
 use super::term_set_strategy::{
     max_admissible_bitset_keys, select_strategy, sorted_range_in_column, try_gallop_order,
@@ -79,6 +79,10 @@ const PREDICATE_TERM_COST_IN_DOCS: u64 = 2;
 /// `u64` column to cost less than the postings, in the `plain` tier of `term_set_queries`.
 #[cfg(feature = "plain_codec")]
 const PLAIN_SCAN_DENSITY_FACTOR: f64 = 4.0;
+
+/// The same factor for a column with fixed blocks, measured in the same tier.
+#[cfg(feature = "plain_codec")]
+const PLAIN_SCAN_DENSITY_FACTOR_FIXED: f64 = 2.0;
 
 #[derive(Clone, Debug)]
 enum ExplicitTyped {
@@ -792,10 +796,11 @@ impl TermSetWeight {
             ExactPostings::Unavailable => None,
         };
         let candidate_size = candidate_hint.map(CandidateHint::upper_bound);
+        let first_block_value_num_bytes = handle.first_block_fixed_value_num_bytes()?;
         if let Some(inverted_index) = &inverted_index {
             let num_values = u64::from(column.num_values());
             let scan_cost =
-                candidate_size.map_or(num_values, |size| u64::from(size).min(num_values));
+                plain_scan_cost(num_values, candidate_size, first_block_value_num_bytes);
             if !self.prefers_plain_scan(inverted_index.terms(), &column, scan_cost)? {
                 return self
                     .dispatch_postings(reader, field_type, boost)
@@ -817,18 +822,15 @@ impl TermSetWeight {
         let distinct_values = inverted_index.map_or(u64::from(column.num_values()), |index| {
             index.terms().num_terms() as u64
         });
-        if candidate_hint.is_some() {
-            let docset =
-                PlainColumnDocSet::new_unpositioned(column, predicate, bounds, distinct_values);
-            Ok(UnpositionedScorer::from_unpositioned(Box::new(
-                ConstScorer::new(docset, boost),
-            )))
-        } else {
-            let docset = PlainColumnDocSet::new(column, predicate, bounds, distinct_values);
-            Ok(UnpositionedScorer::from_positioned(Box::new(
-                ConstScorer::new(docset, boost),
-            )))
-        }
+        Ok(PlainColumnDocSet::scorer(
+            column,
+            Some(predicate),
+            bounds,
+            distinct_values,
+            candidate_size,
+            first_block_value_num_bytes,
+            boost,
+        ))
     }
 
     #[cfg(feature = "plain_codec")]
@@ -848,9 +850,14 @@ impl TermSetWeight {
                 } else {
                     cfg.bitset_max_density_unique
                 };
+                let density_factor = if column.has_fixed_blocks() {
+                    PLAIN_SCAN_DENSITY_FACTOR_FIXED
+                } else {
+                    PLAIN_SCAN_DENSITY_FACTOR
+                };
                 // A key costs as much as a scan of `1 / max_density` values.
                 let num_keys = explicit.terms_bytes.len() as f64;
-                Ok((scan_cost as f64) < num_keys / (max_density * PLAIN_SCAN_DENSITY_FACTOR))
+                Ok((scan_cost as f64) < num_keys / (max_density * density_factor))
             }
             // The postings path evaluates the predicate on every term within the bounds. The scan
             // evaluates it on every value that it reads.
