@@ -37,6 +37,8 @@ enum Kind {
     Predicate,
     PredicateColumn,
     CachedDictPredicate,
+    #[cfg(feature = "plain_codec")]
+    PlainColumn,
     ScorerWrapper,
 }
 
@@ -44,9 +46,9 @@ enum Kind {
 // also catches a second override added to an already covered file.
 // An empty path denotes a query using the default implementation.
 macro_rules! implementations {
-    ($(($path:literal, $kind:ident, $test:ident)),* $(,)?) => {
-        const IMPLEMENTATIONS: &[(&str, Kind)] = &[$(($path, Kind::$kind)),*];
-        $(proptest! {
+    ($($(#[$attr:meta])* ($path:literal, $kind:ident, $test:ident)),* $(,)?) => {
+        const IMPLEMENTATIONS: &[(&str, Kind)] = &[$($(#[$attr])* ($path, Kind::$kind)),*];
+        $($(#[$attr])* proptest! {
             #![proptest_config(ProptestConfig::with_cases(32))]
             #[test]
             fn $test(
@@ -87,6 +89,8 @@ implementations! {
     ("doc_predicate_query/mod.rs", Predicate, query_seek_danger_predicate),
     ("term_set_query/term_predicate.rs", PredicateColumn, query_seek_danger_predicate_column),
     ("term_set_query/term_predicate.rs", CachedDictPredicate, query_seek_danger_cached_dict_predicate),
+    #[cfg(feature = "plain_codec")]
+    ("term_set_query/term_set_plain.rs", PlainColumn, query_seek_danger_plain_column),
     ("disjunction.rs", ScorerWrapper, query_seek_danger_scorer_wrapper),
 }
 
@@ -212,6 +216,11 @@ impl Expr {
                 );
                 Box::new(BooleanQuery::intersection(vec![rare, pred]))
             }
+            #[cfg(feature = "plain_codec")]
+            Kind::PlainColumn => Box::new(TermPredicateQuery::new(
+                fixture().plain_str,
+                std::sync::Arc::new(ModuloPredicate),
+            )),
             // ScorerWrapper is private to Disjunction and its override is not
             // called by Disjunction's normal traversal. Exercise it directly.
             Kind::ScorerWrapper => left,
@@ -239,6 +248,8 @@ struct Fixture {
     fields: [Field; 3],
     number: Field,
     dict_str: Field,
+    #[cfg(feature = "plain_codec")]
+    plain_str: Field,
 }
 
 fn fixture() -> &'static Fixture {
@@ -252,6 +263,11 @@ fn fixture() -> &'static Fixture {
         ];
         let number = schema.add_u64_field("number", FAST);
         let dict_str = schema.add_text_field("dict_str", crate::schema::STRING | FAST);
+        #[cfg(feature = "plain_codec")]
+        let plain_str = schema.add_text_field(
+            "plain_str",
+            crate::schema::STRING.set_fast_codec(columnar::StrColumnCodec::Plain),
+        );
         let index = Index::create_in_ram(schema.build());
         let mut writer = index
             .writer_with_num_threads::<crate::TantivyDocument>(1, 50_000_000)
@@ -274,15 +290,20 @@ fn fixture() -> &'static Fixture {
                 "nothing",
             ][(id % 6) as usize];
             let s = format!("entry-{id:06}-padding-block");
-            writer
-                .add_document(doc!(
-                    fields[0] => content,
-                    fields[1] => title,
-                    fields[2] => mixed,
-                    number => id % 17,
-                    dict_str => s,
-                ))
-                .unwrap();
+            #[allow(unused_mut)]
+            let mut document = doc!(
+                fields[0] => content,
+                fields[1] => title,
+                fields[2] => mixed,
+                number => id % 17,
+                dict_str => s,
+            );
+            // Some docs have no value, and `ModuloPredicate` accepts the even ids.
+            #[cfg(feature = "plain_codec")]
+            if id % 5 != 3 {
+                document.add_text(plain_str, format!("plain-{id:06}"));
+            }
+            writer.add_document(document).unwrap();
         }
         writer.commit().unwrap();
         let searcher = index.reader().unwrap().searcher();
@@ -292,6 +313,8 @@ fn fixture() -> &'static Fixture {
             fields,
             number,
             dict_str,
+            #[cfg(feature = "plain_codec")]
+            plain_str,
         }
     })
 }
@@ -546,6 +569,9 @@ fn seek_danger_implementation_inventory() {
     for &(path, count) in FORK_INVENTORY {
         covered.insert(path.to_string(), count);
     }
+    // The generator can build a plain column only with the `plain_codec` feature.
+    #[cfg(not(feature = "plain_codec"))]
+    covered.insert("query/term_set_query/term_set_plain.rs".to_string(), 1);
     // Trait default (used by TermScorer) and the Box / &mut / UnpositionedScorer forwarding impls.
     covered.insert("docset.rs".to_string(), 3);
     covered.insert("query/scorer.rs".to_string(), 1);
@@ -605,6 +631,7 @@ fn seek_danger_batch_implementation_inventory() {
         // Forwarding wrapper `UnpositionedScorer`.
         ("query/scorer.rs", 1),
         ("query/term_set_query/term_predicate.rs", 2),
+        ("query/term_set_query/term_set_plain.rs", 1),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
