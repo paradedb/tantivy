@@ -16,6 +16,7 @@ use crate::vector::clustering::{
     IvfClusterer, IvfMatrix, IvfTrainingVectors, VectorSource,
 };
 use crate::vector::distance::dot;
+use crate::vector::limits::{rows_within, TRAINING_BUDGET_BYTES};
 use crate::vector::stages::{self, Stage, Tally};
 use crate::{Result, TantivyError};
 
@@ -27,9 +28,6 @@ pub const DESIRED_TRAINING_VECTORS_PER_LIST: usize = 128;
 /// Minimum training vectors per list when the memory budget limits an automatic sample.
 pub const MINIMUM_TRAINING_VECTORS_PER_LIST: usize = 16;
 
-/// Rows held at once without a memory limit.
-const DEFAULT_BUDGET_ROWS: usize = 40_960;
-
 /// Replays a [`VectorSource`] as a SuperKMeans [`Dataset`]. The first pass keeps rows
 /// `0..kept_rows` decoded so later passes skip reading them; the rest stream through batches of
 /// `batch_rows`.
@@ -39,6 +37,8 @@ struct SourceDataset<'a> {
     kept_rows: usize,
     batch_rows: usize,
     kept: Option<IvfMatrix<f32>>,
+    /// The streamed batch in hand.
+    batch: IvfMatrix<f32>,
 }
 
 impl Dataset for SourceDataset<'_> {
@@ -58,9 +58,8 @@ impl Dataset for SourceDataset<'_> {
         }
         for start in (self.kept_rows..num_rows).step_by(self.batch_rows) {
             let end = (start + self.batch_rows).min(num_rows);
-            let IvfTrainingVectors::F32(batch) = self.source.read_range(start..end)?;
-            let batch = checked_matrix(batch.matrix, end - start, self.dim)?;
-            f(Matrix::new(&batch.values, batch.rows, batch.dims));
+            self.batch.read(&mut *self.source, start..end)?;
+            f(Matrix::new(&self.batch.values, self.batch.rows, self.dim));
         }
         Ok(())
     }
@@ -240,13 +239,22 @@ impl SuperKMeansClusterer {
         config
     }
 
-    /// Vectors the memory limit holds at once.
+    /// Vectors the memory limit holds at once; [`TRAINING_BUDGET_BYTES`] without one.
     fn budget_rows(&self, vector_options: &VectorOptions) -> usize {
-        let budget_rows = match self.memory_limit {
-            Some(byte_limit) => byte_limit.saturating_div(vector_options.bytes_per_vector()),
-            None => DEFAULT_BUDGET_ROWS,
-        };
-        budget_rows.max(1)
+        let limit = self.memory_limit.unwrap_or(TRAINING_BUDGET_BYTES);
+        rows_within(limit, vector_options.bytes_per_vector())
+    }
+
+    /// Rows a training on `num_rows` keeps decoded, and rows per batch it streams past them: every
+    /// row when the budget holds them, else as many as leave room for one batch.
+    fn training_rows(&self, vector_options: &VectorOptions, num_rows: usize) -> (usize, usize) {
+        let budget_rows = self.budget_rows(vector_options);
+        if num_rows <= budget_rows {
+            return (num_rows, budget_rows);
+        }
+        let most_rows = rows_within(TRAINING_BUDGET_BYTES, vector_options.bytes_per_vector());
+        let batch_rows = (budget_rows / 8).clamp(1, most_rows);
+        (budget_rows - batch_rows, batch_rows)
     }
 
     /// The assigner for `(dim, angular)`, built on first use and kept for the next batch.
@@ -331,21 +339,15 @@ impl IvfClusterer for SuperKMeansClusterer {
             self.training_config(options.metric().clusters_by_angle(), training_sample_ratio),
         );
 
-        // The meso step keeps as many rows decoded as the budget allows, leaving room for one
-        // streamed batch when the sample does not fit.
         let budget_rows = self.budget_rows(options);
-        let (kept_rows, batch_rows) = if num_rows <= budget_rows {
-            (num_rows, budget_rows)
-        } else {
-            let batch_rows = (budget_rows / 8).clamp(1, DEFAULT_BUDGET_ROWS);
-            (budget_rows - batch_rows, batch_rows)
-        };
+        let (kept_rows, batch_rows) = self.training_rows(options, num_rows);
         let mut dataset = SourceDataset {
             source: &mut *source,
             dim,
             kept_rows,
             batch_rows,
             kept: None,
+            batch: IvfMatrix::empty(dim),
         };
         let in_meso = stages::enter(Stage::TrainMeso);
         let meso = kmeans.train_meso(&mut dataset, num_rows)?;
@@ -533,13 +535,13 @@ impl IvfClusterer for SuperKMeansClusterer {
         };
         let num_rows = source.num_rows();
         let batch_rows = self.budget_rows(options);
+        let mut batch = IvfMatrix::empty(dim);
         for start in (0..num_rows).step_by(batch_rows) {
             if source.wants_cancel() {
                 return Err(TantivyError::Cancelled);
             }
             let end = start.saturating_add(batch_rows).min(num_rows);
-            let IvfTrainingVectors::F32(batch) = source.read_range(start..end)?;
-            let batch = checked_matrix(batch.matrix, end - start, dim)?;
+            batch.read(source, start..end)?;
             let pairs = assigner.assign(&batch, matrix)?;
             sink(AssignedBatch {
                 rows: start..end,
@@ -1403,6 +1405,22 @@ mod tests {
             assert_eq!(centroids.rows, reference.rows, "{limit_rows} rows");
             assert_eq!(centroids.values, reference.values, "{limit_rows} rows");
         }
+    }
+
+    /// Without a memory limit the rows held together take the default budget, whatever their
+    /// dimension, and a streamed batch never takes more under any limit.
+    #[test]
+    fn held_rows_stay_within_the_training_budget() {
+        let unlimited = SuperKMeansClusterer::new();
+        let at_768 = VectorOptions::new(768, Metric::L2);
+        assert_eq!(unlimited.budget_rows(&at_768), 40_960);
+        assert_eq!(unlimited.training_rows(&at_768, 100_000), (35_840, 5_120));
+        let at_4096 = VectorOptions::new(4_096, Metric::L2);
+        let (kept, batch) = unlimited.training_rows(&at_4096, 100_000);
+        assert!((kept + batch) * at_4096.bytes_per_vector() <= TRAINING_BUDGET_BYTES);
+        let limited = unlimited.with_memory_limit(16 << 30);
+        let (_, batch) = limited.training_rows(&at_4096, 10_000_000);
+        assert!(batch * at_4096.bytes_per_vector() <= TRAINING_BUDGET_BYTES);
     }
 
     #[test]

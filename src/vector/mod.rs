@@ -95,7 +95,9 @@ mod collector;
 mod distance;
 mod element;
 mod filter;
+mod limits;
 mod params;
+mod pool;
 pub(crate) mod quantization;
 #[cfg(any(test, feature = "unstable"))]
 pub(crate) mod reader_thread;

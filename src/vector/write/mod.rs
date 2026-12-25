@@ -20,6 +20,7 @@
 //! format per segment" invariant right by construction: the dispatch is one
 //! `if` inside one `merge()` method, not a cross-plugin coordination problem.
 
+mod checksum;
 pub(crate) mod flat;
 pub(crate) mod ivf;
 pub(crate) mod report;
