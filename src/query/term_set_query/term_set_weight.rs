@@ -15,11 +15,13 @@ use std::fmt;
 use std::io;
 use std::net::Ipv6Addr;
 use std::ops::{Bound, RangeInclusive};
-#[cfg(not(feature = "quickwit"))]
+#[cfg(any(not(feature = "quickwit"), feature = "plain_codec"))]
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, RwLock};
 
 use columnar::{BytesColumn, Column, ColumnType};
+#[cfg(feature = "plain_codec")]
+use columnar::{DynamicColumnHandle, PlainBytesColumn, StrColumnCodec};
 use common::bounds::BoundsRange;
 use common::BitSet;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -34,11 +36,16 @@ use super::term_predicate::{
 };
 use super::term_set_bitset::bitset_from_postings_scorer;
 use super::term_set_gallop::TermSetGallopDocSet;
+#[cfg(feature = "plain_codec")]
+use super::term_set_plain::{
+    scan_costs_less_than_postings, ExplicitKeysPredicate, PlainColumnDocSet,
+};
 use super::term_set_strategy::{
     max_admissible_bitset_keys, select_strategy, sorted_range_in_column, try_gallop_order,
     PlannerInputs, StrategyChoice, StrategyTag, TermSetStrategyConfig,
 };
 use crate::docset::SeekDangerResult;
+use crate::fastfield::FastFieldReaders;
 use crate::index::{SegmentId, SegmentReader};
 use crate::postings::TermInfo;
 use crate::query::bitset::or_term_info_into_bitset;
@@ -50,6 +57,8 @@ use crate::query::{
     Weight,
 };
 use crate::schema::{Field, FieldType, DATE_TIME_PRECISION_INDEXED};
+#[cfg(feature = "plain_codec")]
+use crate::termdict::TermDictionary;
 use crate::termdict::TermStreamer;
 use crate::{DocId, DocSet, Score, TantivyError, Term, TERMINATED};
 
@@ -60,6 +69,16 @@ enum FastSubstrate {
     Numeric,
     Ipv6,
 }
+
+/// The postings of a `TermPredicateQuery` spend about twice as long on a term within its bounds as
+/// the scan of a plain column spends on a doc. The `plain` tier of `term_set_queries` measures it.
+#[cfg(feature = "plain_codec")]
+const PREDICATE_TERM_COST_IN_DOCS: u64 = 2;
+
+/// With one doc per key, the scan of a plain column needs about four times the key density of a
+/// `u64` column to cost less than the postings, in the `plain` tier of `term_set_queries`.
+#[cfg(feature = "plain_codec")]
+const PLAIN_SCAN_DENSITY_FACTOR: f64 = 4.0;
 
 #[derive(Clone, Debug)]
 enum ExplicitTyped {
@@ -74,6 +93,18 @@ struct ExplicitTerms {
     typed: ExplicitTyped,
     #[cfg(not(feature = "quickwit"))]
     terms_fst: OnceLock<Arc<Map<Vec<u8>>>>,
+    #[cfg(feature = "plain_codec")]
+    plain_predicate: OnceLock<Arc<dyn TermPredicate>>,
+}
+
+#[cfg(feature = "plain_codec")]
+impl ExplicitTerms {
+    fn plain_predicate(&self) -> Arc<dyn TermPredicate> {
+        let predicate = self
+            .plain_predicate
+            .get_or_init(|| Arc::new(ExplicitKeysPredicate::new(&self.terms_bytes)));
+        Arc::clone(predicate)
+    }
 }
 
 #[cfg(not(feature = "quickwit"))]
@@ -291,6 +322,8 @@ impl TermSetWeight {
                 typed,
                 #[cfg(not(feature = "quickwit"))]
                 terms_fst: OnceLock::new(),
+                #[cfg(feature = "plain_codec")]
+                plain_predicate: OnceLock::new(),
             })),
             fast_substrate,
             exact_postings,
@@ -504,16 +537,24 @@ impl TermSetWeight {
         boost: Score,
         candidate_hint: Option<CandidateHint>,
     ) -> crate::Result<UnpositionedScorer> {
-        let bytes_col_opt: Option<BytesColumn> =
-            if let Some(str_col) = reader.fast_fields().str(field_name)? {
-                Some(BytesColumn::from(str_col))
-            } else {
-                reader.fast_fields().bytes(field_name)?
-            };
-        let Some(bytes_col) = bytes_col_opt else {
+        let column_type = if field_type.is_str() {
+            ColumnType::Str
+        } else {
+            ColumnType::Bytes
+        };
+        let Some(handle) = reader
+            .fast_fields()
+            .dynamic_column_handle(field_name, column_type)?
+        else {
             self.record_strategy_tag(StrategyTag::Empty);
             return Ok(UnpositionedScorer::from_positioned(Box::new(EmptyScorer)));
         };
+        // A plain column has no term ordinals.
+        #[cfg(feature = "plain_codec")]
+        if handle.str_codec() == Some(StrColumnCodec::Plain) {
+            return self.dispatch_plain_fast(reader, &handle, field_type, boost, candidate_hint);
+        }
+        let bytes_col = FastFieldReaders::open_dictionary_column(&handle)?;
 
         let n = bytes_col.num_rows();
         let num_terms = bytes_col.num_terms();
@@ -727,6 +768,103 @@ impl TermSetWeight {
             move || ords_arc,
             postings_cb,
         )
+    }
+
+    #[cfg(feature = "plain_codec")]
+    fn dispatch_plain_fast(
+        &self,
+        reader: &SegmentReader,
+        handle: &DynamicColumnHandle,
+        field_type: &FieldType,
+        boost: Score,
+        candidate_hint: Option<CandidateHint>,
+    ) -> crate::Result<UnpositionedScorer> {
+        let column = FastFieldReaders::open_plain_column(handle)?;
+        let num_docs = column.num_docs();
+        if num_docs == 0 || column.num_values() == 0 {
+            self.record_strategy_tag(StrategyTag::Empty);
+            return Ok(UnpositionedScorer::from_positioned(Box::new(EmptyScorer)));
+        }
+
+        // Only exact postings have one term per distinct value of the column.
+        let inverted_index = match self.exact_postings {
+            ExactPostings::Available => Some(reader.inverted_index(self.field)?),
+            ExactPostings::Unavailable => None,
+        };
+        let candidate_size = candidate_hint.map(CandidateHint::upper_bound);
+        if let Some(inverted_index) = &inverted_index {
+            let num_values = u64::from(column.num_values());
+            let scan_cost =
+                candidate_size.map_or(num_values, |size| u64::from(size).min(num_values));
+            if !self.prefers_plain_scan(inverted_index.terms(), &column, scan_cost)? {
+                return self
+                    .dispatch_postings(reader, field_type, boost)
+                    .map(UnpositionedScorer::from_positioned);
+            }
+        }
+
+        self.record_strategy_tag(StrategyTag::Linear);
+        let (predicate, bounds) = match &self.filter {
+            KeyFilter::Terms(explicit) => (
+                explicit.plain_predicate(),
+                BoundsRange::new(Bound::Unbounded, Bound::Unbounded),
+            ),
+            KeyFilter::Predicate { predicate, bounds } => (
+                Arc::clone(predicate),
+                bounds.map_bound(|term| term.serialized_value_bytes().to_vec()),
+            ),
+        };
+        let distinct_values = inverted_index.map_or(u64::from(column.num_values()), |index| {
+            index.terms().num_terms() as u64
+        });
+        if candidate_hint.is_some() {
+            let docset =
+                PlainColumnDocSet::new_unpositioned(column, predicate, bounds, distinct_values);
+            Ok(UnpositionedScorer::from_unpositioned(Box::new(
+                ConstScorer::new(docset, boost),
+            )))
+        } else {
+            let docset = PlainColumnDocSet::new(column, predicate, bounds, distinct_values);
+            Ok(UnpositionedScorer::from_positioned(Box::new(
+                ConstScorer::new(docset, boost),
+            )))
+        }
+    }
+
+    #[cfg(feature = "plain_codec")]
+    fn prefers_plain_scan(
+        &self,
+        terms: &TermDictionary,
+        column: &PlainBytesColumn,
+        scan_cost: u64,
+    ) -> crate::Result<bool> {
+        match &self.filter {
+            KeyFilter::Terms(explicit) => {
+                let num_terms = (terms.num_terms() as u64).max(1);
+                let avg_docs_per_term = u64::from(column.num_docs()) / num_terms;
+                let cfg = &self.strategy_config;
+                let max_density = if avg_docs_per_term >= 2 {
+                    cfg.bitset_max_density_multi
+                } else {
+                    cfg.bitset_max_density_unique
+                };
+                // A key costs as much as a scan of `1 / max_density` values.
+                let num_keys = explicit.terms_bytes.len() as f64;
+                Ok((scan_cost as f64) < num_keys / (max_density * PLAIN_SCAN_DENSITY_FACTOR))
+            }
+            // The postings path evaluates the predicate on every term within the bounds. The scan
+            // evaluates it on every value that it reads.
+            KeyFilter::Predicate { .. } => {
+                let (lower, upper) = self.filter.byte_bounds();
+                scan_costs_less_than_postings(
+                    terms,
+                    lower,
+                    upper,
+                    scan_cost,
+                    PREDICATE_TERM_COST_IN_DOCS,
+                )
+            }
+        }
     }
 
     fn dispatch_numeric_fast(

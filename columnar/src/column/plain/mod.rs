@@ -307,6 +307,45 @@ impl PlainValueReader {
         Ok(())
     }
 
+    /// Appends the values `value_range` to `data`, and the end of each one in `data` to
+    /// `end_offsets`.
+    ///
+    /// With `end_offsets` starting as `[data.len()]`, value `i` of the range is at
+    /// `data[end_offsets[i]..end_offsets[i + 1]]`.
+    pub fn append_value_range(
+        &mut self,
+        value_range: Range<RowId>,
+        data: &mut Vec<u8>,
+        end_offsets: &mut Vec<u32>,
+    ) -> io::Result<()> {
+        assert!(
+            value_range.end <= self.column.num_values(),
+            "value range {value_range:?} out of range (num values: {})",
+            self.column.num_values()
+        );
+        let mut value_idx = value_range.start;
+        while value_idx < value_range.end {
+            self.load_block_for_value(value_idx)?;
+            let (current_block_id, current_block) = self
+                .current_block
+                .as_ref()
+                .expect("load_block_for_value sets the current block");
+            let block_values = self.column.inner.block_index.value_range(*current_block_id);
+            let block_end = value_range.end.min(block_values.end);
+            current_block.append_value_range(
+                value_idx - block_values.start..block_end - block_values.start,
+                data,
+                end_offsets,
+            );
+            value_idx = block_end;
+        }
+        assert!(
+            data.len() <= u32::MAX as usize,
+            "the values of a plain column batch should fit in 4 GiB"
+        );
+        Ok(())
+    }
+
     /// Appends the value `value_idx` to `output`.
     ///
     /// Returns an `InvalidData` error if the value is not valid UTF-8. `output` is then left
@@ -407,6 +446,21 @@ mod tests {
             reader.append_value(value_idx, &mut value).unwrap();
             assert_eq!(value, values[value_idx as usize]);
         }
+        // A range over the block boundary.
+        let value_range = 99_990..100_010;
+        let mut data = Vec::new();
+        let mut end_offsets = vec![0u32];
+        reader
+            .append_value_range(value_range.clone(), &mut data, &mut end_offsets)
+            .unwrap();
+        let range_values: Vec<&[u8]> = end_offsets
+            .windows(2)
+            .map(|bounds| &data[bounds[0] as usize..bounds[1] as usize])
+            .collect();
+        assert_eq!(
+            range_values,
+            values[value_range.start as usize..value_range.end as usize]
+        );
     }
 
     #[test]

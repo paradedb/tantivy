@@ -1,6 +1,8 @@
 mod term_predicate;
 mod term_set_bitset;
 mod term_set_gallop;
+#[cfg(feature = "plain_codec")]
+mod term_set_plain;
 mod term_set_query;
 mod term_set_strategy;
 mod term_set_weight;
