@@ -184,6 +184,14 @@ pub trait VectorSource {
     /// ones.
     fn read_rows(&mut self, rows: &[u32]) -> crate::Result<IvfTrainingVectors>;
 
+    /// Replaces `values` with the rows [`Self::read_rows`] loads, as [`Self::read_range_into`] does
+    /// with those of a range.
+    fn read_rows_into(&mut self, rows: &[u32], values: &mut Vec<f32>) -> crate::Result<()> {
+        let IvfTrainingVectors::F32(batch) = self.read_rows(rows)?;
+        *values = batch.matrix.values;
+        Ok(())
+    }
+
     /// Polled between compute steps. Once the training sample fits in memory the clusterer
     /// stops reading, so the reads' own cancel checks never run again.
     fn wants_cancel(&self) -> bool {
@@ -265,16 +273,19 @@ impl IvfMatrix<f32> {
     ) -> crate::Result<()> {
         self.rows = range.len();
         source.read_range_into(range, &mut self.values)?;
-        if self.values.len() != self.rows * self.dims {
-            return Err(TantivyError::InvalidArgument(format!(
-                "vector source returned {} values, expected {} rows of dimension {}",
-                self.values.len(),
-                self.rows,
-                self.dims
-            )));
-        }
-        Ok(())
+        check_read(&self.values, self.rows, self.dims)
     }
+}
+
+/// Checks that a source read `rows` rows of dimension `dims` into `values`.
+pub(crate) fn check_read(values: &[f32], rows: usize, dims: usize) -> crate::Result<()> {
+    if values.len() != rows * dims {
+        return Err(TantivyError::InvalidArgument(format!(
+            "vector source returned {} values, expected {rows} rows of dimension {dims}",
+            values.len()
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
