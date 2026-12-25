@@ -4,6 +4,7 @@
 //! `IndexWriter` is the main entry point for that, which created from
 //! [`Index::writer`](crate::Index::writer).
 
+pub(crate) mod cancel;
 /// Delete queue implementation for broadcasting delete operations to consumers.
 pub mod delete_queue;
 pub(crate) mod path_to_unordered_id;

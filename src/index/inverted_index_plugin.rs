@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use columnar::MonotonicallyMappableToU64;
 use common::JsonPathWriter;
-use itertools::Itertools;
+use itertools::{repeat_n, Itertools};
 use measure_time::debug_time;
 use tokenizer_api::BoxTokenStream;
 
@@ -20,8 +20,10 @@ use crate::docset::DocSet;
 use crate::error::DataCorruption;
 use crate::fieldnorm::{FieldNormReader, FieldNormReaders, FieldNormsSerializer, FieldNormsWriter};
 use crate::index::{Segment, SegmentComponent, SegmentReader};
+use crate::indexer::cancel::extend_cancellable;
 use crate::indexer::doc_id_mapping::{DocIdMapping, SegmentDocIdMapping};
 use crate::indexer::indexing_term::IndexingTerm;
+use crate::indexer::segment_updater::CancelSentinel;
 use crate::json_utils::{index_json_value, IndexingPositionsPerPath, JsonDynamicIndexing};
 use crate::plugin::{
     MergePhase, PluginMergeContext, PluginWriter, PluginWriterContext, SegmentPlugin,
@@ -92,6 +94,7 @@ impl SegmentPlugin for InvertedIndexPlugin {
             &mut serializer,
             fieldnorm_readers,
             ctx.doc_id_mapping,
+            ctx.cancel,
         )?;
         serializer.close()?;
         Ok(())
@@ -501,12 +504,9 @@ fn merge_fieldnorms(ctx: &PluginMergeContext) -> crate::Result<()> {
 
     let schema = ctx.schema;
     let fields = FieldNormsWriter::fields_with_fieldnorm(schema);
-    let max_doc: usize = ctx
-        .readers
-        .iter()
-        .map(|reader| reader.num_docs() as usize)
-        .sum();
-    let mut fieldnorms_data = Vec::with_capacity(max_doc);
+    // Scales to the total doc count, so grow in increments and check for cancellation along the
+    // way. Later fields reuse the capacity of the first.
+    let mut fieldnorms_data = Vec::new();
 
     for field in fields {
         if ctx.cancel.wants_cancel() {
@@ -518,11 +518,10 @@ fn merge_fieldnorms(ctx: &PluginMergeContext) -> crate::Result<()> {
             .iter()
             .map(|reader| reader.get_fieldnorms_reader(field))
             .collect::<Result<_, _>>()?;
-        for old_doc_addr in ctx.doc_id_mapping.iter_old_doc_addrs() {
-            let reader = &fieldnorms_readers[old_doc_addr.segment_ord as usize];
-            let fieldnorm_id = reader.fieldnorm_id(old_doc_addr.doc_id);
-            fieldnorms_data.push(fieldnorm_id);
-        }
+        let fieldnorm_ids = ctx.doc_id_mapping.iter_old_doc_addrs().map(|old_doc_addr| {
+            fieldnorms_readers[old_doc_addr.segment_ord as usize].fieldnorm_id(old_doc_addr.doc_id)
+        });
+        extend_cancellable(&mut fieldnorms_data, fieldnorm_ids, ctx.cancel)?;
         serializer.serialize_field(field, &fieldnorms_data)?;
     }
     serializer.close()?;
@@ -602,6 +601,7 @@ fn write_postings_for_field(
     serializer: &mut InvertedIndexSerializer,
     fieldnorm_reader: Option<FieldNormReader>,
     doc_id_mapping: &SegmentDocIdMapping,
+    cancel: &dyn CancelSentinel,
 ) -> crate::Result<()> {
     debug_time!("write-postings-for-field");
     let mut positions_buffer: Vec<u32> = Vec::with_capacity(1_000);
@@ -627,10 +627,11 @@ fn write_postings_for_field(
         .iter()
         .map(|reader| {
             let mut segment_local_map = vec![];
-            segment_local_map.resize(reader.max_doc() as usize, None);
-            segment_local_map
+            let values = repeat_n(None, reader.max_doc() as usize);
+            extend_cancellable(&mut segment_local_map, values, cancel)?;
+            Ok(segment_local_map)
         })
-        .collect();
+        .collect::<crate::Result<_>>()?;
     for (new_doc_id, old_doc_addr) in doc_id_mapping.iter_old_doc_addrs().enumerate() {
         let segment_map = &mut merged_doc_id_map[old_doc_addr.segment_ord as usize];
         segment_map[old_doc_addr.doc_id as usize] = Some(new_doc_id as DocId);
@@ -742,6 +743,7 @@ fn write_postings_merge(
     serializer: &mut InvertedIndexSerializer,
     fieldnorm_readers: FieldNormReaders,
     doc_id_mapping: &SegmentDocIdMapping,
+    cancel: &dyn CancelSentinel,
 ) -> crate::Result<()> {
     for (field, field_entry) in schema.fields() {
         if field_entry.is_indexed() {
@@ -753,6 +755,7 @@ fn write_postings_merge(
                 serializer,
                 fieldnorm_reader,
                 doc_id_mapping,
+                cancel,
             )?;
         }
     }

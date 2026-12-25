@@ -6,10 +6,10 @@ mod term_merger;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::io::ErrorKind;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 
+use common::cancel::Cancelled;
 pub use merge_dict_column::compute_merged_term_ord_mapping;
 pub use merge_mapping::{MergeRowOrder, ShuffleMergeOrder, StackMergeOrder};
 
@@ -160,7 +160,7 @@ pub fn merge_columnar_with_codecs(
     });
     for (column_name, _column_type_category, codec, grouped_columns) in columns_to_merge {
         if cancel() {
-            return Err(io::Error::new(ErrorKind::Interrupted, "Merge cancelled"));
+            return Err(Cancelled.into());
         }
         #[cfg(not(feature = "plain_codec"))]
         if codec == StrColumnCodec::Plain {
@@ -198,6 +198,7 @@ pub fn merge_columnar_with_codecs(
             &merge_row_order,
             codec_types,
             &mut column_serializer,
+            &cancel,
         )?;
         column_serializer.finalize()?;
     }
@@ -245,6 +246,7 @@ fn merge_column(
     merge_row_order: &MergeRowOrder,
     codec_types: &[CodecType],
     wrt: &mut impl io::Write,
+    cancel: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     match column_type_and_codec {
         ColumnTypeAndCodec::I64
@@ -393,6 +395,7 @@ fn merge_column(
                 merge_row_order,
                 codec_types,
                 wrt,
+                cancel,
             )?;
         }
     }
