@@ -380,13 +380,12 @@ mod tests {
         let built = RouterKind::Exact.build(&options, &mut centroids)?;
         let mut bytes = Vec::new();
         built.serialize(&mut bytes)?;
-        let rows = match centroids {
-            IvfCentroids::F32(matrix) => matrix
-                .values
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect::<Vec<_>>(),
-        };
+        let rows = centroids
+            .into_f32()
+            .values
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
         let opened = RouterKind::open(FileSlice::from(bytes), FileSlice::from(rows), &options)?;
         let query = VectorQuery::new(Metric::L2, Arc::new(vec![1.1])).unwrap();
         let mut ranking = opened.rank(&query, RoutingParams::default());
@@ -422,13 +421,12 @@ mod tests {
         let built = RouterKind::Stacked.build(&options, &mut centroids)?;
         let mut bytes = Vec::new();
         built.serialize(&mut bytes)?;
-        let rows = match centroids {
-            IvfCentroids::F32(matrix) => matrix
-                .values
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect::<Vec<_>>(),
-        };
+        let rows = centroids
+            .into_f32()
+            .values
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
         RouterKind::open(FileSlice::from(bytes), FileSlice::from(rows), &options)
     }
 
@@ -470,7 +468,7 @@ mod tests {
     fn router_kind_codes() -> crate::Result<()> {
         let options = VectorOptions::new(1, Metric::L2);
         let open = |slot: Vec<u8>, centroids: IvfCentroids| {
-            let IvfCentroids::F32(matrix) = centroids;
+            let matrix = centroids.into_f32();
             let rows: Vec<u8> = matrix
                 .values
                 .into_iter()

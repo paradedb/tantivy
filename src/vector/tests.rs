@@ -217,7 +217,7 @@ impl IvfClusterer for Grid2DClusterer {
         centroids: &IvfCentroids,
     ) -> crate::Result<Vec<u32>> {
         assert_eq!(options.dim(), grid2d::DIM);
-        let IvfCentroids::F32(centroids) = centroids;
+        let centroids = centroids.as_f32();
         let num_rows = source.num_rows();
         let mut assignments = Vec::with_capacity(num_rows);
         for_each_batch(source, num_rows, |IvfTrainingVectors::F32(batch)| {
@@ -1582,7 +1582,7 @@ mod centroid_storage_tests {
             centroids: &IvfCentroids,
         ) -> crate::Result<Vec<u32>> {
             assert_eq!(options.dim(), 2);
-            let IvfCentroids::F32(centroids) = centroids;
+            let centroids = centroids.as_f32();
             let num_rows = source.num_rows();
             let mut assignments = Vec::with_capacity(num_rows);
             for_each_batch(source, num_rows, |IvfTrainingVectors::F32(batch)| {

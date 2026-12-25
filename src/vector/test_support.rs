@@ -160,7 +160,7 @@ impl IvfClusterer for NearestClusterer {
         }
         let dim = options.dim();
         let num_rows = source.num_rows();
-        let IvfCentroids::F32(_) = centroids;
+        let _ = centroids.as_f32();
         let mut pairs = Vec::with_capacity(num_rows);
         for_each_batch(source, num_rows, |IvfTrainingVectors::F32(batch)| {
             for vector in batch.matrix.values.chunks_exact(dim) {
