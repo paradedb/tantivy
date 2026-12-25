@@ -11,7 +11,7 @@ use crate::directory::error::Incompatibility;
 use crate::directory::FileSlice;
 use crate::schema::{Metric, VectorOptions};
 use crate::vector::clustering::soar::SOAR_CANDIDATES;
-use crate::vector::clustering::{IvfAssignmentCandidate, IvfCentroids};
+use crate::vector::clustering::{IvfAssignmentCandidate, IvfCentroids, IvfMatrix};
 use crate::vector::router::arena::VectorArena;
 use crate::vector::router::candidate::Candidate;
 use crate::vector::router::search::{OutputPrecision, SearchPolicy};
@@ -135,12 +135,16 @@ pub(crate) type BuiltRouter = Router<InMemoryStore>;
 pub(crate) type OpenedRouter = Router<LazyStore>;
 
 impl BuiltRouter {
+    /// The [`ASSIGNMENT_CANDIDATES`] of `centroids`, the rows the router routes to in their order,
+    /// that it finds nearest to `vector`, with their exact distances.
     pub(crate) fn assignment_candidates(
         &self,
         vector: &[f32],
+        centroids: &IvfMatrix<f32>,
     ) -> Result<Vec<IvfAssignmentCandidate>> {
         self.assignment_candidates_with(
             vector,
+            centroids,
             ASSIGNMENT_CANDIDATES,
             ASSIGNMENT_BEAM_FRACTION,
             ASSIGNMENT_RERANK_FACTOR,
@@ -150,6 +154,7 @@ impl BuiltRouter {
     pub(crate) fn assignment_candidates_with(
         &self,
         vector: &[f32],
+        centroids: &IvfMatrix<f32>,
         count: usize,
         beam_fraction: f32,
         rerank_factor: f32,
@@ -162,8 +167,9 @@ impl BuiltRouter {
         // Assignment minimizes L2, including when training produced angular centroids.
         let query =
             VectorQuery::new(Metric::L2, Arc::new(vector.to_vec())).map_err(invalid_query)?;
-        let (candidates, _) = search::search(
+        let (candidates, _) = search::search_held(
             &router.level,
+            Some(&centroids.values),
             &query,
             count,
             SearchPolicy {
@@ -352,7 +358,6 @@ mod tests {
 
     use super::*;
     use crate::schema::Metric;
-    use crate::vector::clustering::IvfMatrix;
 
     fn centroids() -> IvfCentroids {
         IvfCentroids::F32(IvfMatrix {
@@ -365,9 +370,11 @@ mod tests {
     #[test]
     fn exact_router_rejects_assignment_candidates() -> Result<()> {
         let options = VectorOptions::new(1, Metric::L2);
-        let built = RouterKind::Exact.build(&options, &mut centroids())?;
+        let mut centroids = centroids();
+        let built = RouterKind::Exact.build(&options, &mut centroids)?;
+        let IvfCentroids::F32(matrix) = &centroids;
         assert!(matches!(
-            built.assignment_candidates(&[0.0]),
+            built.assignment_candidates(&[0.0], matrix),
             Err(TantivyError::InternalError(_))
         ));
         Ok(())
@@ -502,6 +509,66 @@ mod tests {
                 "{code}: {error:?}"
             );
         }
+        Ok(())
+    }
+
+    /// A routing walk that holds a copy of the final members' rows, as assignment does, ranks
+    /// the candidates the walk over the router's own rows ranks, bit for bit.
+    #[test]
+    fn held_rows_rank_as_the_routers_own() -> Result<()> {
+        let (rows, dim) = (400, 16);
+        let values: Vec<f32> = (0..rows * dim)
+            .map(|i| ((i * 37 + i / dim * 11) % 101) as f32 * 0.1 - 5.0)
+            .collect();
+        let options = VectorOptions::new(dim, Metric::L2);
+        let mut centroids = IvfCentroids::F32(IvfMatrix {
+            values,
+            rows,
+            dims: dim,
+        });
+        let Router::Stacked(router) =
+            RouterKind::QuantizedStacked.build(&options, &mut centroids)?
+        else {
+            unreachable!("a quantized stacked router is stacked");
+        };
+        let IvfCentroids::F32(matrix) = &centroids;
+        let policy = SearchPolicy {
+            aps: false,
+            min_fraction: 0.25,
+            rerank_factor: 2.0,
+        };
+        let bits = |candidates: &[Candidate<ClusterId>]| -> Vec<(u32, u32)> {
+            candidates
+                .iter()
+                .map(|candidate| (candidate.node.0, candidate.sim.score().to_bits()))
+                .collect()
+        };
+        let mut scored_exactly = 0;
+        for row in 0..rows {
+            let vector = matrix.values[row * dim..][..dim]
+                .iter()
+                .map(|x| x + 0.01)
+                .collect();
+            let query = VectorQuery::new(Metric::L2, Arc::new(vector)).map_err(invalid_query)?;
+            for k in [1, 5, 20] {
+                let walk = |held: Option<&[f32]>| {
+                    search::search_held(
+                        &router.level,
+                        held,
+                        &query,
+                        k,
+                        policy,
+                        OutputPrecision::Exact,
+                    )
+                };
+                let ((held, held_stats), (own, own_stats)) =
+                    (walk(Some(&matrix.values)), walk(None));
+                assert_eq!(bits(&held), bits(&own), "row {row}, k {k}");
+                assert_eq!(held_stats.leaf_exact_scored, own_stats.leaf_exact_scored);
+                scored_exactly += held_stats.leaf_exact_scored;
+            }
+        }
+        assert!(scored_exactly > 0, "no walk scored the held rows");
         Ok(())
     }
 }

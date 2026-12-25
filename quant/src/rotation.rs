@@ -8,6 +8,15 @@ use rand_core::{RngCore, SeedableRng};
 
 const ROUNDS: usize = 3;
 
+/// Rows [`Rotation::apply_rows`] takes at a time: the floats of a 128-bit register.
+const SIDE_BY_SIDE: usize = 4;
+
+/// Length of the scratch [`Rotation::apply_rows`] grows to for rows of `d` coordinates: a group
+/// of rows twice, the one a round gathers from and the one it writes.
+pub(crate) const fn rows_scratch_len(d: usize) -> usize {
+    2 * SIDE_BY_SIDE * d
+}
+
 /// The IEEE-754 binary32 sign bit; XORing it into a float's bits negates the float.
 const SIGN_BIT: u32 = 1 << 31;
 
@@ -114,6 +123,59 @@ impl Rotation {
         if self.rounds.len() % 2 == 1 {
             target.copy_from_slice(source);
         }
+    }
+
+    /// Applies the rotation to each row of `rows`, to the bit as [`Self::apply_with_scratch`] does
+    /// to the row alone. Grows `scratch` to what it needs.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `rows` is not a whole number of rows of the rotation dimension.
+    pub fn apply_rows(&self, rows: &mut [f32], scratch: &mut Vec<f32>) {
+        assert_eq!(rows.len() % self.d, 0);
+        scratch.resize(scratch.len().max(rows_scratch_len(self.d)), 0.0);
+        for group in rows.chunks_mut(SIDE_BY_SIDE * self.d) {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            if group.len() == SIDE_BY_SIDE * self.d {
+                self.apply_side_by_side(group, scratch);
+                continue;
+            }
+            // Fewer rows would leave lanes idle, and cost more together than one after another.
+            for row in group.chunks_exact_mut(self.d) {
+                self.apply_with_scratch(row, &mut scratch[..self.d]);
+            }
+        }
+    }
+
+    /// Applies the rotation to the [`SIDE_BY_SIDE`] rows of `rows`, held with the same coordinate
+    /// of every row in one register: a gather moves a register for each index it loads, and a
+    /// butterfly transforms every row.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    fn apply_side_by_side(&self, rows: &mut [f32], scratch: &mut [f32]) {
+        let held = SIDE_BY_SIDE * self.d;
+        let (mut source, mut target) = scratch[..2 * held].split_at_mut(held);
+        #[cfg(debug_assertions)]
+        APPLY_COUNT.with(|count| count.set(count.get() + rows.len() / self.d));
+        // SAFETY: this function only compiles when NEON is enabled for the whole build.
+        unsafe { neon::interleave(rows, self.d, source) };
+        for round in &self.rounds {
+            // SAFETY: NEON is enabled as above. `Rotation::new` asserts `perm` is a permutation of
+            // `0..d`, `perm_signs` has one entry per coordinate, and both buffers hold
+            // `SIDE_BY_SIDE` values per coordinate.
+            unsafe {
+                neon::gather_signed_side_by_side(source, &round.perm, &round.perm_signs, target)
+            };
+            let mut offset = 0;
+            for &block_len in &self.blocks {
+                let block = offset * SIDE_BY_SIDE..(offset + block_len) * SIDE_BY_SIDE;
+                // SAFETY: NEON is enabled as above.
+                unsafe { neon::hadamard_side_by_side(&mut target[block]) };
+                offset += block_len;
+            }
+            std::mem::swap(&mut source, &mut target);
+        }
+        // SAFETY: NEON is enabled as above.
+        unsafe { neon::deinterleave(source, self.d, rows) };
     }
 
     /// Applies the inverse rotation in place.
@@ -670,9 +732,9 @@ mod x86 {
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon {
     use std::arch::aarch64::{
-        float32x4_t, uint32x4_t, vaddq_f32, vdupq_n_f32, veorq_u32, vextq_f32, vld1q_f32,
-        vld1q_u32, vmulq_f32, vreinterpretq_f32_u32, vreinterpretq_u32_f32, vrev64q_f32, vst1q_f32,
-        vsubq_f32,
+        float32x4_t, float32x4x4_t, uint32x4_t, vaddq_f32, veorq_u32, vextq_f32, vld1q_dup_u32,
+        vld1q_f32, vld1q_u32, vld4q_f32, vreinterpretq_f32_u32, vreinterpretq_u32_f32, vrev64q_f32,
+        vst1q_f32, vst4q_f32, vsubq_f32,
     };
 
     use super::SIGN_BIT;
@@ -694,7 +756,6 @@ mod neon {
     pub(super) fn hadamard(x: &mut [f32]) {
         assert!(x.len().is_power_of_two() && x.len() >= MIN_LEN);
         let len = x.len();
-        let normalization = vdupq_n_f32(1.0 / (len as f32).sqrt());
         let base = x.as_mut_ptr();
         // SAFETY: both arrays hold exactly one register of lanes.
         let (odd, upper) = unsafe {
@@ -723,13 +784,63 @@ mod neon {
             }
         }
 
-        // Wider levels pair whole registers, two levels per pass while two remain.
-        let mut width = MIN_LEN;
-        while width * 2 < len {
+        wide_levels(x, MIN_LEN);
+        scale(x, 1.0 / (len as f32).sqrt());
+    }
+
+    /// [`hadamard`] of `LANES` blocks of one power-of-two length, coordinate `i` of block `b` at
+    /// `x[i * LANES + b]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `x.len()` is `LANES` times a power of two.
+    #[target_feature(enable = "neon")]
+    pub(super) fn hadamard_side_by_side(x: &mut [f32]) {
+        assert!(x.len().is_power_of_two() && x.len() >= LANES);
+        let block_len = x.len() / LANES;
+        // Coordinates a width apart are registers `LANES` times as many floats apart.
+        wide_levels(x, LANES);
+        scale(x, 1.0 / (block_len as f32).sqrt());
+    }
+
+    /// Runs the butterfly levels that pair whole registers, from the one whose pairs are `width`
+    /// floats apart: three levels per pass while three remain, then the last one or two.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `x.len()` and `width` are powers of two of at least `LANES`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn wide_levels(x: &mut [f32], mut width: usize) {
+        let len = x.len();
+        assert!(len.is_power_of_two() && width.is_power_of_two() && width >= LANES);
+        let base = x.as_mut_ptr();
+        while width * 4 < len {
+            for chunk in (0..len).step_by(width * 8) {
+                for i in (chunk..chunk + width).step_by(LANES) {
+                    // SAFETY: `width` is a multiple of `LANES` and `chunk + 8 * width <= len`, both
+                    // being powers of two with `8 * width <= len`, so all eight registers lie
+                    // inside the slice and do not overlap.
+                    unsafe {
+                        let at = |pair: usize| vld1q_f32(base.add(i + pair * width));
+                        let low = two_levels(at(0), at(1), at(2), at(3));
+                        let high = two_levels(at(4), at(5), at(6), at(7));
+                        for (pair, (low, high)) in low.into_iter().zip(high).enumerate() {
+                            vst1q_f32(base.add(i + pair * width), vaddq_f32(low, high));
+                            vst1q_f32(base.add(i + (pair + 4) * width), vsubq_f32(low, high));
+                        }
+                    }
+                }
+            }
+            width *= 8;
+        }
+        if width * 2 < len {
+            debug_assert_eq!(width * 4, len);
             for chunk in (0..len).step_by(width * 4) {
                 for i in (chunk..chunk + width).step_by(LANES) {
-                    // SAFETY: `width` is a multiple of `LANES` and `chunk + 4 * width <= len`, so
-                    // all four registers lie inside the slice and do not overlap.
+                    // SAFETY: `width` is a multiple of `LANES` and `chunk + 4 * width <= len`, both
+                    // being powers of two with `4 * width <= len`, so all four registers lie
+                    // inside the slice and do not overlap.
                     unsafe {
                         let [a, b, c, d] = two_levels(
                             vld1q_f32(base.add(i)),
@@ -758,12 +869,101 @@ mod neon {
                 }
             }
         }
+    }
 
-        for i in (0..len).step_by(LANES) {
-            // SAFETY: `len` is a multiple of `LANES`, so `i + LANES <= len`.
+    /// Multiplies every value by `factor`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn scale(x: &mut [f32], factor: f32) {
+        for value in x {
+            *value *= factor;
+        }
+    }
+
+    /// Writes coordinate `i` of row `b` of `rows`, of `d` coordinates each, to
+    /// `out[i * LANES + b]`. The places of the rows short of `LANES` hold the first row.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `rows` holds one to `LANES` rows and `out` holds `LANES`.
+    #[target_feature(enable = "neon")]
+    pub(super) fn interleave(rows: &[f32], d: usize, out: &mut [f32]) {
+        let count = rows.len() / d;
+        assert!((1..=LANES).contains(&count) && rows.len() == count * d);
+        assert_eq!(out.len(), LANES * d);
+        let row = |b: usize| &rows[if b < count { b } else { 0 } * d..][..d];
+        let rows = [row(0), row(1), row(2), row(3)];
+        let whole = d / LANES * LANES;
+        for i in (0..whole).step_by(LANES) {
+            // SAFETY: `i + LANES <= d`, the length of each row, and `out` holds `LANES * d`.
             unsafe {
-                let lanes = base.add(i);
-                vst1q_f32(lanes, vmulq_f32(vld1q_f32(lanes), normalization));
+                let columns = float32x4x4_t(
+                    vld1q_f32(rows[0].as_ptr().add(i)),
+                    vld1q_f32(rows[1].as_ptr().add(i)),
+                    vld1q_f32(rows[2].as_ptr().add(i)),
+                    vld1q_f32(rows[3].as_ptr().add(i)),
+                );
+                vst4q_f32(out.as_mut_ptr().add(i * LANES), columns);
+            }
+        }
+        for i in whole..d {
+            for (b, row) in rows.iter().enumerate() {
+                out[i * LANES + b] = row[i];
+            }
+        }
+    }
+
+    /// Takes back the rows [`interleave`] wrote to `from`, as many as `rows` holds.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `rows` holds one to `LANES` rows of `d` coordinates and `from` holds `LANES`.
+    #[target_feature(enable = "neon")]
+    pub(super) fn deinterleave(from: &[f32], d: usize, rows: &mut [f32]) {
+        let count = rows.len() / d;
+        assert!((1..=LANES).contains(&count) && rows.len() == count * d);
+        assert_eq!(from.len(), LANES * d);
+        let whole = d / LANES * LANES;
+        for i in (0..whole).step_by(LANES) {
+            // SAFETY: `i + LANES <= d` and `from` holds `LANES * d` values.
+            let columns = unsafe { vld4q_f32(from.as_ptr().add(i * LANES)) };
+            let columns = [columns.0, columns.1, columns.2, columns.3];
+            for (b, column) in columns.into_iter().take(count).enumerate() {
+                // SAFETY: `b < count` and `i + LANES <= d`, and `rows` holds `count * d` values.
+                unsafe { vst1q_f32(rows.as_mut_ptr().add(b * d + i), column) };
+            }
+        }
+        for i in whole..d {
+            for b in 0..count {
+                rows[b * d + i] = from[i * LANES + b];
+            }
+        }
+    }
+
+    /// The signed gather of `LANES` rows held as [`interleave`] writes them: coordinate `t` of
+    /// each row of `target` is coordinate `perm[t]` of `source`, with `signs[t]` XORed into its
+    /// bits.
+    ///
+    /// # Safety
+    ///
+    /// `source` and `target` hold `LANES` values per entry of `perm`, `signs` has as many entries,
+    /// and every entry of `perm` is below their number.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn gather_signed_side_by_side(
+        source: &[f32],
+        perm: &[u32],
+        signs: &[u32],
+        target: &mut [f32],
+    ) {
+        debug_assert!(signs.len() == perm.len() && source.len() == LANES * perm.len());
+        debug_assert!(target.len() == source.len());
+        for (t, (&index, sign)) in perm.iter().zip(signs).enumerate() {
+            // SAFETY: the caller guarantees `index < perm.len()` and `LANES` values per entry in
+            // `source` and `target`; `t < perm.len()`.
+            unsafe {
+                let values = vld1q_f32(source.as_ptr().add(index as usize * LANES));
+                let values = negate(values, vld1q_dup_u32(sign));
+                vst1q_f32(target.as_mut_ptr().add(t * LANES), values);
             }
         }
     }
@@ -991,6 +1191,134 @@ mod tests {
                     };
                     assert_eq!(bits(&gathered), bits(&portable), "avx512 len={len}");
                 }
+            }
+        }
+    }
+
+    /// Rows the side-by-side kernels hold in a register.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    const SIDE_BY_SIDE_ROWS: usize = 4;
+
+    /// `rows` held as the side-by-side kernels hold them: coordinate `i` of row `b` at
+    /// `i * SIDE_BY_SIDE_ROWS + b`.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    fn side_by_side(rows: &[Vec<f32>]) -> Vec<f32> {
+        let mut held = vec![0.0; SIDE_BY_SIDE_ROWS * rows[0].len()];
+        for (row, values) in rows.iter().enumerate() {
+            for (at, &value) in values.iter().enumerate() {
+                held[at * SIDE_BY_SIDE_ROWS + row] = value;
+            }
+        }
+        held
+    }
+
+    /// Row `row` of rows held side by side.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    fn row_of(held: &[f32], row: usize) -> Vec<f32> {
+        held.iter()
+            .skip(row)
+            .step_by(SIDE_BY_SIDE_ROWS)
+            .copied()
+            .collect()
+    }
+
+    /// Four blocks transformed side by side are each block transformed alone by the portable
+    /// kernel, bit for bit, signed zeros and a wide range included, at every block length.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn hadamard_side_by_side_is_bit_identical_to_portable() {
+        let mut len = 1;
+        while len <= 2048 {
+            let blocks: Vec<Vec<f32>> = (0..SIDE_BY_SIDE_ROWS)
+                .map(|row| {
+                    (0..len)
+                        .map(|i| match (i + row) % 5 {
+                            0 => -0.0,
+                            1 => 1.0e-30 * (i as f32 + 1.0),
+                            2 => -3.0e20 * (i as f32).cos(),
+                            _ => ((i * 4 + row) as f32 * 0.731).sin(),
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut held = side_by_side(&blocks);
+            // SAFETY: this line only compiles when NEON is enabled for the whole build.
+            unsafe { neon::hadamard_side_by_side(&mut held) };
+            for (row, block) in blocks.iter().enumerate() {
+                let mut alone = block.clone();
+                hadamard_portable(&mut alone);
+                assert_eq!(
+                    bits(&row_of(&held, row)),
+                    bits(&alone),
+                    "len={len}, row {row}"
+                );
+            }
+            len *= 2;
+        }
+    }
+
+    /// Four rows gathered side by side are each row gathered alone by the reference, bit for bit,
+    /// NaN and -0.0 included.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn gather_signed_side_by_side_is_bit_identical_to_reference() {
+        for len in [1, 7, 16, 17, 100, 768, 1024] {
+            let rotation = Rotation::new(len, 0x5eed ^ len as u64);
+            let round = &rotation.rounds[0];
+            let rows: Vec<Vec<f32>> = (0..SIDE_BY_SIDE_ROWS)
+                .map(|row| {
+                    (0..len)
+                        .map(|i| match (i + row) % 5 {
+                            0 => f32::NAN,
+                            1 => -0.0,
+                            _ => ((i * 4 + row) as f32 * 0.37).sin(),
+                        })
+                        .collect()
+                })
+                .collect();
+            let source = side_by_side(&rows);
+            let mut target = vec![0.0; source.len()];
+            // SAFETY: NEON is enabled for the whole build where this compiles. `Rotation::new`
+            // builds `perm` as a permutation of `0..len` and `perm_signs` with one entry each, and
+            // `source` and `target` hold `SIDE_BY_SIDE_ROWS` values per entry.
+            unsafe {
+                neon::gather_signed_side_by_side(
+                    &source,
+                    &round.perm,
+                    &round.perm_signs,
+                    &mut target,
+                )
+            };
+            for (row, values) in rows.iter().enumerate() {
+                assert_eq!(
+                    bits(&row_of(&target, row)),
+                    bits(&gather_reference(values, &round.perm, &round.perm_signs)),
+                    "len={len}, row {row}"
+                );
+            }
+        }
+    }
+
+    /// Rows rotated together are the rows each rotated alone, bit for bit, for every remainder of
+    /// a group and for dimensions with a tail past the last register.
+    #[test]
+    fn rows_rotated_together_match_each_alone() {
+        let mut scratch = Vec::new();
+        for d in [1, 7, 65, 100, 768, 769, 1024] {
+            let rotation = Rotation::new(d, 0xFACE ^ d as u64);
+            for count in 0..=9 {
+                let mut rows: Vec<f32> = (0..count)
+                    .flat_map(|row| input(d, row as f32 * 0.7))
+                    .collect();
+                if let Some(value) = rows.get_mut(d / 2) {
+                    *value = -0.0;
+                }
+                let mut alone = rows.clone();
+                alone
+                    .chunks_exact_mut(d)
+                    .for_each(|row| rotation.apply(row));
+                rotation.apply_rows(&mut rows, &mut scratch);
+                assert_eq!(bits(&rows), bits(&alone), "d={d}, {count} rows");
             }
         }
     }

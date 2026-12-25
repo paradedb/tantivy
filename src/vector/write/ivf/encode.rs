@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use quant::cascade::{
-    encode_batch_in_place_with_workspace, BatchEncodeWorkspace, EncodedBatch, LayerSpec,
+    encode_residuals_with_workspace, BatchEncodeWorkspace, EncodedBatch, LayerSpec,
     PreparedCentroidWorkspace, QueryRotationPlan,
 };
 use quant::model::Grid;
@@ -18,7 +18,7 @@ use super::stages::{self, Stage, Tally};
 use super::FieldMerge;
 use crate::indexer::segment_updater::CancelSentinel;
 use crate::schema::VectorOptions;
-use crate::vector::clustering::{decode_row_append, encode_vector, AssignedBatch, IvfCentroids};
+use crate::vector::clustering::{decode_row_append, AssignedBatch, IvfCentroids};
 use crate::vector::distance::{maybe_normalize_bytes, normalize_f32_inplace, NormalizeOutcome};
 use crate::vector::limits::{DECODE_BUDGET_BYTES, ENCODE_TILE_BYTES};
 use crate::vector::storage::metadata::{Slot, SlotType, VectorColMetadata};
@@ -26,33 +26,30 @@ use crate::vector::write::RowAddress;
 use crate::vector::{VectorElement, VectorQuantizationConfig};
 use crate::{DocId, TantivyError};
 
-/// The stored centroid rows, normalized as the field's vectors are.
+/// The stored centroid rows, normalized as the field's vectors are, made in one pass over the
+/// matrix.
 pub(super) fn encode_centroids(
     merge: &FieldMerge,
     centroids: &IvfCentroids,
     num_centroids: usize,
 ) -> crate::Result<Vec<u8>> {
     let opts = merge.opts;
-    let IvfCentroids::F32(centroid_matrix) = centroids;
-    let centroid_rows: Vec<Vec<f32>> = centroid_matrix
-        .values
-        .chunks_exact(opts.dim())
-        .map(|centroid| centroid.to_vec())
-        .collect();
-    let mut centroid_bytes = Vec::with_capacity(num_centroids * opts.bytes_per_vector());
-    for (centroid_ord, centroid) in centroid_rows.iter().enumerate() {
-        let mut bytes = encode_vector(centroid, opts.dim())?;
-        let outcome = maybe_normalize_bytes(opts, &mut bytes);
-        if outcome == NormalizeOutcome::NonFinite {
+    let IvfCentroids::F32(matrix) = centroids;
+    let rows = matrix.values.len() / opts.dim();
+    debug_assert_eq!(rows, num_centroids);
+    let mut bytes = vec![0; rows * opts.bytes_per_vector()];
+    for (to, value) in bytes.as_chunks_mut().0.iter_mut().zip(&matrix.values) {
+        *to = value.to_le_bytes();
+    }
+    for (ord, row) in bytes.chunks_exact_mut(opts.bytes_per_vector()).enumerate() {
+        if maybe_normalize_bytes(opts, row) == NormalizeOutcome::NonFinite {
             log::warn!(
-                "non-finite centroid {centroid_ord} in field '{}' written un-normalized during \
-                 merge",
+                "non-finite centroid {ord} in field '{}' written un-normalized during merge",
                 merge.name,
             );
         }
-        centroid_bytes.extend_from_slice(&bytes);
     }
-    Ok(centroid_bytes)
+    Ok(bytes)
 }
 
 /// Test override of [`DECODE_BUDGET_BYTES`]; 0 keeps the constant. The split into chunks and runs
@@ -93,17 +90,17 @@ pub(super) fn encode_tile_rows(
 /// its clusters, into records the Data entry's blocks are written from, so no source row is read
 /// again.
 ///
-/// Each batch is walked in chunks on the calling thread; a chunk's row copies are grouped by
-/// cluster and encoded on the pool, one prepared centroid per (chunk, cluster) group. A chunk's
-/// copies and the records not yet spilled stay within [`DECODE_BUDGET_BYTES`].
+/// Each batch is walked in chunks on the calling thread; a chunk's row copies are sorted by cluster
+/// and encoded on the pool a tile at a time, each row less its own cluster's centroid. Encoding
+/// rewrites a row in place, so each thread copies the rows of the tile it encodes. The records not
+/// yet spilled stay within their half of [`DECODE_BUDGET_BYTES`].
 pub(super) struct RowEncoder<'a> {
     spec: EncodeSpec<'a>,
-    /// Most row copies one chunk holds decoded.
+    /// Most row copies one chunk encodes: cancellation is polled between chunks.
     chunk_copies: usize,
     runs: RecordRuns<'a>,
     cancel: &'a dyn CancelSentinel,
     copies: Vec<RowCopy>,
-    values: Vec<f32>,
     /// Documents with a primary row.
     pub(super) primaries: usize,
     /// Rows, replicas included.
@@ -173,7 +170,6 @@ impl<'a> RowEncoder<'a> {
             runs,
             cancel: merge.ctx.cancel,
             copies: Vec::new(),
-            values: Vec::new(),
             primaries: 0,
             total: 0,
             encode: Duration::ZERO,
@@ -261,20 +257,13 @@ impl<'a> RowEncoder<'a> {
 
             let encode_start = Instant::now();
             let (copies, after) = rest.split_at(records.len() / spec.layout.len);
-            self.values.clear();
-            self.values.resize(copies.len() * spec.dim, 0.0);
-            let groups = cluster_groups(copies, &mut self.values, records, spec);
-            groups.into_par_iter().try_for_each_init(
-                || EncodeWorkspace {
-                    centroid: Vec::with_capacity(spec.dim),
-                    prepared: PreparedCentroidWorkspace::new(Arc::clone(&spec.plan)),
-                    batch: BatchEncodeWorkspace::with_capacity(
-                        spec.dim,
-                        spec.tile_rows,
-                        &spec.specs,
-                    ),
+            let tiles = copies.par_chunks(spec.tile_rows);
+            let records = records.par_chunks_mut(spec.tile_rows * spec.layout.len);
+            tiles.zip(records).try_for_each_init(
+                || EncodeWorkspace::new(spec),
+                |workspace, (copies, records)| {
+                    workspace.encode(spec, vectors, docs, copies, records)
                 },
-                |workspace, group| group.encode(spec, vectors, docs, workspace),
             )?;
             self.encode += encode_start.elapsed();
             rest = after;
@@ -283,111 +272,110 @@ impl<'a> RowEncoder<'a> {
     }
 }
 
-/// Splits a chunk's copies, sorted by cluster, with their decoded rows and their records, into one
-/// group per cluster.
-fn cluster_groups<'c>(
-    mut copies: &'c [RowCopy],
-    mut values: &'c mut [f32],
-    mut records: &'c mut [u8],
-    spec: &EncodeSpec,
-) -> Vec<ClusterCopies<'c>> {
-    let mut groups = Vec::new();
-    while let Some(first) = copies.first() {
-        let len = copies.partition_point(|copy| copy.cluster == first.cluster);
-        let (group_copies, rest_copies) = copies.split_at(len);
-        let (group_values, rest_values) = std::mem::take(&mut values).split_at_mut(len * spec.dim);
-        let (group_records, rest_records) =
-            std::mem::take(&mut records).split_at_mut(len * spec.layout.len);
-        groups.push(ClusterCopies {
-            cluster: first.cluster,
-            copies: group_copies,
-            values: group_values,
-            records: group_records,
-        });
-        (copies, values, records) = (rest_copies, rest_values, rest_records);
-    }
-    groups
-}
-
 /// One pool thread's encode state.
 struct EncodeWorkspace {
+    /// The centroid of the cluster in hand.
     centroid: Vec<f32>,
-    prepared: PreparedCentroidWorkspace,
+    /// What the centroids leave of the tile's rows.
+    tile: Vec<f32>,
+    /// The tile's centroids as its layers see them, for a field that stores layer constants, and
+    /// past them room for more.
+    prepared: Vec<PreparedCentroidWorkspace>,
+    /// Per row of the tile, its centroid among `prepared`.
+    centroid_of: Vec<u32>,
     batch: BatchEncodeWorkspace,
 }
 
-/// One cluster's copies within a chunk, with their decoded rows and their records.
-struct ClusterCopies<'c> {
-    cluster: u32,
-    copies: &'c [RowCopy],
-    values: &'c mut [f32],
-    records: &'c mut [u8],
-}
+impl EncodeWorkspace {
+    fn new(spec: &EncodeSpec) -> Self {
+        EncodeWorkspace {
+            centroid: Vec::with_capacity(spec.dim),
+            tile: Vec::with_capacity(spec.tile_rows * spec.dim),
+            prepared: Vec::new(),
+            centroid_of: Vec::with_capacity(spec.tile_rows),
+            batch: BatchEncodeWorkspace::with_capacity(spec.dim, spec.tile_rows, &spec.specs),
+        }
+    }
 
-impl ClusterCopies<'_> {
-    /// Copies each row, normalized as the field's vectors are, writes each record's header, then
-    /// encodes the rows in tiles of `tile_rows` against the cluster's prepared centroid and fills
-    /// each record's slot bytes. A row's codes do not depend on the rows that share its tile.
+    /// Encodes a tile of `copies`, sorted by cluster, and fills their `records`: takes each row,
+    /// normalized as the field's vectors are, less its cluster's centroid. A row's codes do not
+    /// depend on the rows that share its tile, whatever cluster they are of.
     fn encode(
-        self,
+        &mut self,
         spec: &EncodeSpec,
         vectors: &[f32],
         docs: &[(RowAddress, DocId)],
-        workspace: &mut EncodeWorkspace,
+        copies: &[RowCopy],
+        records: &mut [u8],
     ) -> crate::Result<()> {
         let dim = spec.dim;
-        let stride = dim * f32::SIZE_BYTES;
-        let record_len = spec.layout.len;
-        workspace.centroid.clear();
-        decode_row_append::<f32>(
-            &spec.centroid_bytes[self.cluster as usize * stride..][..stride],
-            dim,
-            &mut workspace.centroid,
-        )?;
-        let prepared = workspace.prepared.prepare(&workspace.centroid);
-        for ((copy, value), record) in self
-            .copies
-            .iter()
-            .zip(self.values.chunks_exact_mut(dim))
-            .zip(self.records.chunks_exact_mut(record_len))
-        {
-            let row = copy.row as usize;
-            value.copy_from_slice(&vectors[row * dim..(row + 1) * dim]);
-            if spec.normalize {
-                normalize_f32_inplace(value);
+        self.tile.clear();
+        self.centroid_of.clear();
+        let mut headers = records.chunks_exact_mut(spec.layout.len);
+        let clusters = copies.chunk_by(|a, b| a.cluster == b.cluster);
+        for (at, copies) in clusters.enumerate() {
+            let cluster = copies[0].cluster;
+            self.take_centroid(spec, cluster, at)?;
+            for (copy, record) in copies.iter().zip(&mut headers) {
+                let row = copy.row as usize;
+                let first = self.tile.len();
+                self.tile
+                    .extend_from_slice(&vectors[row * dim..(row + 1) * dim]);
+                let values = &mut self.tile[first..];
+                if spec.normalize {
+                    normalize_f32_inplace(values);
+                }
+                for (value, center) in values.iter_mut().zip(&self.centroid) {
+                    *value -= center;
+                }
+                self.centroid_of.push(at as u32);
+                RecordHeader {
+                    cluster,
+                    doc: docs[row].1,
+                    primary: copy.primary,
+                }
+                .write(record);
             }
-            RecordHeader {
-                cluster: copy.cluster,
-                doc: docs[row].1,
-                primary: copy.primary,
-            }
-            .write(record);
         }
-        for (tile, tile_records) in self
-            .values
-            .chunks_mut(spec.tile_rows * dim)
-            .zip(self.records.chunks_mut(spec.tile_rows * record_len))
-        {
-            let rows = tile.len() / dim;
-            let batch = encode_batch_in_place_with_workspace(
-                tile,
-                rows,
-                prepared,
-                &spec.specs,
-                &spec.grids,
-                &mut workspace.batch,
-                spec.scores_by_distance,
-            );
-            debug_assert!(
-                batch.residual_norms_squared.iter().all(|n| n.is_finite())
-                    && batch
-                        .layers
-                        .iter()
-                        .all(|layer| layer.scales.iter().all(|s| s.is_finite())),
-                "a row outside the admitted range reached encode: non-finite residual norm or \
-                 scale"
-            );
-            write_encoded_fields(tile_records, spec, batch);
+        let (prepared, centroid_of) = (&self.prepared, &self.centroid_of);
+        let centroids = |row: usize, layer: usize| {
+            let at = centroid_of[row] as usize;
+            prepared[at].prepared().layer(layer)
+        };
+        let batch = encode_residuals_with_workspace(
+            &mut self.tile,
+            copies.len(),
+            &spec.plan,
+            &spec.specs,
+            &spec.grids,
+            spec.scores_by_distance.then_some(&centroids),
+            &mut self.batch,
+        );
+        debug_assert!(
+            batch.residual_norms_squared.iter().all(|n| n.is_finite())
+                && batch
+                    .layers
+                    .iter()
+                    .all(|layer| layer.scales.iter().all(|s| s.is_finite())),
+            "a row outside the admitted range reached encode: non-finite residual norm or scale"
+        );
+        write_encoded_fields(records, spec, batch);
+        Ok(())
+    }
+
+    /// Decodes `cluster`'s centroid, the `at`-th of the tile, and prepares it as the layers see it
+    /// for a field that stores layer constants.
+    fn take_centroid(&mut self, spec: &EncodeSpec, cluster: u32, at: usize) -> crate::Result<()> {
+        let stride = spec.dim * f32::SIZE_BYTES;
+        self.centroid.clear();
+        let centroid = &spec.centroid_bytes[cluster as usize * stride..][..stride];
+        decode_row_append::<f32>(centroid, spec.dim, &mut self.centroid)?;
+        if spec.scores_by_distance {
+            if self.prepared.len() == at {
+                let room = PreparedCentroidWorkspace::new(Arc::clone(&spec.plan));
+                self.prepared.push(room);
+            }
+            self.prepared[at].prepare(&self.centroid);
         }
         Ok(())
     }
