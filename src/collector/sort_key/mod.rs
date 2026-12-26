@@ -273,6 +273,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_order_by_f64_nan() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let id = schema_builder.add_u64_field("id", FAST);
+        let altitude = schema_builder.add_f64_field("altitude", FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+
+        // One segment per group, so the order is also checked across segments.
+        let segments = [
+            vec![(0_u64, 5.0), (1, f64::NAN), (4, f64::NAN)],
+            vec![(2, f64::INFINITY), (3, 1.0)],
+            vec![(5, f64::NEG_INFINITY)],
+        ];
+        for docs in segments {
+            let mut index_writer = index.writer_for_tests()?;
+            index_writer.set_merge_policy(Box::new(NoMergePolicy));
+            for (doc_id, doc_altitude) in docs {
+                index_writer.add_document(doc!(id => doc_id, altitude => doc_altitude))?;
+            }
+            index_writer.commit()?;
+        }
+
+        let searcher = index.reader()?.searcher();
+        let ids = id_mapping(&searcher);
+        let top_ids = |order: Order| -> crate::Result<Vec<u64>> {
+            let top_collector = TopDocs::with_limit(4)
+                .order_by((SortByStaticFastValue::<f64>::for_field("altitude"), order));
+            Ok(searcher
+                .search(&AllQuery, &top_collector)?
+                .into_iter()
+                .map(|(_altitude, doc)| ids[&doc])
+                .collect())
+        };
+
+        // `NaN` is greater than `Infinity`, and two `NaN` are equal.
+        assert_eq!(top_ids(Order::Desc)?, vec![1, 4, 2, 0]);
+        assert_eq!(top_ids(Order::Asc)?, vec![5, 3, 0, 2]);
+
+        Ok(())
+    }
+
+    #[test]
     fn test_order_by_score() -> crate::Result<()> {
         let index = make_index()?;
 

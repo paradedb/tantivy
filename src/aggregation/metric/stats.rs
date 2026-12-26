@@ -137,6 +137,16 @@ impl IntermediateStats {
 
     /// Merges the other stats intermediate result into self.
     pub fn merge_fruits(&mut self, other: IntermediateStats) {
+        // The `min` and `max` of an empty side are placeholders, not values.
+        if other.count > 0 {
+            if self.count == 0 {
+                self.min = other.min;
+                self.max = other.max;
+            } else {
+                self.min = min_nan_greatest(self.min, other.min);
+                self.max = max_nan_greatest(self.max, other.max);
+            }
+        }
         self.count += other.count;
 
         // Add the sums, then fold the pending compensations into the result, both with an
@@ -154,9 +164,6 @@ impl IntermediateStats {
             self.sum += other.sum;
             self.delta = 0.0;
         }
-
-        self.min = self.min.min(other.min);
-        self.max = self.max.max(other.max);
     }
 
     /// Computes the final stats value.
@@ -187,16 +194,48 @@ impl IntermediateStats {
 
     #[inline]
     pub(in crate::aggregation::metric) fn collect(&mut self, value: f64) {
+        if self.count == 0 {
+            self.min = value;
+            self.max = value;
+        } else {
+            self.min = min_nan_greatest(self.min, value);
+            self.max = max_nan_greatest(self.max, value);
+        }
         self.count += 1;
 
         // kahan algorithm for sum
         let y = value - self.delta;
         let t = self.sum + y;
-        self.delta = (t - self.sum) - y;
+        self.delta = kahan_delta(self.sum, y, t);
         self.sum = t;
+    }
+}
 
-        self.min = self.min.min(value);
-        self.max = self.max.max(value);
+/// The rounding error of `sum + y = t` for the Kahan algorithm. An infinite or `NaN` total has
+/// no error to carry, and the subtraction would turn an infinite total into `NaN`.
+#[inline]
+fn kahan_delta(sum: f64, y: f64, t: f64) -> f64 {
+    if t.is_finite() {
+        (t - sum) - y
+    } else {
+        0.0
+    }
+}
+
+/// The smaller of two values in the order where `NaN` is greater than every other value.
+/// `f64::min` already returns the other operand when one is `NaN`.
+#[inline]
+fn min_nan_greatest(left: f64, right: f64) -> f64 {
+    left.min(right)
+}
+
+/// The greater of two values in the order where `NaN` is greater than every other value.
+#[inline]
+fn max_nan_greatest(left: f64, right: f64) -> f64 {
+    if left.is_nan() || right.is_nan() {
+        f64::NAN
+    } else {
+        left.max(right)
     }
 }
 
@@ -462,12 +501,19 @@ fn collect_stats_slice<const COLUMN_TYPE_ID: u8>(
     let (sum01, err01) = two_sum(l0.sum, l1.sum);
     let (sum23, err23) = two_sum(l2.sum, l3.sum);
     let (sum, err) = two_sum(sum01, sum23);
+    // Every lane holds a value, so no `min` or `max` here is a placeholder.
     stats.merge_fruits(IntermediateStats {
         count: l0.count + l1.count + l2.count + l3.count,
         sum,
         delta: (l0.delta + l1.delta + l2.delta + l3.delta) - (err01 + err23 + err),
-        min: l0.min.min(l1.min).min(l2.min.min(l3.min)),
-        max: l0.max.max(l1.max).max(l2.max.max(l3.max)),
+        min: min_nan_greatest(
+            min_nan_greatest(l0.min, l1.min),
+            min_nan_greatest(l2.min, l3.min),
+        ),
+        max: max_nan_greatest(
+            max_nan_greatest(l0.max, l1.max),
+            max_nan_greatest(l2.max, l3.max),
+        ),
     });
 }
 
@@ -496,6 +542,7 @@ fn collect_stats<const COLUMN_TYPE_ID: u8>(
 mod tests {
     use serde_json::Value;
 
+    use super::IntermediateStats;
     use crate::aggregation::agg_req::{Aggregation, Aggregations};
     use crate::aggregation::agg_result::AggregationResults;
     use crate::aggregation::tests::{
@@ -561,6 +608,75 @@ mod tests {
         super::collect_stats_slice::<F64>(&mut stats, &vals, true);
 
         assert_eq!(stats.finalize().sum, f64::INFINITY);
+    }
+
+    #[test]
+    fn test_collect_stats_slice_keeps_nan_max() {
+        // Lane 1 holds [NaN, 4.0]. The merge of the lanes must not drop its `NaN`.
+        const F64: u8 = columnar::ColumnType::F64 as u8;
+        let vals: Vec<u64> = [1.0, f64::NAN, f64::INFINITY, 2.0, 3.0, 4.0, 5.0, 6.0]
+            .into_iter()
+            .map(|val| {
+                crate::aggregation::f64_to_fastfield_u64(val, &columnar::ColumnType::F64).unwrap()
+            })
+            .collect();
+
+        let mut stats = IntermediateStats::default();
+        super::collect_stats_slice::<F64>(&mut stats, &vals, true);
+        let stats = stats.finalize();
+
+        assert_eq!(stats.min, Some(1.0));
+        assert!(stats.max.unwrap().is_nan());
+    }
+
+    #[test]
+    fn test_stats_min_max_nan_and_infinity() {
+        fn stats_of(values: &[f64]) -> IntermediateStats {
+            let mut stats = IntermediateStats::default();
+            for value in values {
+                stats.collect(*value);
+            }
+            stats
+        }
+
+        // `NaN` is the greatest value. It is the `min` only when no other value exists.
+        let stats = stats_of(&[1.0, f64::NAN, f64::INFINITY]).finalize();
+        assert_eq!(stats.min, Some(1.0));
+        assert!(stats.max.unwrap().is_nan());
+        assert!(stats_of(&[f64::NAN]).finalize().min.unwrap().is_nan());
+
+        // An infinite value is a value, not the placeholder of an empty input.
+        let stats = stats_of(&[f64::INFINITY]).finalize();
+        assert_eq!(stats.min, Some(f64::INFINITY));
+        let stats = stats_of(&[f64::NEG_INFINITY]).finalize();
+        assert_eq!(stats.max, Some(f64::NEG_INFINITY));
+
+        let mut merged = stats_of(&[]);
+        merged.merge_fruits(stats_of(&[f64::INFINITY]));
+        merged.merge_fruits(stats_of(&[]));
+        merged.merge_fruits(stats_of(&[f64::NAN]));
+        let stats = merged.finalize();
+        assert_eq!(stats.min, Some(f64::INFINITY));
+        assert!(stats.max.unwrap().is_nan());
+    }
+
+    #[test]
+    fn test_stats_sum_infinity() {
+        let mut stats = IntermediateStats::default();
+        for value in [1.0, f64::NEG_INFINITY, 2.0] {
+            stats.collect(value);
+        }
+        assert_eq!(stats.finalize().sum, f64::NEG_INFINITY);
+
+        let mut merged = IntermediateStats::default();
+        merged.collect(3.0);
+        merged.merge_fruits(stats);
+        merged.collect(4.0);
+        assert_eq!(merged.finalize().avg, Some(f64::NEG_INFINITY));
+
+        // Opposite infinities have no sum.
+        merged.collect(f64::INFINITY);
+        assert!(merged.finalize().sum.is_nan());
     }
 
     #[test]
