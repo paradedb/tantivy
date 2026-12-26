@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use std::sync::Arc;
 
 use common::{BitSet, CountingWriter, ReadOnlyBitSet};
 use sstable::{SSTable, Streamer, TermOrdinal, VoidSSTable};
@@ -13,9 +14,12 @@ use crate::{BytesColumn, CURRENT_VERSION, MergeRowOrder, ShuffleMergeOrder};
 // Serialize [Dictionary, Column, dictionary num bytes LE]
 // Column: [Column Index, Column Values, column index num bytes LE]
 // Both lengths have the width of `CURRENT_VERSION`, see `Version::len_footer_num_bytes`.
+//
+// `term_bitsets` are the terms used by the rows of a shuffled merge, if they are known already.
 pub fn merge_dict_column(
     column_index: SerializableColumnIndex<'_>,
     bytes_columns: &[Option<BytesColumn>],
+    term_bitsets: Option<Vec<Option<BitSet>>>,
     merge_row_order: &MergeRowOrder,
     codec_types: &[CodecType],
     output: &mut impl Write,
@@ -23,7 +27,8 @@ pub fn merge_dict_column(
     // Serialize dict and generate mapping for values
     let mut output = CountingWriter::wrap(output);
     // TODO !!! Remove useless terms.
-    let term_ord_mapping = serialize_merged_dict(bytes_columns, merge_row_order, &mut output)?;
+    let term_ord_mapping =
+        serialize_merged_dict(bytes_columns, term_bitsets, merge_row_order, &mut output)?;
     let dictionary_num_bytes = output.written_bytes();
     let output = output.finish();
     let remapped_term_ordinals_values = RemappedTermOrdinalsValues {
@@ -154,7 +159,23 @@ fn merge_dict_and_compute_term_ord_mapping(
 
     let mut field_term_streams = Vec::with_capacity(bytes_columns.len());
     for (segment_ord, column_opt) in bytes_columns.iter().enumerate() {
-        if let Some(column) = column_opt {
+        // Plain inputs converted by a merge share one dictionary. It is merged once.
+        let shared_dictionary_segment_ord = column_opt.as_ref().and_then(|column| {
+            bytes_columns[..segment_ord]
+                .iter()
+                .position(|other_column_opt| {
+                    other_column_opt.as_ref().is_some_and(|other_column| {
+                        Arc::ptr_eq(&other_column.dictionary, &column.dictionary)
+                    })
+                })
+        });
+        if let Some(shared_dictionary_segment_ord) = shared_dictionary_segment_ord {
+            term_ord_mapping.add_segment_with_mapping_of(shared_dictionary_segment_ord);
+            field_term_streams.push(TermsWithSegmentOrd {
+                terms: Streamer::empty(),
+                segment_ord,
+            });
+        } else if let Some(column) = column_opt {
             term_ord_mapping.add_segment(column.dictionary.num_terms());
             let terms: Streamer<VoidSSTable> = column.dictionary.stream()?;
             field_term_streams.push(TermsWithSegmentOrd { terms, segment_ord });
@@ -185,55 +206,98 @@ fn merge_dict_and_compute_term_ord_mapping(
 
 fn serialize_merged_dict(
     bytes_columns: &[Option<BytesColumn>],
+    term_bitsets: Option<Vec<Option<BitSet>>>,
     merge_row_order: &MergeRowOrder,
     output: &mut impl Write,
 ) -> io::Result<TermOrdinalMapping> {
-    let mut sstable_builder = sstable::VoidSSTable::writer(output);
-    let term_ord_mapping = match merge_row_order {
-        MergeRowOrder::Stack(_) => merge_dict_and_compute_term_ord_mapping(
-            bytes_columns,
-            |_| true,
-            |term_bytes| sstable_builder.insert(term_bytes, &()),
-        )?,
-        MergeRowOrder::Shuffled(shuffle_merge_order) => {
-            assert_eq!(shuffle_merge_order.alive_bitsets.len(), bytes_columns.len());
-            let mut term_bitsets: Vec<Option<BitSet>> = Vec::with_capacity(bytes_columns.len());
-            for (alive_bitset_opt, bytes_column_opt) in shuffle_merge_order
-                .alive_bitsets
-                .iter()
-                .zip(bytes_columns.iter())
-            {
-                match (alive_bitset_opt, bytes_column_opt) {
-                    (Some(alive_bitset), Some(bytes_column)) => {
-                        let term_bitset = compute_term_bitset(bytes_column, alive_bitset);
-                        term_bitsets.push(Some(term_bitset));
-                    }
-                    _ => {
-                        term_bitsets.push(None);
-                    }
-                }
-            }
-            merge_dict_and_compute_term_ord_mapping(
-                bytes_columns,
-                |merged_terms| is_term_present(&term_bitsets[..], merged_terms),
-                |term_bytes| sstable_builder.insert(term_bytes, &()),
-            )?
-        }
+    let term_bitsets: Option<Vec<Option<BitSet>>> = match merge_row_order {
+        MergeRowOrder::Stack(_) => None,
+        MergeRowOrder::Shuffled(shuffle_merge_order) => Some(
+            term_bitsets
+                .unwrap_or_else(|| compute_term_bitsets(bytes_columns, shuffle_merge_order)),
+        ),
     };
+    let mut sstable_builder = sstable::VoidSSTable::writer(output);
+    let term_ord_mapping = merge_dict_and_compute_term_ord_mapping(
+        bytes_columns,
+        |merged_terms| {
+            term_bitsets
+                .as_deref()
+                .is_none_or(|term_bitsets| is_term_present(term_bitsets, merged_terms))
+        },
+        |term_bytes| sstable_builder.insert(term_bytes, &()),
+    )?;
     sstable_builder.finish()?;
     Ok(term_ord_mapping)
+}
+
+/// Returns the number of terms of the dictionary that `merge_dict_column` writes.
+/// `term_bitsets` are the terms used by the rows of a shuffled merge, `None` for a stacked merge.
+#[cfg(feature = "plain_codec")]
+pub(super) fn count_merged_terms(
+    bytes_columns: &[Option<BytesColumn>],
+    term_bitsets: Option<&[Option<BitSet>]>,
+) -> io::Result<u64> {
+    let mut num_terms: u64 = 0;
+    merge_dict_and_compute_term_ord_mapping(
+        bytes_columns,
+        |merged_terms| {
+            term_bitsets.is_none_or(|term_bitsets| is_term_present(term_bitsets, merged_terms))
+        },
+        |_| {
+            num_terms += 1;
+            Ok(())
+        },
+    )?;
+    Ok(num_terms)
+}
+
+/// Returns, for each input, the term ordinals used by the rows kept by the merge, or `None` if
+/// no row of the input is deleted.
+pub(super) fn compute_term_bitsets(
+    bytes_columns: &[Option<BytesColumn>],
+    shuffle_merge_order: &ShuffleMergeOrder,
+) -> Vec<Option<BitSet>> {
+    assert_eq!(shuffle_merge_order.alive_bitsets.len(), bytes_columns.len());
+    let mut term_bitsets: Vec<Option<BitSet>> = Vec::with_capacity(bytes_columns.len());
+    for (alive_bitset_opt, bytes_column_opt) in shuffle_merge_order
+        .alive_bitsets
+        .iter()
+        .zip(bytes_columns.iter())
+    {
+        match (alive_bitset_opt, bytes_column_opt) {
+            (Some(alive_bitset), Some(bytes_column)) => {
+                let term_bitset = compute_term_bitset(bytes_column, alive_bitset);
+                term_bitsets.push(Some(term_bitset));
+            }
+            _ => {
+                term_bitsets.push(None);
+            }
+        }
+    }
+    term_bitsets
 }
 
 #[derive(Default, Debug)]
 struct TermOrdinalMapping {
     /// Contains the new term ordinals for each segment.
     per_segment_new_term_ordinals: Vec<Vec<TermOrdinal>>,
+    /// The segment whose new term ordinals each segment uses. Segments with the same dictionary
+    /// use the new term ordinals of the first one.
+    mapping_segment_ords: Vec<usize>,
 }
 
 impl TermOrdinalMapping {
     fn add_segment(&mut self, max_term_ord: usize) {
+        self.mapping_segment_ords
+            .push(self.per_segment_new_term_ordinals.len());
         self.per_segment_new_term_ordinals
             .push(vec![TermOrdinal::default(); max_term_ord]);
+    }
+
+    fn add_segment_with_mapping_of(&mut self, segment_ord: usize) {
+        self.mapping_segment_ords.push(segment_ord);
+        self.per_segment_new_term_ordinals.push(Vec::new());
     }
 
     fn register_from_to(&mut self, segment_ord: usize, from_ord: TermOrdinal, to_ord: TermOrdinal) {
@@ -241,10 +305,18 @@ impl TermOrdinalMapping {
     }
 
     fn get_segment(&self, segment_ord: u32) -> &[TermOrdinal] {
-        &self.per_segment_new_term_ordinals[segment_ord as usize]
+        let mapping_segment_ord = self.mapping_segment_ords[segment_ord as usize];
+        &self.per_segment_new_term_ordinals[mapping_segment_ord]
     }
 
     fn into_per_segment_new_term_ordinals(self) -> Vec<Vec<TermOrdinal>> {
-        self.per_segment_new_term_ordinals
+        let mut per_segment_new_term_ordinals = self.per_segment_new_term_ordinals;
+        for (segment_ord, &mapping_segment_ord) in self.mapping_segment_ords.iter().enumerate() {
+            if mapping_segment_ord != segment_ord {
+                per_segment_new_term_ordinals[segment_ord] =
+                    per_segment_new_term_ordinals[mapping_segment_ord].clone();
+            }
+        }
+        per_segment_new_term_ordinals
     }
 }

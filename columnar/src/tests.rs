@@ -12,7 +12,7 @@ use crate::dynamic_column::{DynamicColumn, DynamicColumnHandle};
 use crate::value::{Coerce, NumericalValue};
 use crate::{
     BytesColumn, Cardinality, Column, ColumnarReader, ColumnarWriter, RowAddr, RowId,
-    ShuffleMergeOrder, StackMergeOrder,
+    ShuffleMergeOrder, StackMergeOrder, StrColumnCodec,
 };
 
 #[test]
@@ -493,9 +493,30 @@ fn build_columnar_with_mapping(
     docs: &[Vec<(&'static str, ColumnValue)>],
     old_to_new_row_ids_opt: Option<&[RowId]>,
 ) -> ColumnarReader {
+    build_columnar_with_mapping_and_codec(docs, old_to_new_row_ids_opt, StrColumnCodec::Dictionary)
+}
+
+/// `codec` is the codec of the `Str` and `Bytes` columns.
+fn build_columnar_with_mapping_and_codec(
+    docs: &[Vec<(&'static str, ColumnValue)>],
+    old_to_new_row_ids_opt: Option<&[RowId]>,
+    codec: StrColumnCodec,
+) -> ColumnarReader {
     let num_docs = docs.len() as u32;
     let mut buffer = Vec::new();
     let mut columnar_writer = ColumnarWriter::default();
+    // The codec must be set before the values are recorded.
+    for (column_name, col_val) in docs.iter().flatten() {
+        match col_val {
+            ColumnValue::Str(_) => {
+                columnar_writer.set_str_column_codec(column_name, ColumnType::Str, codec)
+            }
+            ColumnValue::Bytes(_) => {
+                columnar_writer.set_str_column_codec(column_name, ColumnType::Bytes, codec)
+            }
+            _ => {}
+        }
+    }
     for (doc_id, vals) in docs.iter().enumerate() {
         for (column_name, col_val) in vals {
             match *col_val {
@@ -1004,6 +1025,207 @@ fn test_columnar_merge_and_remap(
     .unwrap();
     let merged_columnar = ColumnarReader::open(output).unwrap();
     assert_columnar_eq(&merged_columnar, &expected_merged_columnar, true);
+}
+
+/// Returns the values of each row of a `Str` or `Bytes` column, whatever its codec, and `None`
+/// for other columns.
+#[cfg(feature = "plain_codec")]
+fn str_or_bytes_rows(column: &DynamicColumn, num_rows: RowId) -> Option<Vec<Vec<Vec<u8>>>> {
+    use crate::PlainBytesColumn;
+    let bytes_column_rows = |bytes_column: &BytesColumn| -> Vec<Vec<Vec<u8>>> {
+        (0..num_rows)
+            .map(|row_id| {
+                bytes_column
+                    .term_ords(row_id)
+                    .map(|term_ord| {
+                        let mut value = Vec::new();
+                        bytes_column.ord_to_bytes(term_ord, &mut value).unwrap();
+                        value
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let plain_column_rows = |plain_column: &PlainBytesColumn| -> Vec<Vec<Vec<u8>>> {
+        let mut reader = plain_column.reader();
+        (0..num_rows)
+            .map(|row_id| {
+                let mut row_values: Vec<Vec<u8>> = Vec::new();
+                reader
+                    .for_each_value(row_id, |value| row_values.push(value.to_vec()))
+                    .unwrap();
+                row_values
+            })
+            .collect()
+    };
+    let rows = match column {
+        DynamicColumn::Str(str_column) => bytes_column_rows(&str_column.clone().into()),
+        DynamicColumn::Bytes(bytes_column) => bytes_column_rows(bytes_column),
+        DynamicColumn::PlainStr(plain_str_column) => {
+            plain_column_rows(&plain_str_column.clone().into())
+        }
+        DynamicColumn::PlainBytes(plain_bytes_column) => plain_column_rows(plain_bytes_column),
+        _ => return None,
+    };
+    Some(rows)
+}
+
+/// Same as `assert_columnar_eq` with `lenient_on_numerical_value`, but `Str` and `Bytes` columns
+/// only need the same values, whatever their codec.
+#[cfg(feature = "plain_codec")]
+fn assert_columnar_eq_any_str_codec(left: &ColumnarReader, right: &ColumnarReader) {
+    assert_eq!(left.num_docs(), right.num_docs());
+    let open_columns = |columnar: &ColumnarReader| -> Vec<(String, DynamicColumn)> {
+        let mut columns: Vec<(String, DynamicColumn)> = columnar
+            .list_columns()
+            .unwrap()
+            .into_iter()
+            .map(|(column_name, handle)| (column_name, handle.open().unwrap()))
+            .collect();
+        // The key codes of plain columns are not in column type order.
+        columns.sort_by_key(|(column_name, column)| (column_name.clone(), column.column_type()));
+        columns
+    };
+    let left_columns = open_columns(left);
+    let right_columns = open_columns(right);
+    assert_eq!(left_columns.len(), right_columns.len());
+    for ((left_name, left_column), (right_name, right_column)) in
+        left_columns.iter().zip(right_columns.iter())
+    {
+        assert_eq!(left_name, right_name);
+        match (
+            str_or_bytes_rows(left_column, left.num_docs()),
+            str_or_bytes_rows(right_column, right.num_docs()),
+        ) {
+            (Some(left_rows), Some(right_rows)) => {
+                assert_eq!(left_column.column_type(), right_column.column_type());
+                assert_eq!(
+                    left_column.get_cardinality(),
+                    right_column.get_cardinality()
+                );
+                assert_eq!(left_rows, right_rows);
+            }
+            _ => assert_dyn_column_eq(left_column, right_column, true),
+        }
+    }
+}
+
+#[cfg(feature = "plain_codec")]
+fn str_column_codec_strategy() -> impl Strategy<Value = StrColumnCodec> {
+    prop_oneof![
+        Just(StrColumnCodec::Dictionary),
+        Just(StrColumnCodec::Plain),
+        (0u32..8).prop_map(|min_values_per_term| StrColumnCodec::Auto {
+            min_values_per_term
+        }),
+    ]
+}
+
+// Same as `test_columnar_merge_and_remap_proptest`, with a codec for the `Str` and `Bytes`
+// columns of each input, and a required codec for the merged ones.
+#[cfg(feature = "plain_codec")]
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1000))]
+    #[test]
+    fn test_columnar_merge_and_remap_with_codecs_proptest(
+        (columnar_docs, shuffle_merge_order) in columnar_docs_and_remap(),
+        input_codecs in proptest::collection::vec(str_column_codec_strategy(), 3),
+        required_codec in str_column_codec_strategy(),
+    ) {
+        test_columnar_merge_and_remap_with_codecs(
+            columnar_docs,
+            shuffle_merge_order,
+            &input_codecs,
+            required_codec,
+        );
+    }
+}
+
+#[cfg(feature = "plain_codec")]
+fn test_columnar_merge_and_remap_with_codecs(
+    columnar_docs: Vec<Vec<Vec<(&'static str, ColumnValue)>>>,
+    shuffle_merge_order: Vec<RowAddr>,
+    input_codecs: &[StrColumnCodec],
+    required_codec: StrColumnCodec,
+) {
+    use std::collections::HashSet;
+
+    use crate::ColumnTypeAndCodec;
+    use crate::columnar::resolve_auto_codec;
+
+    let shuffled_rows: Vec<Vec<(&'static str, ColumnValue)>> = shuffle_merge_order
+        .iter()
+        .map(|row_addr| {
+            columnar_docs[row_addr.segment_ord as usize][row_addr.row_id as usize].clone()
+        })
+        .collect();
+    let expected_merged_columnar = build_columnar(&shuffled_rows[..]);
+    let columnar_readers: Vec<ColumnarReader> = columnar_docs
+        .iter()
+        .zip(input_codecs)
+        .map(|(docs, &codec)| build_columnar_with_mapping_and_codec(&docs[..], None, codec))
+        .collect::<Vec<_>>();
+    let columnar_readers_ref: Vec<&ColumnarReader> = columnar_readers.iter().collect();
+    // The `Str` and `Bytes` columns of the merged rows are required with `required_codec`.
+    let required_columns: Vec<(String, ColumnTypeAndCodec)> = expected_merged_columnar
+        .list_columns()
+        .unwrap()
+        .into_iter()
+        .filter(|(_, handle)| handle.str_codec().is_some())
+        .map(|(column_name, handle)| {
+            let column_type_and_codec =
+                ColumnTypeAndCodec::new(handle.column_type(), required_codec).unwrap();
+            (column_name, column_type_and_codec)
+        })
+        .collect();
+    let mut output: Vec<u8> = Vec::new();
+    let segment_num_rows: Vec<RowId> = columnar_docs
+        .iter()
+        .map(|docs| docs.len() as RowId)
+        .collect();
+    let shuffle_merge_order = ShuffleMergeOrder::for_test(&segment_num_rows, shuffle_merge_order);
+    crate::merge_columnar_with_codecs(
+        &columnar_readers_ref[..],
+        &required_columns,
+        shuffle_merge_order.into(),
+        &crate::DEFAULT_CODEC_TYPES,
+        &mut output,
+        || false,
+    )
+    .unwrap();
+    let merged_columnar = ColumnarReader::open(output).unwrap();
+    assert_columnar_eq_any_str_codec(&merged_columnar, &expected_merged_columnar);
+
+    for (column_name, handle) in merged_columnar.list_columns().unwrap() {
+        let Some(merged_codec) = handle.str_codec() else {
+            continue;
+        };
+        let has_plain_input = columnar_readers.iter().any(|columnar_reader| {
+            columnar_reader
+                .read_columns(&column_name)
+                .unwrap()
+                .iter()
+                .any(|input_handle| {
+                    input_handle.column_type() == handle.column_type()
+                        && input_handle.str_codec() == Some(StrColumnCodec::Plain)
+                })
+        });
+        let expected_codec = match required_codec {
+            StrColumnCodec::Plain => StrColumnCodec::Plain,
+            StrColumnCodec::Auto {
+                min_values_per_term,
+            } => {
+                let rows =
+                    str_or_bytes_rows(&handle.open().unwrap(), merged_columnar.num_docs()).unwrap();
+                let num_values = rows.iter().map(Vec::len).sum::<usize>() as u64;
+                let num_terms = rows.iter().flatten().collect::<HashSet<_>>().len() as u64;
+                resolve_auto_codec(min_values_per_term, num_values, num_terms)
+            }
+            StrColumnCodec::Dictionary if has_plain_input => StrColumnCodec::Plain,
+            StrColumnCodec::Dictionary => StrColumnCodec::Dictionary,
+        };
+        assert_eq!(merged_codec, expected_codec, "column `{column_name}`");
+    }
 }
 
 #[test]

@@ -4,6 +4,7 @@ mod merge;
 mod reader;
 mod writer;
 
+pub(crate) use column_type::resolve_auto_codec;
 pub use column_type::{ColumnType, ColumnTypeAndCodec, HasAssociatedColumnType, StrColumnCodec};
 #[cfg(feature = "plain_codec")]
 pub(crate) use format_version::PLAIN_CODEC_VERSION;

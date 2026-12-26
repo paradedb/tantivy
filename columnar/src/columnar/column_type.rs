@@ -66,12 +66,12 @@ impl ColumnType {
 
 /// Codec of the values of a `Str` or `Bytes` column.
 ///
-/// The codec is part of the configuration. It is never detected from the data.
+/// A written column is `Dictionary` or `Plain`. `Auto` is only a requested codec.
 ///
 /// `Dictionary` is also the default encoding of every other column type: with `Dictionary`, the
 /// column key code is the column type code itself (see `ColumnTypeAndCodec::to_code`). For columns
 /// that are not `Str` or `Bytes`, `Dictionary` is the only valid value. APIs that take a codec next
-/// to a column type reject or panic on `Plain` for those columns.
+/// to a column type reject or panic on the other codecs for those columns.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StrColumnCodec {
@@ -82,6 +82,17 @@ pub enum StrColumnCodec {
     ///
     /// Better suited to columns with a high cardinality.
     Plain,
+    /// `Plain` under `min_values_per_term` values per distinct value, else `Dictionary`, for each
+    /// written column and at each merge. Without `plain_codec`, it is `Dictionary`.
+    Auto { min_values_per_term: u32 },
+}
+
+impl StrColumnCodec {
+    /// A plain column makes joins and `GROUP BY` faster up to about 12 values per distinct value.
+    /// Above that, the dictionary is smaller and the speed is about the same.
+    pub const DEFAULT_AUTO: StrColumnCodec = StrColumnCodec::Auto {
+        min_values_per_term: 12,
+    };
 }
 
 impl fmt::Display for StrColumnCodec {
@@ -89,8 +100,23 @@ impl fmt::Display for StrColumnCodec {
         let codec_str = match self {
             StrColumnCodec::Dictionary => "dictionary",
             StrColumnCodec::Plain => "plain",
+            StrColumnCodec::Auto { .. } => "auto",
         };
         write!(f, "{codec_str}")
+    }
+}
+
+/// More terms can only turn `Dictionary` into `Plain`, so a bound of `num_terms` can decide.
+pub(crate) fn resolve_auto_codec(
+    min_values_per_term: u32,
+    num_values: u64,
+    num_terms: u64,
+) -> StrColumnCodec {
+    let is_plain = num_values < u64::from(min_values_per_term).saturating_mul(num_terms);
+    if cfg!(feature = "plain_codec") && is_plain {
+        StrColumnCodec::Plain
+    } else {
+        StrColumnCodec::Dictionary
     }
 }
 
@@ -116,12 +142,13 @@ pub enum ColumnTypeAndCodec {
 }
 
 impl ColumnTypeAndCodec {
-    /// Returns `None` if `codec` is `Plain` and `column_type` is neither `Str` nor `Bytes`.
+    /// Returns `None` if `codec` is not `Dictionary` and `column_type` is neither `Str` nor
+    /// `Bytes`.
     pub fn new(column_type: ColumnType, codec: StrColumnCodec) -> Option<ColumnTypeAndCodec> {
         let column_type_and_codec = match column_type {
             ColumnType::Bytes => ColumnTypeAndCodec::Bytes(codec),
             ColumnType::Str => ColumnTypeAndCodec::Str(codec),
-            _ if codec == StrColumnCodec::Plain => return None,
+            _ if codec != StrColumnCodec::Dictionary => return None,
             ColumnType::I64 => ColumnTypeAndCodec::I64,
             ColumnType::U64 => ColumnTypeAndCodec::U64,
             ColumnType::F64 => ColumnTypeAndCodec::F64,
@@ -163,6 +190,10 @@ impl ColumnTypeAndCodec {
     /// The code is the column type code, except for plain-encoded columns, which also have the
     /// `0x10` bit set: plain `Bytes` is `0x13`, plain `Str` is `0x14`.
     pub(crate) fn to_code(self) -> u8 {
+        debug_assert!(
+            !matches!(self.str_codec(), Some(StrColumnCodec::Auto { .. })),
+            "`Auto` is resolved before a column is written"
+        );
         let column_type_code = self.column_type().to_code();
         if self.is_plain() {
             PLAIN_CODEC_KEY_CODE_FLAG | column_type_code
@@ -359,6 +390,15 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<StrColumnCodec>(serde_json::json!("dictionary")).unwrap(),
             StrColumnCodec::Dictionary
+        );
+        let auto_json = serde_json::json!({ "auto": { "min_values_per_term": 12 } });
+        assert_eq!(
+            serde_json::to_value(StrColumnCodec::DEFAULT_AUTO).unwrap(),
+            auto_json
+        );
+        assert_eq!(
+            serde_json::from_value::<StrColumnCodec>(auto_json).unwrap(),
+            StrColumnCodec::DEFAULT_AUTO
         );
     }
 

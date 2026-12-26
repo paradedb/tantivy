@@ -154,7 +154,8 @@ impl BytesOptions {
     /// The field also becomes a fast field.
     ///
     /// The plain codec stores the values without term ordinals. It is better suited to fields
-    /// with a high cardinality.
+    /// with a high cardinality. The auto codec picks one of the two for each segment, from its
+    /// values.
     #[must_use]
     pub fn set_fast_codec(mut self, codec: StrColumnCodec) -> BytesOptions {
         self.fast = Some(codec);
