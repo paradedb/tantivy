@@ -1,6 +1,7 @@
 //! Blocks storing their values as is.
 //!
-//! Used for small blocks, and for blocks that OnPair16 does not make smaller.
+//! Used for small blocks, and for blocks that OnPair16 does not make smaller, unless the block is a
+//! fixed block.
 //!
 //! ```text
 //! offset  size          field
@@ -73,8 +74,8 @@ impl RawBlock {
         }
     }
 
-    /// Appends the bytes of the value at position `slot` in the block to `output`.
-    pub(super) fn append_value(&self, slot: u32, output: &mut Vec<u8>) {
+    /// Returns the bytes of the value at position `slot` in the block.
+    pub(super) fn value(&self, slot: u32) -> &[u8] {
         let block_bytes = self.bytes.as_slice();
         let (start, end) = self.byte_offsets.get_pair(block_bytes, slot);
         let value_bytes = &block_bytes[self.values_start..];
@@ -84,7 +85,7 @@ impl RawBlock {
             start <= end && end <= value_bytes.len(),
             "invalid value offsets in raw plain block"
         );
-        output.extend_from_slice(&value_bytes[start..end]);
+        &value_bytes[start..end]
     }
 
     /// Appends the values at positions `slots` to `data`, and the end of each one in `data` to
@@ -142,9 +143,7 @@ mod tests {
         assert_eq!(block_bytes[0], BLOCK_KIND_RAW);
         let raw_block = RawBlock::open(OwnedBytes::new(block_bytes), values.len() as u32);
         for (slot, expected_value) in values.iter().enumerate() {
-            let mut value = Vec::new();
-            raw_block.append_value(slot as u32, &mut value);
-            assert_eq!(&value, expected_value);
+            assert_eq!(raw_block.value(slot as u32), expected_value);
         }
     }
 }
