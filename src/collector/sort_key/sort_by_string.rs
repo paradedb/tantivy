@@ -100,10 +100,10 @@ impl SegmentSortKeyComputer for ByStringColumnSegmentSortKeyComputer {
 mod tests {
     use columnar::StrColumnCodec;
 
-    use crate::collector::sort_key::SortByBytes;
+    use crate::collector::sort_key::{ComparatorEnum, SortByErasedType};
     use crate::collector::TopDocs;
     use crate::query::AllQuery;
-    use crate::schema::{BytesOptions, Schema, TextOptions};
+    use crate::schema::{Schema, TextOptions};
     use crate::{Index, IndexWriter, Order};
 
     #[test]
@@ -113,14 +113,10 @@ mod tests {
             "text",
             TextOptions::default().set_fast_codec(StrColumnCodec::Plain),
         );
-        let bytes_field = schema_builder.add_bytes_field(
-            "bytes",
-            BytesOptions::default().set_fast_codec(StrColumnCodec::Plain),
-        );
         let index = Index::create_in_ram(schema_builder.build());
         let mut index_writer: IndexWriter = index.writer_for_tests().unwrap();
         index_writer
-            .add_document(doc!(text_field => "hello", bytes_field => b"world".to_vec()))
+            .add_document(doc!(text_field => "hello"))
             .unwrap();
         index_writer.commit().unwrap();
         let searcher = index.reader().unwrap().searcher();
@@ -132,12 +128,12 @@ mod tests {
             "{string_error}"
         );
 
-        let by_bytes =
-            TopDocs::with_limit(10).order_by((SortByBytes::for_field("bytes"), Order::Asc));
-        let bytes_error = searcher.search(&AllQuery, &by_bytes).unwrap_err();
+        let by_erased_type = TopDocs::with_limit(10)
+            .order_by((SortByErasedType::for_field("text"), ComparatorEnum::Natural));
+        let erased_error = searcher.search(&AllQuery, &by_erased_type).unwrap_err();
         assert!(
-            bytes_error.to_string().contains("plain codec"),
-            "{bytes_error}"
+            erased_error.to_string().contains("plain codec"),
+            "{erased_error}"
         );
     }
 }
