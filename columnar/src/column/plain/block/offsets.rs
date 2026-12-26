@@ -18,6 +18,8 @@
 //!
 //! `num_blocks = num_vals.div_ceil(BLOCK_SIZE)` and `num_deltas = num_vals - num_blocks`.
 
+use std::ops::Range;
+
 use tantivy_bitpacker::{BitPacker, BitUnpacker, compute_num_bits};
 
 use super::read_u32;
@@ -190,6 +192,36 @@ impl BlockOffsets {
             ((base0 as u32).wrapping_add(delta0), base1 as u32)
         }
     }
+
+    /// Calls `callback` with `offsets[idx]` for each `idx` of `idxs`, in order.
+    ///
+    /// Precondition: `block_bytes` is the same buffer passed to `open`, and
+    /// `idxs.end <= num_vals`.
+    pub(super) fn for_each(
+        &self,
+        block_bytes: &[u8],
+        idxs: Range<u32>,
+        mut callback: impl FnMut(u32),
+    ) {
+        assert!(idxs.end <= self.num_vals, "offset idx out of range");
+        let bases = &block_bytes[self.bases_start..self.deltas_start];
+        let deltas = &block_bytes[self.deltas_start..self.end];
+        let mut idx = idxs.start;
+        while idx < idxs.end {
+            let block_id = idx / BLOCK_SIZE;
+            let base = self.base_unpacker.get(block_id, bases) as u32;
+            if idx.is_multiple_of(BLOCK_SIZE) {
+                callback(base);
+                idx += 1;
+            }
+            let block_end = ((block_id + 1) * BLOCK_SIZE).min(idxs.end);
+            while idx < block_end {
+                let delta = self.delta_unpacker.get(idx - block_id - 1, deltas) as u32;
+                callback(base.wrapping_add(delta));
+                idx += 1;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -211,6 +243,14 @@ mod tests {
                 "mismatch at idx {i} for len {}",
                 offsets.len()
             );
+        }
+        for start in [0, 1, 7, 8, 9] {
+            let idxs = start.min(offsets.len())..offsets.len();
+            let mut decoded = Vec::new();
+            reader.for_each(&buf, idxs.start as u32..idxs.end as u32, |offset| {
+                decoded.push(offset)
+            });
+            assert_eq!(decoded, &offsets[idxs]);
         }
     }
 

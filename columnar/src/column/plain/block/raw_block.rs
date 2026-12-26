@@ -11,6 +11,7 @@
 //! ```
 
 use std::io;
+use std::ops::Range;
 
 use common::OwnedBytes;
 
@@ -84,6 +85,44 @@ impl RawBlock {
             "invalid value offsets in raw plain block"
         );
         output.extend_from_slice(&value_bytes[start..end]);
+    }
+
+    /// Appends the values at positions `slots` to `data`, and the end of each one in `data` to
+    /// `end_offsets`.
+    pub(super) fn append_value_range(
+        &self,
+        slots: Range<u32>,
+        data: &mut Vec<u8>,
+        end_offsets: &mut Vec<u32>,
+    ) {
+        if slots.is_empty() {
+            return;
+        }
+        let block_bytes = self.bytes.as_slice();
+        let value_bytes = &block_bytes[self.values_start..];
+        let data_start = data.len();
+        let mut range_start = 0u32;
+        let mut range_end = 0u32;
+        let mut is_first = true;
+        self.byte_offsets
+            .for_each(block_bytes, slots.start..slots.end + 1, |offset| {
+                if is_first {
+                    is_first = false;
+                    range_start = offset;
+                } else {
+                    assert!(
+                        range_end <= offset,
+                        "invalid value offsets in raw plain block"
+                    );
+                    end_offsets.push((data_start + (offset - range_start) as usize) as u32);
+                }
+                range_end = offset;
+            });
+        assert!(
+            range_end as usize <= value_bytes.len(),
+            "invalid value offsets in raw plain block"
+        );
+        data.extend_from_slice(&value_bytes[range_start as usize..range_end as usize]);
     }
 }
 

@@ -26,6 +26,12 @@
 //!     on the production matrix. Useful when iterating on the bitset scorer or comparing batched vs
 //!     direct dictionary lookups.
 //!
+//!   - `plain` (~6 min): a `Bytes` field with 16-byte keys under the dictionary codec and under the
+//!     plain codec. N=1M, D ∈ {1, 10, 100}, K ∈ {100, 1K, 10K, 100K}. Runs an explicit term set
+//!     (planner default, then the scan and the postings forced on the plain field and on a `u64`
+//!     field), a `TermPredicateQuery`, and the same predicate behind a driver that matches 1% of
+//!     the docs. Needs `--features quickwit,plain_codec`.
+//!
 //! # Corpus shapes
 //!
 //! `D` is the average number of documents per distinct value.
@@ -189,12 +195,14 @@ const TIER_SMOKE: &str = "smoke";
 const TIER_PRODUCTION: &str = "production";
 const TIER_COST_MODEL: &str = "cost_model";
 const TIER_COMPARE: &str = "compare";
+const TIER_PLAIN: &str = "plain";
 
 fn bench_tier() -> &'static str {
     match std::env::var("TERM_SET_BENCH_TIER").as_deref() {
         Ok(TIER_PRODUCTION) => TIER_PRODUCTION,
         Ok(TIER_COST_MODEL) => TIER_COST_MODEL,
         Ok(TIER_COMPARE) => TIER_COMPARE,
+        Ok(TIER_PLAIN) => TIER_PLAIN,
         _ => TIER_SMOKE,
     }
 }
@@ -1078,11 +1086,270 @@ fn register_compare_cell(
     }
 }
 
+/// A 16-byte key with no shared prefix, like a `uuid`.
+#[cfg(all(feature = "quickwit", feature = "plain_codec"))]
+fn key_bytes(value: u64) -> [u8; 16] {
+    fn splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+    let high = splitmix64(value);
+    let low = splitmix64(high ^ value);
+    let mut key = [0u8; 16];
+    key[..8].copy_from_slice(&high.to_be_bytes());
+    key[8..].copy_from_slice(&low.to_be_bytes());
+    key
+}
+
+#[cfg(all(feature = "quickwit", feature = "plain_codec"))]
+struct BytesCorpus {
+    searcher: Searcher,
+    dictionary_field: Field,
+    plain_field: Field,
+    numeric_field: Field,
+    driver_field: Field,
+}
+
+/// `N` docs with the key `key_bytes(i / d)` in a dictionary field and in a plain field, and
+/// `i / d` in a `u64` field. One doc in 100 has the driver term `rare`.
+#[cfg(all(feature = "quickwit", feature = "plain_codec"))]
+fn build_bytes_corpus(n: u64, d: u64) -> BytesCorpus {
+    use columnar::StrColumnCodec;
+    use tantivy::schema::{BytesOptions, STRING};
+    use tantivy::TantivyDocument;
+
+    let mut sb = SchemaBuilder::new();
+    let dictionary_field = sb.add_bytes_field(
+        "dictionary",
+        BytesOptions::default().set_indexed().set_fast(),
+    );
+    let plain_field = sb.add_bytes_field(
+        "plain",
+        BytesOptions::default()
+            .set_indexed()
+            .set_fast_codec(StrColumnCodec::Plain),
+    );
+    let numeric_field = sb.add_u64_field(
+        "numeric",
+        NumericOptions::default().set_indexed().set_fast(),
+    );
+    let driver_field = sb.add_text_field("driver", STRING);
+    let index = Index::builder().schema(sb.build()).create_in_ram().unwrap();
+    {
+        let mut writer = index.writer_with_num_threads(1, 500_000_000).unwrap();
+        for i in 0..n {
+            let key = key_bytes(i / d);
+            let mut document = TantivyDocument::default();
+            document.add_bytes(dictionary_field, &key);
+            document.add_bytes(plain_field, &key);
+            document.add_u64(numeric_field, i / d);
+            document.add_text(driver_field, if i % 100 == 0 { "rare" } else { "common" });
+            writer.add_document(document).unwrap();
+        }
+        writer.commit().unwrap();
+    }
+    let reader = index
+        .reader_builder()
+        .reload_policy(ReloadPolicy::Manual)
+        .try_into()
+        .unwrap();
+    BytesCorpus {
+        searcher: reader.searcher(),
+        dictionary_field,
+        plain_field,
+        numeric_field,
+        driver_field,
+    }
+}
+
+/// Membership in a hash set, with no key count for the planner, like a join filter.
+#[cfg(all(feature = "quickwit", feature = "plain_codec"))]
+#[derive(Debug)]
+struct KeySetPredicate(std::collections::HashSet<[u8; 16]>);
+
+#[cfg(all(feature = "quickwit", feature = "plain_codec"))]
+impl tantivy::query::TermPredicate for KeySetPredicate {
+    fn filter_bytes(&self, data: &[u8], offsets: &[u32], out: &mut [tantivy::query::TinySet]) {
+        for (idx, value_bounds) in offsets.windows(2).enumerate() {
+            let value = &data[value_bounds[0] as usize..value_bounds[1] as usize];
+            if <[u8; 16]>::try_from(value).is_ok_and(|key| self.0.contains(&key)) {
+                out[idx / 64].insert_mut((idx % 64) as u32);
+            }
+        }
+    }
+
+    fn filter_monotonic_u64s(
+        &self,
+        _col_type: columnar::ColumnType,
+        _values: &[u64],
+        _out: &mut [tantivy::query::TinySet],
+    ) {
+    }
+
+    fn probe_cost(&self) -> tantivy::ProbeCost {
+        tantivy::ProbeCost::per_doc(5)
+    }
+}
+
+#[cfg(all(feature = "quickwit", feature = "plain_codec"))]
+fn run_bytes_term_set(
+    searcher: &Searcher,
+    field: Field,
+    keys: &[[u8; 16]],
+    cfg: TermSetStrategyConfig,
+) -> usize {
+    let query =
+        FastFieldTermSetQuery::new(keys.iter().map(|key| Term::from_field_bytes(field, key)))
+            .with_strategy_config(cfg);
+    searcher.search(&query, &Count).unwrap()
+}
+
+#[cfg(all(feature = "quickwit", feature = "plain_codec"))]
+fn run_plain_tier() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Arc;
+
+    use tantivy::query::TermPredicateQuery;
+
+    let n: u64 = 1_000_000;
+    let mut runner = BenchRunner::new();
+    for d in [1u64, 10, 100] {
+        let distinct = n / d;
+        let corpus = build_bytes_corpus(n, d);
+        let mut group = runner.new_group();
+        group.set_name(format!("plain n={n} d={d}"));
+        group.set_input_size(n as usize);
+        for k in [100usize, 1_000, 10_000, 100_000] {
+            if k as u64 > distinct {
+                continue;
+            }
+            let key_ids = sample_terms(distinct, k, 7);
+            let keys: Vec<[u8; 16]> = key_ids.iter().copied().map(key_bytes).collect();
+
+            let sink = Arc::new(AtomicU8::new(StrategyTag::None as u8));
+            let probe_cfg = TermSetStrategyConfig {
+                strategy_sink: Some(sink.clone()),
+                ..TermSetStrategyConfig::default()
+            };
+            let pick = |query: &dyn Query| {
+                sink.store(StrategyTag::None as u8, Ordering::Relaxed);
+                searcher_count(&corpus.searcher, query);
+                StrategyTag::try_from(sink.load(Ordering::Relaxed)).unwrap()
+            };
+            let predicate = Arc::new(KeySetPredicate(keys.iter().copied().collect()));
+            let predicate_query = |field: Field, cfg: TermSetStrategyConfig| {
+                TermPredicateQuery::new(field, predicate.clone()).with_strategy_config(cfg)
+            };
+            let driven_query = |field: Field, cfg: TermSetStrategyConfig| {
+                BooleanQuery::new(vec![
+                    (
+                        Occur::Must,
+                        Box::new(TermQuery::new(
+                            Term::from_field_text(corpus.driver_field, "rare"),
+                            IndexRecordOption::Basic,
+                        )) as Box<dyn Query>,
+                    ),
+                    (Occur::Must, Box::new(predicate_query(field, cfg))),
+                ])
+            };
+            for (codec, field) in [
+                ("dictionary", corpus.dictionary_field),
+                ("plain", corpus.plain_field),
+            ] {
+                let terms_query = FastFieldTermSetQuery::new(
+                    keys.iter().map(|key| Term::from_field_bytes(field, key)),
+                )
+                .with_strategy_config(probe_cfg.clone());
+                let terms_pick = pick(&terms_query);
+                let predicate_pick = pick(&predicate_query(field, probe_cfg.clone()));
+                let driven_pick = pick(&driven_query(field, probe_cfg.clone()));
+                eprintln!(
+                    "BENCH_PICK cell=plain d={d} k={k} codec={codec} terms={terms_pick:?} \
+                     predicate={predicate_pick:?} driven_predicate={driven_pick:?}"
+                );
+            }
+
+            let term_set_runs = [
+                (
+                    "dictionary",
+                    corpus.dictionary_field,
+                    TermSetStrategyConfig::default(),
+                ),
+                (
+                    "plain",
+                    corpus.plain_field,
+                    TermSetStrategyConfig::default(),
+                ),
+                ("plain_scan_forced", corpus.plain_field, cfg_force_linear()),
+                (
+                    "plain_postings_forced",
+                    corpus.plain_field,
+                    cfg_force_bitset_real(),
+                ),
+            ];
+            for (label, field, cfg) in term_set_runs {
+                let searcher = corpus.searcher.clone();
+                let keys = keys.clone();
+                group.register(format!("k={k} terms run={label}"), move |_| {
+                    black_box(run_bytes_term_set(&searcher, field, &keys, cfg.clone()))
+                });
+            }
+            // The density thresholds are calibrated on a `u64` column.
+            for (label, cfg) in [
+                ("u64_scan_forced", cfg_force_linear()),
+                ("u64_postings_forced", cfg_force_bitset_real()),
+            ] {
+                let searcher = corpus.searcher.clone();
+                let numeric_field = corpus.numeric_field;
+                let key_ids = key_ids.clone();
+                group.register(format!("k={k} terms run={label}"), move |_| {
+                    let query = FastFieldTermSetQuery::new(
+                        key_ids
+                            .iter()
+                            .map(|&id| Term::from_field_u64(numeric_field, id)),
+                    )
+                    .with_strategy_config(cfg.clone());
+                    black_box(searcher_count(&searcher, &query))
+                });
+            }
+            for (label, field) in [
+                ("dictionary", corpus.dictionary_field),
+                ("plain", corpus.plain_field),
+            ] {
+                let searcher = corpus.searcher.clone();
+                let query = predicate_query(field, TermSetStrategyConfig::default());
+                group.register(format!("k={k} predicate run={label}"), move |_| {
+                    black_box(searcher_count(&searcher, &query))
+                });
+                let searcher = corpus.searcher.clone();
+                let query = driven_query(field, TermSetStrategyConfig::default());
+                group.register(format!("k={k} driven_predicate run={label}"), move |_| {
+                    black_box(searcher_count(&searcher, &query))
+                });
+            }
+        }
+        group.run();
+    }
+}
+
+#[cfg(all(feature = "quickwit", feature = "plain_codec"))]
+fn searcher_count(searcher: &Searcher, query: &dyn Query) -> usize {
+    searcher.search(query, &Count).unwrap()
+}
+
+#[cfg(not(all(feature = "quickwit", feature = "plain_codec")))]
+fn run_plain_tier() {
+    eprintln!("plain tier requires `--features quickwit,plain_codec`");
+}
+
 fn main() {
     match bench_tier() {
         TIER_PRODUCTION => run_production_tier(),
         TIER_COST_MODEL => run_cost_model_tier(),
         TIER_COMPARE => run_compare_tier(),
+        TIER_PLAIN => run_plain_tier(),
         _ => run_smoke_tier(),
     }
 }
