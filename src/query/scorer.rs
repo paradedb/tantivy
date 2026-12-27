@@ -4,6 +4,7 @@ use common::TinySet;
 use downcast_rs::impl_downcast;
 
 use crate::docset::{DocSet, DocSetCost, SeekDangerResult};
+use crate::query::Bm25Pruning;
 use crate::{DocId, Score, TERMINATED};
 
 /// Scored set of documents matching a query within a specific segment.
@@ -270,6 +271,7 @@ pub struct BasicPruningScorer {
 }
 impl BasicPruningScorer {
     pub fn new(scorer: Box<dyn Scorer>, threshold: Score) -> Self {
+        Bm25Pruning::record(|p| p.basic = true);
         let mut pruning = Self {
             scorer,
             threshold,

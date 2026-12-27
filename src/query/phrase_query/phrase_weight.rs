@@ -7,7 +7,7 @@ use crate::postings::SegmentPostings;
 use crate::query::bm25::Bm25Weight;
 use crate::query::explanation::does_not_match;
 use crate::query::scorer::PruningScorer;
-use crate::query::{EmptyScorer, Explanation, Scorer, Weight};
+use crate::query::{Bm25Pruning, EmptyScorer, Explanation, Scorer, Weight};
 use crate::schema::{IndexRecordOption, Term};
 use crate::{DocId, DocSet, Score, TERMINATED};
 
@@ -156,6 +156,7 @@ impl Weight for PhraseWeight {
                     block_max_weight,
                 )))
             } else {
+                Bm25Pruning::record(|p| p.basic = true);
                 scorer.set_threshold(init_threshold);
                 scorer.seek(scorer.doc());
                 Ok(Box::new(scorer))
