@@ -18,7 +18,9 @@ use measure_time::debug_time;
 use crate::directory::{Directory, WritePtr};
 use crate::fastfield::{FastFieldReaders, FastFieldsWriter};
 use crate::index::{SegmentComponent, SegmentReader};
+use crate::indexer::cancel::extend_cancellable;
 use crate::indexer::doc_id_mapping::{DocIdMapping, MappingType, SegmentDocIdMapping};
+use crate::indexer::segment_updater::CancelSentinel;
 use crate::plugin::{
     MergePhase, PluginMergeContext, PluginWriter, PluginWriterContext, SegmentPlugin,
 };
@@ -58,9 +60,11 @@ impl SegmentPlugin for FastFieldsPlugin {
             .collect();
         let required_columns = extract_fast_field_required_columns(ctx.schema, &columnars)?;
 
-        // Clone the doc_id_mapping since convert_to_merge_order consumes it by value
-        let doc_id_mapping = ctx.doc_id_mapping.clone();
-        let merge_row_order = convert_to_merge_order(&columnars[..], doc_id_mapping);
+        let merge_row_order =
+            convert_to_merge_order(&columnars[..], ctx.doc_id_mapping, ctx.cancel)?;
+        if ctx.cancel.wants_cancel() {
+            return Err(crate::TantivyError::Cancelled);
+        }
 
         let cancel = ctx.cancel;
         columnar::merge_columnar_with_codecs(
@@ -171,23 +175,25 @@ impl PluginWriter for FastFieldsPluginWriter {
 
 fn convert_to_merge_order(
     columnars: &[&ColumnarReader],
-    doc_id_mapping: SegmentDocIdMapping,
-) -> MergeRowOrder {
+    doc_id_mapping: &SegmentDocIdMapping,
+    cancel: &dyn CancelSentinel,
+) -> crate::Result<MergeRowOrder> {
     match doc_id_mapping.mapping_type() {
-        MappingType::Stacked => MergeRowOrder::Stack(StackMergeOrder::stack(columnars)),
+        MappingType::Stacked => Ok(MergeRowOrder::Stack(StackMergeOrder::stack(columnars))),
         MappingType::StackedWithDeletes | MappingType::Shuffled => {
-            let new_row_id_to_old_row_id: Vec<RowAddr> = doc_id_mapping
+            let row_addrs = doc_id_mapping
                 .new_doc_id_to_old_doc_addr
-                .into_iter()
+                .iter()
                 .map(|doc_addr| RowAddr {
                     segment_ord: doc_addr.segment_ord,
                     row_id: doc_addr.doc_id,
-                })
-                .collect();
-            MergeRowOrder::Shuffled(ShuffleMergeOrder {
+                });
+            let mut new_row_id_to_old_row_id = Vec::new();
+            extend_cancellable(&mut new_row_id_to_old_row_id, row_addrs, cancel)?;
+            Ok(MergeRowOrder::Shuffled(ShuffleMergeOrder {
                 new_row_id_to_old_row_id,
-                alive_bitsets: doc_id_mapping.alive_bitsets,
-            })
+                alive_bitsets: doc_id_mapping.alive_bitsets.clone(),
+            }))
         }
     }
 }

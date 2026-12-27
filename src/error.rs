@@ -142,7 +142,17 @@ pub enum TantivyError {
 
 impl From<io::Error> for TantivyError {
     fn from(io_err: io::Error) -> TantivyError {
+        // A crate below tantivy, such as `columnar`, can only report a cancellation as an
+        // `io::Error`.
+        if common::cancel::is_cancelled(&io_err) {
+            return TantivyError::Cancelled;
+        }
         TantivyError::IoError(Arc::new(io_err))
+    }
+}
+impl From<common::cancel::Cancelled> for TantivyError {
+    fn from(_: common::cancel::Cancelled) -> TantivyError {
+        TantivyError::Cancelled
     }
 }
 impl From<DataCorruption> for TantivyError {
