@@ -66,6 +66,8 @@ pub(crate) struct RouterClusters<'a> {
     selected_docs: Vec<DocId>,
     counters: RouterCounters,
     visited: BitSet,
+    current_rank: u32,
+    current_cluster_rows: usize,
 }
 
 impl<'a> RouterClusters<'a> {
@@ -92,6 +94,8 @@ impl<'a> RouterClusters<'a> {
             selected_docs: Vec::new(),
             counters: RouterCounters::default(),
             visited: BitSet::with_max_value(index.num_clusters() as u32),
+            current_rank: 0,
+            current_cluster_rows: 0,
         }
     }
 
@@ -110,8 +114,8 @@ impl<'a> RouterClusters<'a> {
         self.ranked = ranked;
     }
 
-    pub(crate) fn exhausted(&self) -> bool {
-        self.meter.exhausted()
+    pub(crate) fn exhausted_at(&self, rank: u32) -> bool {
+        self.meter.exhausted_at(rank)
     }
 
     /// Prepares this segment for a global search across multiple segments.
@@ -144,8 +148,11 @@ impl<'a> RouterClusters<'a> {
     ) -> crate::Result<Option<ClusterRows<'_>>> {
         let Candidate { sim, node } = candidate;
         let cluster = node as usize;
-        self.meter.open();
-        let rows = 0..self.open_cluster(cluster)?;
+        self.current_rank = 0;
+        self.meter.open(0);
+        let cluster_rows = self.open_cluster(cluster)?;
+        self.current_cluster_rows = cluster_rows;
+        let rows = 0..cluster_rows;
         if rows.is_empty() {
             self.skip_empty();
             return Ok(None);
@@ -236,21 +243,24 @@ impl ClusterSource for RouterClusters<'_> {
         loop {
             let next = {
                 let _routing = enter_vector_stage(VectorStage::Routing);
-                self.ranked.next()
+                self.ranked.next_ranked()
             };
-            let Some(Candidate { sim, node }) = next else {
+            let Some((Candidate { sim, node }, rank)) = next else {
                 return Ok(None);
             };
             if !self.visited.insert(node) {
                 continue;
             }
-            if !self.controller.admit(&self.meter) {
+            if !self.controller.admit(&self.meter, rank) {
                 return Ok(None);
             }
             let cluster = node as usize;
+            self.current_rank = rank;
 
-            self.meter.open();
-            let rows = 0..self.open_cluster(cluster)?;
+            self.meter.open(rank);
+            let cluster_rows = self.open_cluster(cluster)?;
+            self.current_cluster_rows = cluster_rows;
+            let rows = 0..cluster_rows;
             if rows.is_empty() {
                 self.skip_empty();
                 continue;
@@ -273,7 +283,8 @@ impl ClusterSource for RouterClusters<'_> {
     }
 
     fn admitted(&mut self, rows: usize) -> crate::Result<()> {
-        self.meter.rows(rows);
+        self.meter
+            .rows(self.current_rank, rows, self.current_cluster_rows);
         self.counters.eligible += rows;
         self.counters.postings_row += 1;
         Ok(())

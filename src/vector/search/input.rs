@@ -5,7 +5,7 @@ use crate::index::{SegmentId, SegmentReader};
 use crate::query::Weight;
 use crate::schema::Field;
 use crate::vector::filter::{DocFilter, FilterMatches};
-use crate::vector::router::candidate::Candidate;
+use crate::vector::router::candidate::RankedCluster;
 use crate::vector::search::segment::plan::{located_cap, PlanReport, ScanInput};
 use crate::vector::search::source::controller::{SharedVectorWork, WorkBudget, WorkUnits};
 use crate::vector::telemetry::{measure, StageTotals};
@@ -250,7 +250,7 @@ impl PreparedVectorSearch {
     /// order in this process.
     pub fn with_candidates(
         mut self,
-        candidates: Vec<Candidate<ClusterRef>>,
+        candidates: Vec<RankedCluster>,
         shared_work: Option<Arc<dyn SharedVectorWork>>,
     ) -> Result<VectorScanInputs> {
         let cluster_counts: HashMap<_, _> = self
@@ -314,7 +314,7 @@ impl PreparedVectorSearch {
 #[derive(Clone)]
 pub struct VectorScanInputs {
     pub(crate) prepared: PreparedVectorSearch,
-    pub(crate) candidates: Vec<Candidate<ClusterRef>>,
+    pub(crate) candidates: Vec<RankedCluster>,
     /// Plans of the routed segments that received no candidate.
     pub(crate) unplanned: HashMap<SegmentOrdinal, PlanReport>,
     pub(crate) routing_stats: HashMap<SegmentOrdinal, crate::vector::VectorRoutingStats>,
@@ -574,6 +574,97 @@ mod tests {
             .is_err());
         let fruit = collector.collect_segment(weight.as_ref(), 7, &segments[0].reader)?;
         assert_eq!(collector.merge_fruits(vec![fruit])?.results.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_work_preserves_serial_clusters_in_any_segment_order() -> Result<()> {
+        let fixture = FixtureSpec::clustered(Metric::L2, 32, 16, 2048)
+            .segments(2)
+            .label("matches", |i| i % 4 == 0)
+            .build()?;
+        let searcher = fixture.index.reader()?.searcher();
+        let segments: Vec<_> = searcher
+            .segment_readers()
+            .iter()
+            .enumerate()
+            .map(|(i, reader)| VectorSegment::from((i as u32, reader)))
+            .collect();
+        let filter = fixture.filter("matches");
+        let weight = fixture.weight(&filter)?;
+        let query = vec![0.0f32; 32];
+        let params = ProbeParams {
+            max_probe: 6,
+            located: LocatedPath::Off,
+            adaptive_probing: None,
+            ..Default::default()
+        };
+        let builder = TopDocs::with_limit(10)
+            .order_by_similarity(fixture.field, query.clone())
+            .with_probe_params(params.clone());
+        let budget = VectorSearchBudget::for_segments(fixture.field, &params, &segments)?;
+        let prepared = builder.prepare(weight.as_ref(), &segments, budget, |_| {})?;
+        let router = TopClustersBySimilarityCollector::new(
+            fixture.field,
+            query.clone(),
+            params.clone(),
+            prepared.match_fraction(),
+        )?
+        .with_budget(budget)
+        .without_candidate_limit();
+        let candidates = router.collect_segments(&prepared.routing_segments(), |_| {})?;
+        let serial_collector = builder
+            .clone()
+            .build(prepared.clone().with_candidates(candidates.clone(), None)?);
+        let serial = serial_collector.merge_fruits(serial_collector.collect_segments(
+            weight.as_ref(),
+            &segments,
+            |_| {},
+        )?)?;
+        let serial_opened =
+            |ord: usize| serial.stats[ord].postings_row + serial.stats[ord].postings_skipped;
+        assert!(serial_opened(0) > 0 && serial_opened(1) > 0);
+
+        for order in [[0usize, 1], [1, 0]] {
+            let work: Arc<dyn SharedVectorWork> =
+                Arc::new(crate::vector::AtomicVectorWork::default());
+            let mut fruits = Vec::new();
+            for &ord in &order {
+                let seg = &segments[ord];
+                let seg_prepared =
+                    builder.prepare(weight.as_ref(), std::slice::from_ref(seg), budget, |_| {})?;
+                let seg_candidates = candidates
+                    .iter()
+                    .filter(|c| c.node.0 == seg.ordinal)
+                    .copied()
+                    .collect();
+                let seg_collector = builder
+                    .clone()
+                    .build(seg_prepared.with_candidates(seg_candidates, Some(work.clone()))?);
+                fruits.push(seg_collector.collect_segment(
+                    weight.as_ref(),
+                    seg.ordinal,
+                    &seg.reader,
+                )?);
+            }
+            let distributed = serial_collector.merge_fruits(fruits)?;
+            for ord in 0..2 {
+                let parallel_opened =
+                    distributed.stats[ord].postings_row + distributed.stats[ord].postings_skipped;
+                assert!(
+                    parallel_opened >= serial_opened(ord),
+                    "order={order:?} seg={ord}: parallel opened {parallel_opened} < serial {}",
+                    serial_opened(ord)
+                );
+            }
+            assert_eq!(distributed.results.len(), serial.results.len());
+            for (p, s) in distributed.results.iter().zip(serial.results.iter()) {
+                assert!(
+                    p.0 >= s.0,
+                    "order={order:?}: distributed {p:?} worse than serial {s:?}"
+                );
+            }
+        }
         Ok(())
     }
 }

@@ -5,13 +5,13 @@ use crate::collector::{Collector, SegmentCollector};
 use crate::index::SegmentReader;
 use crate::query::Weight;
 use crate::schema::{Field, Schema};
-use crate::vector::router::candidate::Candidate;
+use crate::vector::router::candidate::RankedCluster;
 use crate::vector::router::global::GlobalRanking;
 use crate::vector::router::{RouterMetrics, RoutingParams};
 use crate::vector::search::prepared::{invalid_query, VectorQuery};
 use crate::vector::storage::reader::VectorIndexReader;
 use crate::vector::telemetry::{measure, StageTotals};
-use crate::vector::{ClusterRef, ProbeParams, VectorElement, VectorSearchBudget, VectorSegment};
+use crate::vector::{ProbeParams, VectorElement, VectorSearchBudget, VectorSegment};
 use crate::{DocId, Result, Score, SegmentOrdinal, TantivyError};
 
 /// Per-segment routing telemetry, kept separate from the ranked candidate list.
@@ -66,7 +66,8 @@ impl<T: VectorElement> TopClustersBySimilarityCollector<T> {
         })
     }
 
-    pub(crate) fn without_candidate_limit(mut self) -> Self {
+    /// Retains every candidate ranked by the router instead of truncating to the estimated count.
+    pub fn without_candidate_limit(mut self) -> Self {
         self.limit_candidates = false;
         self
     }
@@ -115,7 +116,7 @@ impl<T: VectorElement> TopClustersBySimilarityCollector<T> {
         &self,
         segments: &[VectorSegment],
         mut on_segment: impl FnMut(SegmentOrdinal),
-    ) -> Result<Vec<Candidate<ClusterRef>>> {
+    ) -> Result<Vec<RankedCluster>> {
         let fruits = segments
             .iter()
             .map(|segment| {
@@ -131,7 +132,7 @@ impl<T: VectorElement> TopClustersBySimilarityCollector<T> {
         &self,
         mut segments: Vec<ClusterSegmentCollector>,
         mut on_segment: impl FnMut(SegmentOrdinal),
-    ) -> Result<Vec<Candidate<ClusterRef>>> {
+    ) -> Result<Vec<RankedCluster>> {
         if segments.is_empty() {
             self.stats.lock().unwrap().clear();
             return Ok(Vec::new());
@@ -210,16 +211,18 @@ impl<T: VectorElement> TopClustersBySimilarityCollector<T> {
             } else {
                 usize::MAX
             })
-            .map(|(i, candidate)| Candidate {
+            .enumerate()
+            .map(|(rank, (i, candidate))| RankedCluster {
                 sim: candidate.sim,
                 node: (segments[i].ordinal, candidate.node),
+                rank: u32::try_from(rank).unwrap_or(u32::MAX),
             })
             .collect())
     }
 }
 
 impl<T: VectorElement> Collector for TopClustersBySimilarityCollector<T> {
-    type Fruit = Vec<Candidate<ClusterRef>>;
+    type Fruit = Vec<RankedCluster>;
     type Child = ClusterSegmentCollector;
 
     fn check_schema(&self, schema: &Schema) -> Result<()> {
@@ -301,7 +304,7 @@ mod tests {
         segments.reverse();
         assert_eq!(merged, collector.collect_segments(&segments, |_| {})?);
         let bytes = serde_json::to_vec(&merged).unwrap();
-        let restored: Vec<Candidate<ClusterRef>> = serde_json::from_slice(&bytes).unwrap();
+        let restored: Vec<RankedCluster> = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(merged, restored);
         Ok(())
     }

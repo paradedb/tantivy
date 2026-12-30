@@ -566,9 +566,11 @@ fn verify_case(metric: Metric, schedule: &[u8], probe: bool) -> crate::Result<()
             let scan_preparation = builder.prepare(weight.as_ref(), &segments, budget, |_| {})?;
             let candidates: Vec<_> = candidates
                 .into_iter()
-                .map(|c| crate::vector::Candidate {
+                .enumerate()
+                .map(|(rank, c)| crate::vector::RankedCluster {
                     sim: c.sim,
                     node: (ordinal, c.node),
+                    rank: rank as u32,
                 })
                 .collect();
             let collector = builder.build(scan_preparation.with_candidates(candidates, None)?);

@@ -237,17 +237,45 @@ impl Default for RoutingParams {
 /// Owned routing output; its producer's algorithm and representation do not
 /// change the iteration contract or require a distinct result type.
 pub(crate) struct RouterIter {
-    ranked: std::vec::IntoIter<Candidate<ClusterId>>,
+    ranked: std::vec::IntoIter<(Candidate<ClusterId>, u32)>,
     metrics: RouterMetrics,
 }
 
 impl RouterIter {
     pub(crate) fn new(ranked: Vec<Candidate<ClusterId>>, metrics: RouterMetrics) -> Self {
+        let ranked = ranked
+            .into_iter()
+            .enumerate()
+            .map(|(rank, candidate)| (candidate, u32::try_from(rank).unwrap_or(u32::MAX)))
+            .collect::<Vec<_>>();
         Self {
             ranked: ranked.into_iter(),
             metrics,
         }
     }
+
+    pub(crate) fn with_ranks(
+        ranked: Vec<(Candidate<ClusterId>, u32)>,
+        metrics: RouterMetrics,
+    ) -> Self {
+        Self {
+            ranked: ranked.into_iter(),
+            metrics,
+        }
+    }
+
+    pub(crate) fn next_ranked(&mut self) -> Option<(Candidate, u32)> {
+        self.ranked.next().map(|(candidate, rank)| {
+            (
+                Candidate {
+                    node: candidate.node.0,
+                    sim: candidate.sim,
+                },
+                rank,
+            )
+        })
+    }
+
     pub(crate) fn metrics(&self) -> RouterMetrics {
         self.metrics
     }
@@ -256,10 +284,7 @@ impl RouterIter {
 impl Iterator for RouterIter {
     type Item = Candidate;
     fn next(&mut self) -> Option<Self::Item> {
-        self.ranked.next().map(|candidate| Candidate {
-            node: candidate.node.0,
-            sim: candidate.sim,
-        })
+        self.next_ranked().map(|(candidate, _)| candidate)
     }
 }
 

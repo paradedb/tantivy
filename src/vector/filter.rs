@@ -807,9 +807,11 @@ mod tests {
                 }
                 let routed: Vec<_> = candidates
                     .iter()
-                    .map(|c| Candidate {
+                    .enumerate()
+                    .map(|(rank, c)| crate::vector::RankedCluster {
                         sim: c.sim,
                         node: (0, c.node),
+                        rank: rank as u32,
                     })
                     .collect();
                 let prepared = builder.prepare(&pre_weight, &segments, budget, |_| {})?;
