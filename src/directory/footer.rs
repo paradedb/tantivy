@@ -109,11 +109,16 @@ impl Footer {
     }
 }
 
+/// Writes `buf` through the writer and feeds the bytes written to the hasher, in place of a
+/// [`FooterProxy`]'s own write. It must leave the hasher as a plain write and update would.
+pub(crate) type HashedWrite = fn(&mut dyn Write, &mut Hasher, &[u8]) -> io::Result<usize>;
+
 pub(crate) struct FooterProxy<W: TerminatingWrite> {
     /// always Some except after terminate call
     hasher: Option<Hasher>,
     /// always Some except after terminate call
     writer: Option<W>,
+    hashed_write: Option<HashedWrite>,
 }
 
 impl<W: TerminatingWrite> FooterProxy<W> {
@@ -121,14 +126,27 @@ impl<W: TerminatingWrite> FooterProxy<W> {
         FooterProxy {
             hasher: Some(Hasher::new()),
             writer: Some(writer),
+            hashed_write: None,
+        }
+    }
+
+    /// A proxy whose writes go through `hashed_write`.
+    pub(crate) fn with_hashed_write(writer: W, hashed_write: HashedWrite) -> Self {
+        FooterProxy {
+            hashed_write: Some(hashed_write),
+            ..Self::new(writer)
         }
     }
 }
 
 impl<W: TerminatingWrite> Write for FooterProxy<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let count = self.writer.as_mut().unwrap().write(buf)?;
-        self.hasher.as_mut().unwrap().update(&buf[..count]);
+        let (writer, hasher) = (self.writer.as_mut().unwrap(), self.hasher.as_mut().unwrap());
+        if let Some(hashed_write) = self.hashed_write {
+            return hashed_write(writer, hasher, buf);
+        }
+        let count = writer.write(buf)?;
+        hasher.update(&buf[..count]);
         Ok(count)
     }
 

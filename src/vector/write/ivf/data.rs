@@ -1,6 +1,7 @@
 //! The Data entry: metadata, then one aligned block per cluster of document ids, encoded columns
 //! and, for plain storage, the rows themselves. Plain blocks read their rows from the sources as
-//! they are written; quantized blocks are written from the records the assign pass encoded.
+//! they are written; quantized blocks are put together from the records the assign pass encoded,
+//! in [`super::encoded_blocks`].
 
 use std::io::Write;
 use std::time::Instant;
@@ -9,11 +10,12 @@ use common::CountingWriter;
 
 use super::assign::ClusterRows;
 use super::encode::encode_tile_rows;
-use super::records::{MergedRecords, RecordHeader, RecordLayout};
+use super::encoded_blocks::{assembled_len, write_encoded_blocks};
 use super::{AssignedVector, FieldMerge, IvfBuildTimings};
 use crate::directory::{CompositeWrite, WritePtr};
 use crate::indexer::segment_updater::CancelSentinel;
 use crate::vector::distance::maybe_normalize_bytes;
+use crate::vector::limits::{BLOCK_BATCH_BYTES, COLUMN_WRITE_BYTES};
 use crate::vector::storage::blocks::{
     block_len, column_range, pad, write_metadata, BlockOffsetsWriter,
 };
@@ -172,14 +174,14 @@ impl ClusterReads<'_> {
 }
 
 /// Writes cluster blocks to the Data entry in cluster order.
-struct BlockWriter<'a, 'w> {
+pub(super) struct BlockWriter<'a, 'w> {
     data: &'w mut CountingWriter<WritePtr>,
     entry_start: u64,
     /// Bytes of the entry written so far.
     pos: usize,
     block_offsets: &'a mut BlockOffsetsWriter,
-    slots: &'a [Slot],
-    cancel: &'a dyn CancelSentinel,
+    pub(super) slots: &'a [Slot],
+    pub(super) cancel: &'a dyn CancelSentinel,
     timings: &'a mut IvfBuildTimings,
 }
 
@@ -210,7 +212,7 @@ impl BlockWriter<'_, '_> {
             pad(self.data, padding)?;
             self.timings.pad_bytes += padding;
             assert_eq!(bufs[idx].len(), col.len());
-            for chunk in bufs[idx].chunks(1 << 20) {
+            for chunk in bufs[idx].chunks(COLUMN_WRITE_BYTES) {
                 if self.cancel.wants_cancel() {
                     return Err(TantivyError::Cancelled);
                 }
@@ -226,6 +228,33 @@ impl BlockWriter<'_, '_> {
         let written = self.written();
         assert_eq!(written, self.pos as u64);
         self.block_offsets.push(written, n);
+        Ok(())
+    }
+
+    /// Writes the blocks of the next clusters, of `rows` rows each, which `bytes` holds one after
+    /// the other as they are laid out, and records their offsets. Polls cancellation.
+    pub(super) fn write_blocks(
+        &mut self,
+        rows: impl Iterator<Item = usize>,
+        bytes: &[u8],
+    ) -> crate::Result<()> {
+        assert_eq!(self.written(), self.pos as u64);
+        // A batch is one write unless its last cluster is a large one.
+        for chunk in bytes.chunks(2 * BLOCK_BATCH_BYTES) {
+            if self.cancel.wants_cancel() {
+                return Err(TantivyError::Cancelled);
+            }
+            self.data.write_all(chunk)?;
+        }
+        let end = self.pos + bytes.len();
+        let row_len: usize = self.slots.iter().map(|slot| slot.stride as usize).sum();
+        for rows in rows {
+            let len = assembled_len(self.slots, rows);
+            self.pos += len;
+            self.timings.pad_bytes += len - rows * row_len;
+            self.block_offsets.push(self.pos as u64, rows);
+        }
+        assert_eq!(self.pos, end);
         Ok(())
     }
 }
@@ -264,72 +293,6 @@ fn write_plain_blocks(
         let write_start = Instant::now();
         blocks.finish_block(block_start, n, first_buffered, &mut bufs)?;
         blocks.timings.data_write += write_start.elapsed();
-    }
-    Ok(())
-}
-
-/// Quantized blocks from the encoded records, in cluster order: each record appends its document
-/// to the block's DocIds column and its slot bytes to the other columns, and points a primary
-/// document's location at its row. A cluster without records has no block.
-fn write_encoded_blocks(
-    records: &mut MergedRecords,
-    blocks: &mut BlockWriter,
-    locations: &mut [BlockAddress],
-    num_centroids: usize,
-) -> crate::Result<()> {
-    /// Records merged between cancellation polls.
-    const POLL_RECORDS: u32 = 1 << 16;
-    let layout = RecordLayout::new(blocks.slots);
-    let mut bufs: Vec<Vec<u8>> = blocks.slots.iter().map(|_| Vec::new()).collect();
-    // Clusters below `next_cluster` have their block or empty entry; `open` is the cluster being
-    // filled and its block's start.
-    let mut next_cluster = 0usize;
-    let mut open: Option<(usize, usize)> = None;
-    let mut rows = 0u32;
-    while let Some(record) = records.next_record()? {
-        let RecordHeader {
-            cluster,
-            doc,
-            primary,
-        } = RecordHeader::read(record);
-        let cluster = cluster as usize;
-        if open.map(|(open, _)| open) != Some(cluster) {
-            if let Some((open, block_start)) = open.take() {
-                blocks.finish_block(block_start, rows as usize, 0, &mut bufs)?;
-                next_cluster = open + 1;
-            }
-            assert!(
-                cluster >= next_cluster && cluster < num_centroids,
-                "encoded records out of cluster order"
-            );
-            while next_cluster < cluster {
-                blocks.empty();
-                next_cluster += 1;
-            }
-            let block_start = blocks.pos;
-            assert_eq!(blocks.written(), block_start as u64);
-            open = Some((cluster, block_start));
-            rows = 0;
-        }
-        bufs[layout.doc_ids_slot].extend_from_slice(&doc.to_le_bytes());
-        for &(slot, offset, stride) in &layout.fields {
-            bufs[slot].extend_from_slice(&record[offset..offset + stride]);
-        }
-        if primary {
-            locations[doc as usize] = BlockAddress::new(cluster as u32, rows);
-        }
-        rows += 1;
-        if rows % POLL_RECORDS == 0 && blocks.cancel.wants_cancel() {
-            return Err(TantivyError::Cancelled);
-        }
-    }
-    if let Some((open, block_start)) = open {
-        blocks.finish_block(block_start, rows as usize, 0, &mut bufs)?;
-        next_cluster = open + 1;
-    }
-    while next_cluster < num_centroids {
-        blocks.empty();
-        next_cluster += 1;
     }
     Ok(())
 }

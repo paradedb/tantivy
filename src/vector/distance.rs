@@ -298,10 +298,7 @@ pub(crate) fn normalize_with_norm_squared<T: VectorElement>(
     let inv = 1.0 / norm;
     for chunk in row.chunks_exact_mut(T::SIZE_BYTES) {
         let scaled = (T::decode_le(chunk).to_f32() as f64 * inv) as f32;
-        let mut sink: &mut [u8] = chunk;
-        T::from_f32(scaled)
-            .encode_le(&mut sink)
-            .expect("row chunk is exactly element-sized");
+        T::from_f32(scaled).store_le(chunk);
     }
     NormalizeOutcome::Normalized
 }

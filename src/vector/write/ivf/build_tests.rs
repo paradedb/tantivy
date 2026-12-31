@@ -696,7 +696,7 @@ fn merged_vector_files(
 
 /// How rows are split into encode chunks and record runs never changes a byte: a one-thread pool,
 /// a four-thread pool, records that fit in one buffer (no run spilled), a few runs, and one run per
-/// row all give byte-equal `.vec` and `.centroids` files, for cosine and L2 with and without
+/// record all give byte-equal `.vec` and `.centroids` files, for cosine and L2 with and without
 /// replication.
 #[test]
 fn encode_chunks_and_runs_write_the_same_bytes() -> crate::Result<()> {
@@ -704,8 +704,9 @@ fn encode_chunks_and_runs_write_the_same_bytes() -> crate::Result<()> {
         for replication in [1, 2] {
             let (index, opened) = parallel_encode_index(metric, replication)?;
             let (vec, centroids, runs) = merged_vector_files(&index, &opened, 4, 1)?;
-            // One row per chunk and per run; the last run stays in memory.
-            assert_eq!(runs, 2_999, "{metric:?} replication {replication}");
+            // One row per chunk and one record per run; the last run stays in memory.
+            let records = 3_000 * usize::from(replication);
+            assert_eq!(runs, records - 1, "{metric:?} replication {replication}");
             for (threads, group_bytes, spills) in
                 [(1, 0, false), (4, 0, false), (4, 64 << 10, true)]
             {

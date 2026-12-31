@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use crate::schema::VectorOptions;
+use crate::vector::limits::{rows_within, ROW_BATCH_BYTES};
 use crate::vector::VectorElement;
 use crate::{DocId, Result, TantivyError};
 
@@ -37,9 +38,6 @@ pub struct AssignedBatch<'a> {
     /// Primary and optional second cluster per row.
     pub pairs: &'a [(u32, Option<u32>)],
 }
-
-/// Rows per batch the default [`IvfClusterer::assign_batches`] reads back.
-const ASSIGNED_BATCH_ROWS: usize = 4_096;
 
 pub trait IvfClusterer: Send + Sync + 'static {
     /// Fraction of `num_rows` vectors sampled for training, in `(0, 1]`.
@@ -122,12 +120,14 @@ pub trait IvfClusterer: Send + Sync + 'static {
                 pairs.len()
             )));
         }
-        for start in (0..num_rows).step_by(ASSIGNED_BATCH_ROWS) {
-            let end = (start + ASSIGNED_BATCH_ROWS).min(num_rows);
-            let IvfTrainingVectors::F32(batch) = source.read_range(start..end)?;
+        let batch_rows = rows_within(ROW_BATCH_BYTES, options.bytes_per_vector());
+        let mut batch = IvfMatrix::empty(options.dim());
+        for start in (0..num_rows).step_by(batch_rows) {
+            let end = (start + batch_rows).min(num_rows);
+            batch.read(source, start..end)?;
             sink(AssignedBatch {
                 rows: start..end,
-                vectors: &batch.matrix,
+                vectors: &batch,
                 pairs: &pairs[start..end],
             })?;
         }
@@ -168,6 +168,14 @@ pub trait VectorSource {
 
     /// Loads the rows in `range` of scan order.
     fn read_range(&mut self, range: Range<usize>) -> crate::Result<IvfTrainingVectors>;
+
+    /// Replaces `values` with the rows in `range` of scan order. A source that decodes into the
+    /// buffer it is given saves a caller that reads batch after batch a new one for each.
+    fn read_range_into(&mut self, range: Range<usize>, values: &mut Vec<f32>) -> crate::Result<()> {
+        let IvfTrainingVectors::F32(batch) = self.read_range(range)?;
+        *values = batch.matrix.values;
+        Ok(())
+    }
 
     /// Loads the rows at the given scan positions, returned in the given order.
     ///
@@ -237,6 +245,36 @@ pub struct IvfMatrix<T> {
     pub rows: usize,
     /// Column count.
     pub dims: usize,
+}
+
+impl IvfMatrix<f32> {
+    /// A matrix without rows, to read batches of `dims`-wide ones into.
+    pub(crate) fn empty(dims: usize) -> Self {
+        IvfMatrix {
+            values: Vec::new(),
+            rows: 0,
+            dims,
+        }
+    }
+
+    /// Replaces the rows with those in `range` of `source`, keeping the allocation.
+    pub(crate) fn read(
+        &mut self,
+        source: &mut dyn VectorSource,
+        range: Range<usize>,
+    ) -> crate::Result<()> {
+        self.rows = range.len();
+        source.read_range_into(range, &mut self.values)?;
+        if self.values.len() != self.rows * self.dims {
+            return Err(TantivyError::InvalidArgument(format!(
+                "vector source returned {} values, expected {} rows of dimension {}",
+                self.values.len(),
+                self.rows,
+                self.dims
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
