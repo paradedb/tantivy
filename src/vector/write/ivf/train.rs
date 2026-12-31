@@ -2,6 +2,7 @@
 //! order, the clusterer's centroids, and the router over them.
 
 use super::source::MergeVectorSource;
+use super::stages::{self, Stage};
 use super::{FieldMerge, IvfBuildTimings};
 use crate::schema::VectorOptions;
 use crate::vector::clustering::{IvfCentroids, IvfClusterer};
@@ -26,6 +27,7 @@ pub(super) fn train(
     vector_count: usize,
     timings: &mut IvfBuildTimings,
 ) -> crate::Result<Option<Trained>> {
+    let in_sample = stages::enter(Stage::Sample);
     let opts = merge.opts;
     let sample_ratio = clusterer.training_sample_ratio(opts, vector_count);
     let training_sample_size = {
@@ -65,6 +67,7 @@ pub(super) fn train(
     if training_rows.is_empty() {
         return Ok(None);
     }
+    drop(in_sample);
 
     let mut training_source =
         MergeVectorSource::new(&merge.readers, &training_rows, opts.dim(), merge.ctx.cancel);

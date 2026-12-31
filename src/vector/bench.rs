@@ -6,6 +6,7 @@ pub use crate::vector::distance::{
     quantization_bench_dot_bytes_f32,
 };
 use crate::vector::quantization::VectorNormPolicy;
+pub use crate::vector::reader_thread::ReaderThreadDirectory;
 
 /// The add path's per-row work: validation, and normalization when the metric requires it.
 /// Returns whether the row is accepted.
@@ -31,3 +32,11 @@ pub use crate::vector::router::stacked::levels::{
 pub use crate::vector::search::scan::columns::Columns;
 pub use crate::vector::search::scan::estimate::quantization_bench_layer0_cosine_cluster;
 pub use crate::vector::search::scan::layer_read::Decoded;
+pub use crate::vector::write::ivf::stage_bench::{capture_into, StageBench, Unit};
+
+/// The build's stages, their clock and their tallies.
+pub mod stages {
+    pub use crate::vector::write::ivf::stages::{
+        current, outermost, start, stop, tally, watch_rereads, Stage, StageTime, Tally,
+    };
+}

@@ -15,7 +15,9 @@ use crate::vector::clustering::{
     IvfAssignmentCandidate, IvfCentroids, IvfClusterer, SuperKMeansClusterer, VectorSource,
 };
 use crate::vector::diagnostics::{VectorClusterStats, VectorInfo, VectorStorageFormat};
+use crate::vector::reader_thread::ReaderThreadDirectory;
 use crate::vector::router::MIN_ROUTED_ASSIGNMENT_CENTROIDS;
+use crate::vector::storage::io::test_support::MergeThreadDirectory;
 use crate::vector::test_support::{Fixture, FixtureSpec, NearestClusterer};
 use crate::vector::tests::{
     exhaustive_params, ground_truth, routed_exhaustive_params, TestVectorIndex,
@@ -90,8 +92,10 @@ fn merge_flat_segments_with_deletes_into_ivf() -> crate::Result<()> {
     let schema = sb.build();
     let settings = IndexSettings {
         vector_clustering_threshold: 1,
+        docstore_compress_dedicated_thread: false,
         ..IndexSettings::default()
     };
+    let directory = MergeThreadDirectory::default();
     let index = Index::builder()
         .schema(schema)
         .settings(settings)
@@ -101,7 +105,7 @@ fn merge_flat_segments_with_deletes_into_ivf() -> crate::Result<()> {
         }))
         // Exact: exhaustive top-N below assumes every alive cluster is probed.
         .ivf_router(RouterKind::Exact)
-        .create_in_ram()?;
+        .create(directory.guarded())?;
     let mut writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000)?;
     writer.set_merge_policy(Box::new(NoMergePolicy));
     let mid = n / 2;
@@ -123,7 +127,7 @@ fn merge_flat_segments_with_deletes_into_ivf() -> crate::Result<()> {
     }
     writer.commit()?;
     let segment_ids = index.searchable_segment_ids()?;
-    writer.merge(&segment_ids).wait()?;
+    directory.merge(&mut writer, &segment_ids)?;
     writer.wait_merging_threads()?;
 
     let alive = n - deleted.len();
@@ -180,8 +184,10 @@ fn merge_deleting_every_doc_of_one_field_writes_empty_ivf() -> crate::Result<()>
     let schema = sb.build();
     let settings = IndexSettings {
         vector_clustering_threshold: 1,
+        docstore_compress_dedicated_thread: false,
         ..IndexSettings::default()
     };
+    let directory = MergeThreadDirectory::default();
     let index = Index::builder()
         .schema(schema)
         .settings(settings)
@@ -191,7 +197,7 @@ fn merge_deleting_every_doc_of_one_field_writes_empty_ivf() -> crate::Result<()>
         }))
         // Exact: exhaustive search below assumes every alive cluster is probed.
         .ivf_router(RouterKind::Exact)
-        .create_in_ram()?;
+        .create(directory.guarded())?;
     let mut writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000)?;
     writer.set_merge_policy(Box::new(NoMergePolicy));
 
@@ -219,7 +225,7 @@ fn merge_deleting_every_doc_of_one_field_writes_empty_ivf() -> crate::Result<()>
     }
     writer.commit()?;
     let segment_ids = index.searchable_segment_ids()?;
-    writer.merge(&segment_ids).wait()?;
+    directory.merge(&mut writer, &segment_ids)?;
     writer.wait_merging_threads()?;
 
     let searcher = index.reader()?.searcher();
@@ -558,6 +564,7 @@ fn parallel_encode_index(
                 crate::vector::VectorQuantizationLayer { bits: 1, seed: 11 },
             ],
         )?],
+        docstore_compress_dedicated_thread: false,
         ..IndexSettings::default()
     };
     let index = Index::builder()
@@ -568,7 +575,7 @@ fn parallel_encode_index(
             pairs: true,
         }))
         .ivf_router(RouterKind::Exact)
-        .create(directory)?;
+        .create(ReaderThreadDirectory::new(directory))?;
     let mut writer: IndexWriter = index.writer_with_num_threads(1, 50_000_000)?;
     writer.set_merge_policy(Box::new(NoMergePolicy));
     for commit in 0..2 {
@@ -727,6 +734,7 @@ fn quantized_build_reads_each_row_once_for_assign_and_encode() -> crate::Result<
     let options = VectorOptions::new(DIM, Metric::L2);
     let mut schema = Schema::builder();
     let field = schema.add_vector_field("embedding", options.clone());
+    let directory = MergeThreadDirectory::default();
     let index = Index::builder()
         .schema(schema.build())
         .settings(IndexSettings {
@@ -740,6 +748,7 @@ fn quantized_build_reads_each_row_once_for_assign_and_encode() -> crate::Result<
                     VectorQuantizationLayer { bits: 4, seed: 11 },
                 ],
             )?],
+            docstore_compress_dedicated_thread: false,
             ..IndexSettings::default()
         })
         .ivf_clusterer(Arc::new(
@@ -748,7 +757,7 @@ fn quantized_build_reads_each_row_once_for_assign_and_encode() -> crate::Result<
                 .with_memory_limit(200 * options.bytes_per_vector()),
         ))
         .ivf_router(RouterKind::Exact)
-        .create_in_ram()?;
+        .create(directory.guarded())?;
     let mut writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000)?;
     writer.set_merge_policy(Box::new(NoMergePolicy));
     for chunk in values.chunks(ROWS / 2 * DIM) {
@@ -760,7 +769,7 @@ fn quantized_build_reads_each_row_once_for_assign_and_encode() -> crate::Result<
         writer.commit()?;
     }
     let before = CAPTURED_IVF_BUILD.lock().unwrap().len();
-    writer.merge(&index.searchable_segment_ids()?).wait()?;
+    directory.merge(&mut writer, &index.searchable_segment_ids()?)?;
     writer.wait_merging_threads()?;
     let lines: Vec<String> = CAPTURED_IVF_BUILD.lock().unwrap()[before..].to_vec();
     let line = lines
@@ -861,6 +870,7 @@ fn routed_build_preserves_documents_replicas_and_exhaustive_results() -> Result<
         let mut schema = Schema::builder();
         let options = VectorOptions::new(DIM, Metric::L2);
         let field = schema.add_vector_field("embedding", options.clone());
+        let directory = MergeThreadDirectory::default();
         let index = Index::builder()
             .schema(schema.build())
             .settings(IndexSettings {
@@ -871,11 +881,12 @@ fn routed_build_preserves_documents_replicas_and_exhaustive_results() -> Result<
                     &options,
                     vec![VectorQuantizationLayer { bits: 1, seed: 7 }],
                 )?],
+                docstore_compress_dedicated_thread: false,
                 ..IndexSettings::default()
             })
             .ivf_clusterer(clusterer.clone())
             .ivf_router(kind)
-            .create_in_ram()?;
+            .create(directory.guarded())?;
         let mut writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000)?;
         writer.set_merge_policy(Box::new(NoMergePolicy));
         for chunk in values.chunks_exact(ROWS / 2 * DIM) {
@@ -886,7 +897,7 @@ fn routed_build_preserves_documents_replicas_and_exhaustive_results() -> Result<
             }
             writer.commit()?;
         }
-        writer.merge(&index.searchable_segment_ids()?).wait()?;
+        directory.merge(&mut writer, &index.searchable_segment_ids()?)?;
         writer.wait_merging_threads()?;
         let searcher = index.reader()?.searcher();
         assert_eq!(searcher.segment_readers().len(), 1);
@@ -981,6 +992,7 @@ fn rows_once_build(
     let field = schema.add_vector_field("embedding", options.clone());
     let label = schema.add_text_field("label", STRING);
     let centroids: Vec<Vec<f32>> = (0..4).map(rows_once_vector).collect();
+    let directory = MergeThreadDirectory::default();
     let index = Index::builder()
         .schema(schema.build())
         .settings(IndexSettings {
@@ -994,6 +1006,7 @@ fn rows_once_build(
                     VectorQuantizationLayer { bits: 1, seed: 11 },
                 ],
             )?],
+            docstore_compress_dedicated_thread: false,
             ..IndexSettings::default()
         })
         .ivf_clusterer(Arc::new(NearestClusterer {
@@ -1001,7 +1014,7 @@ fn rows_once_build(
             pairs: true,
         }))
         .ivf_router(RouterKind::Exact)
-        .create_in_ram()?;
+        .create(directory.guarded())?;
     assert_eq!(VectorRowsWriter::field_for(&index), Some(field));
 
     let target = index.new_segment();
@@ -1160,6 +1173,7 @@ fn merge_reports_vector_phases() -> crate::Result<()> {
     for clustered in [true, false] {
         let mut schema = Schema::builder();
         let field = schema.add_vector_field("embedding", options.clone());
+        let directory = MergeThreadDirectory::default();
         let index = Index::builder()
             .schema(schema.build())
             .settings(IndexSettings {
@@ -1169,6 +1183,7 @@ fn merge_reports_vector_phases() -> crate::Result<()> {
                     &options,
                     vec![VectorQuantizationLayer { bits: 1, seed: 7 }],
                 )?],
+                docstore_compress_dedicated_thread: false,
                 ..IndexSettings::default()
             })
             .ivf_clusterer(Arc::new(NearestClusterer {
@@ -1176,7 +1191,7 @@ fn merge_reports_vector_phases() -> crate::Result<()> {
                 pairs: false,
             }))
             .ivf_router(RouterKind::Exact)
-            .create_in_ram()?;
+            .create(directory.guarded())?;
         let mut writer: IndexWriter = index.writer_for_tests()?;
         writer.set_merge_policy(Box::new(NoMergePolicy));
         for docs in [0..40, 40..80] {
@@ -1210,12 +1225,85 @@ fn merge_reports_vector_phases() -> crate::Result<()> {
         .chain(ivf)
         .copied();
         let caller = std::thread::current().id();
+        let merge_thread = directory.merge_thread();
         let merged = writer.merge_foreground_with_progress(&segment_ids, false, &mut |phase| {
             assert_eq!(std::thread::current().id(), caller, "clustered {clustered}");
             assert_eq!(Some(phase), expected.next(), "clustered {clustered}");
         })?;
+        drop(merge_thread);
         assert_eq!(expected.next(), None, "clustered {clustered}");
         assert_eq!(merged.map(|meta| meta.num_docs()), Some(80));
     }
+    Ok(())
+}
+
+// --- Merge thread ---
+
+/// A build, then a merge of its clustered segment with a flat one and deletes, touch the
+/// directory from the merge thread alone, each file from the thread that opened it.
+#[test]
+fn a_clustered_and_a_flat_segment_merge_on_the_merge_thread() -> crate::Result<()> {
+    const DIM: usize = 64;
+    const ROWS: usize = 2_000;
+    const ADDED: usize = 300;
+    let mut schema = Schema::builder();
+    let options = VectorOptions::new(DIM, Metric::Cosine);
+    let field = schema.add_vector_field("embedding", options.clone());
+    let label = schema.add_text_field("label", STRING | STORED);
+    let directory = MergeThreadDirectory::default();
+    let index = Index::builder()
+        .schema(schema.build())
+        .settings(IndexSettings {
+            vector_clustering_threshold: 1,
+            vector_replication: 2,
+            vector_quantization: vec![VectorQuantizationConfig::materialize(
+                "embedding".to_string(),
+                &options,
+                vec![
+                    VectorQuantizationLayer { bits: 1, seed: 7 },
+                    VectorQuantizationLayer { bits: 4, seed: 9 },
+                ],
+            )?],
+            docstore_compress_dedicated_thread: false,
+            ..IndexSettings::default()
+        })
+        .ivf_clusterer(Arc::new(
+            SuperKMeansClusterer::new()
+                .with_target_leaf_size(40)
+                .with_training_sample_ratio(Some(1.0))
+                .with_memory_limit(1024 * 1024),
+        ))
+        .ivf_router(RouterKind::QuantizedStacked)
+        .create(directory.guarded())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000)?;
+    writer.set_merge_policy(Box::new(NoMergePolicy));
+    let add = |writer: &mut IndexWriter, rows: usize, seed: u64, first: usize| {
+        let values = make_blobs(rows, DIM, 25, false, 1.0, 10.0, seed);
+        for (row, vector) in values.as_chunks::<DIM>().0.iter().enumerate() {
+            let mut doc = TantivyDocument::new();
+            doc.add_text(label, format!("d{}", first + row));
+            doc.add_vector(field, vector.as_slice());
+            writer.add_document(doc)?;
+        }
+        writer.commit()
+    };
+    add(&mut writer, ROWS / 2, 42, 0)?;
+    add(&mut writer, ROWS / 2, 43, ROWS / 2)?;
+    directory.merge(&mut writer, &index.searchable_segment_ids()?)?;
+
+    for doc in (0..ROWS).step_by(7) {
+        writer.delete_term(Term::from_field_text(label, &format!("d{doc}")));
+    }
+    add(&mut writer, ADDED, 44, ROWS)?;
+    assert_eq!(index.searchable_segment_ids()?.len(), 2);
+    directory.merge(&mut writer, &index.searchable_segment_ids()?)?;
+    writer.wait_merging_threads()?;
+
+    let searcher = index.reader()?.searcher();
+    assert_eq!(searcher.segment_readers().len(), 1);
+    let info = searcher.segment_reader(0).vector_index(field)?.info()?;
+    let info = info.expect("vector info");
+    assert_eq!(info.num_vectors, ROWS - ROWS.div_ceil(7) + ADDED);
+    assert!(info.num_centroids.expect("clustered") > 1);
     Ok(())
 }

@@ -257,18 +257,6 @@ impl LazyStore {
     pub(crate) fn len(&self) -> usize {
         self.arena.num_vectors(self.dim)
     }
-
-    /// Appends row `index` to `out`.
-    pub(crate) fn extend_with_row(&self, index: u32, out: &mut Vec<f32>) -> io::Result<()> {
-        let bytes = self.arena.row_bytes(self.dim, index)?;
-        out.extend(
-            bytes
-                .as_slice()
-                .chunks_exact(mem::size_of::<f32>())
-                .map(|chunk| f32::from_le_bytes(chunk.try_into().expect("4-byte chunk"))),
-        );
-        Ok(())
-    }
 }
 
 impl VectorArena for LazyStore {
@@ -563,6 +551,7 @@ impl StackedIvf<InMemoryStore> {
 
     /// Writes offsets and centroid rows for every level (L0, L1, …).
     /// L0 member vectors and [`StackedIvfConfig`] are not written.
+    #[cfg(test)]
     pub(crate) fn serialize_router_payload<W: Write + ?Sized>(
         &self,
         out: &mut W,
