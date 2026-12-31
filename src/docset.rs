@@ -102,6 +102,12 @@ impl ProbeCost {
         per_doc: ProbePerDocCost(10),
     };
 
+    /// A probe can load a whole block. Batching also saves calls to `filter_bytes`.
+    pub const PLAIN_BLOCK: Self = Self {
+        setup: ProbeSetupCost(64),
+        per_doc: ProbePerDocCost(10),
+    };
+
     /// Minimum `setup` above which amortizing over a candidate batch beats buffering overhead
     /// in streaming operators (`Intersection`, `Exclude`).
     pub const BATCH_SETUP_THRESHOLD: ProbeSetupCost = ProbeSetupCost(32);

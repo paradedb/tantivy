@@ -23,8 +23,8 @@ use crate::{DocId, DocSet, Term, TERMINATED};
 const DICT_BATCH_LEN: usize = 4096;
 
 /// Maximum number of documents evaluated per `PredicateColumnDocSet` window refill (`16 * 64`).
-const COLUMN_WINDOW_WORDS: usize = 16;
-const COLUMN_WINDOW_DOCS: u32 = (COLUMN_WINDOW_WORDS * 64) as u32;
+pub(super) const COLUMN_WINDOW_WORDS: usize = 16;
+pub(super) const COLUMN_WINDOW_DOCS: u32 = (COLUMN_WINDOW_WORDS * 64) as u32;
 
 /// Whether the segment's inverted index stores exact whole-value posting lists for this field.
 ///
@@ -165,13 +165,13 @@ impl Query for TermPredicateQuery {
 // Shared batch evaluation & dictionary ordinal resolution helpers
 // ---------------------------------------------------------------------------
 
-fn prepare_tinyset_buf(buf: &mut Vec<TinySet>, num_items: usize) {
+pub(super) fn prepare_tinyset_buf(buf: &mut Vec<TinySet>, num_items: usize) {
     buf.clear();
     buf.resize(num_items.div_ceil(64), TinySet::EMPTY);
 }
 
 #[inline]
-fn try_for_each_set_bit(
+pub(super) fn try_for_each_set_bit(
     words: &[TinySet],
     len: usize,
     mut f: impl FnMut(usize) -> crate::Result<()>,
@@ -691,7 +691,7 @@ impl SegmentDictEntry {
 }
 
 #[inline]
-fn scale_size_hint(remaining: u32, matching_keys: u64, distinct_keys: u64) -> u32 {
+pub(super) fn scale_size_hint(remaining: u32, matching_keys: u64, distinct_keys: u64) -> u32 {
     if remaining == 0 || matching_keys == 0 {
         return 0;
     }
@@ -1285,30 +1285,39 @@ impl PredicateColumnDocSet {
 
     #[inline]
     fn find_in_window(&self, from_doc: DocId) -> Option<DocId> {
-        if from_doc >= self.window.end || from_doc < self.window.start {
-            return None;
-        }
-        let num_words = (self.window.end - self.window.start).div_ceil(64) as usize;
-        let rel = from_doc - self.window.start;
-        let first_word = (rel / 64) as usize;
-        let masked_first =
-            self.window_mask[first_word].intersect(TinySet::range_greater_or_equal(rel % 64));
-        if let Some(bit) = masked_first.into_iter().next() {
-            let doc = self.window.start + (first_word as u32) * 64 + bit;
-            return (doc < self.window.end).then_some(doc);
-        }
-        for (word_idx, &word) in self.window_mask[..num_words]
-            .iter()
-            .enumerate()
-            .skip(first_word + 1)
-        {
-            if let Some(bit) = word.into_iter().next() {
-                let doc = self.window.start + (word_idx as u32) * 64 + bit;
-                return (doc < self.window.end).then_some(doc);
-            }
-        }
-        None
+        find_in_window_mask(&self.window, &self.window_mask, from_doc)
     }
+}
+
+/// Returns the first doc `>= from_doc` of `window` whose bit is set in `window_mask`.
+#[inline]
+pub(super) fn find_in_window_mask(
+    window: &Range<DocId>,
+    window_mask: &[TinySet],
+    from_doc: DocId,
+) -> Option<DocId> {
+    if from_doc >= window.end || from_doc < window.start {
+        return None;
+    }
+    let num_words = (window.end - window.start).div_ceil(64) as usize;
+    let rel = from_doc - window.start;
+    let first_word = (rel / 64) as usize;
+    let masked_first = window_mask[first_word].intersect(TinySet::range_greater_or_equal(rel % 64));
+    if let Some(bit) = masked_first.into_iter().next() {
+        let doc = window.start + (first_word as u32) * 64 + bit;
+        return (doc < window.end).then_some(doc);
+    }
+    for (word_idx, &word) in window_mask[..num_words]
+        .iter()
+        .enumerate()
+        .skip(first_word + 1)
+    {
+        if let Some(bit) = word.into_iter().next() {
+            let doc = window.start + (word_idx as u32) * 64 + bit;
+            return (doc < window.end).then_some(doc);
+        }
+    }
+    None
 }
 
 impl DocSet for PredicateColumnDocSet {
@@ -1864,6 +1873,138 @@ mod tests {
             assert_eq!(matched, expected_matches);
             assert!(broad.total_calls() <= expected_matches.len());
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn plain_codec_field_scans_the_column() -> crate::Result<()> {
+        use std::collections::BTreeSet;
+
+        use columnar::StrColumnCodec;
+
+        use crate::schema::BytesOptions;
+
+        let mut sb = SchemaBuilder::new();
+        let plain_str =
+            sb.add_text_field("plain_str", STRING.set_fast_codec(StrColumnCodec::Plain));
+        let dict_str = sb.add_text_field("dict_str", STRING | FAST);
+        let plain_bytes = sb.add_bytes_field(
+            "plain_bytes",
+            BytesOptions::default()
+                .set_indexed()
+                .set_fast_codec(StrColumnCodec::Plain),
+        );
+        let dict_bytes = sb.add_bytes_field(
+            "dict_bytes",
+            BytesOptions::default().set_indexed().set_fast(),
+        );
+        let fast_only = sb.add_text_field(
+            "fast_only",
+            TextOptions::from(FAST).set_fast_codec(StrColumnCodec::Plain),
+        );
+        let index = Index::create_in_ram(sb.build());
+        {
+            let mut writer = index.writer_for_tests()?;
+            for i in 0..3000u32 {
+                let key = format!("key-{i:06}");
+                let mut document = doc!(
+                    plain_str => key.as_str(),
+                    dict_str => key.as_str(),
+                );
+                if i % 4 != 0 {
+                    document.add_text(fast_only, &key);
+                }
+                for prefix in ["one", "two"].iter().take((i % 3) as usize) {
+                    let value = format!("{prefix}-{i:06}");
+                    document.add_bytes(plain_bytes, value.as_bytes());
+                    document.add_bytes(dict_bytes, value.as_bytes());
+                }
+                writer.add_document(document)?;
+            }
+            writer.commit()?;
+        }
+        let searcher = index.reader()?.searcher();
+        let sink = Arc::new(AtomicU8::new(0));
+        let cfg = TermSetStrategyConfig {
+            strategy_sink: Some(sink.clone()),
+            ..Default::default()
+        };
+        let strategy = || StrategyTag::try_from(sink.load(Ordering::Relaxed)).unwrap();
+
+        let hits = |query: &dyn Query| {
+            searcher
+                .search(query, &DocSetCollector)
+                .unwrap()
+                .into_iter()
+                .map(|addr| addr.doc_id)
+                .collect::<BTreeSet<_>>()
+        };
+
+        // One key is cheaper to find in the postings.
+        let one_key = TermSetQuery::new([Term::from_field_text(plain_str, "key-000042")])
+            .with_strategy_config(cfg.clone());
+        assert_eq!(hits(&one_key), BTreeSet::from([42]));
+        assert_eq!(strategy(), StrategyTag::Bitset);
+
+        proptest!(ProptestConfig::with_cases(24), |(
+            mut key_ids in prop::collection::btree_set(0u32..3000, 64..500),
+            lower in 0u32..500,
+            // At most 15 matches fit the default `Bitset` threshold for 3000 docs.
+            narrow_width in 1u32..=15,
+            wide_end in 2500u32..3000,
+        )| {
+            let narrow_end = lower + narrow_width;
+            // Both endpoints must be keys to detect an off-by-one error.
+            key_ids.extend([lower, narrow_end, wide_end]);
+            let keys: Vec<String> = key_ids.iter().map(|i| format!("key-{i:06}")).collect();
+            let str_terms = |field| {
+                keys.iter().map(move |key| Term::from_field_text(field, key))
+            };
+            let plain_str_hits = hits(
+                &TermSetQuery::new(str_terms(plain_str)).with_strategy_config(cfg.clone()),
+            );
+            prop_assert_eq!(strategy(), StrategyTag::Linear);
+            prop_assert_eq!(&plain_str_hits, &key_ids);
+            prop_assert_eq!(plain_str_hits, hits(&TermSetQuery::new(str_terms(dict_str))));
+
+            let predicate = Arc::new(SetPredicate::from_strings(keys.iter().map(String::as_str)));
+            let bound = |i| Term::from_field_text(plain_str, &format!("key-{i:06}"));
+            for (upper, tag) in [
+                (narrow_end, StrategyTag::Bitset),
+                (wide_end, StrategyTag::Linear),
+            ] {
+                let bounded_query = TermPredicateQuery::new(plain_str, predicate.clone())
+                    .with_bounds(BoundsRange::new(
+                        Bound::Included(bound(lower)),
+                        Bound::Excluded(bound(upper)),
+                    ))
+                    .with_strategy_config(cfg.clone());
+                let expected: BTreeSet<_> = key_ids.range(lower..upper).copied().collect();
+                prop_assert_eq!(hits(&bounded_query), expected);
+                prop_assert_eq!(strategy(), tag);
+            }
+
+            let bytes_terms = |field| {
+                key_ids.iter().map(move |i| {
+                    Term::from_field_bytes(field, format!("two-{i:06}").as_bytes())
+                })
+            };
+            let plain_bytes_hits = hits(
+                &TermSetQuery::new(bytes_terms(plain_bytes)).with_strategy_config(cfg.clone()),
+            );
+            prop_assert_eq!(strategy(), StrategyTag::Linear);
+            let expected: BTreeSet<_> = key_ids.iter().copied().filter(|i| i % 3 == 2).collect();
+            prop_assert_eq!(&plain_bytes_hits, &expected);
+            prop_assert_eq!(plain_bytes_hits, hits(&TermSetQuery::new(bytes_terms(dict_bytes))));
+
+            let fast_only_hits = hits(
+                &FastFieldTermSetQuery::new(str_terms(fast_only)).with_strategy_config(cfg.clone()),
+            );
+            prop_assert_eq!(strategy(), StrategyTag::Linear);
+            let expected: BTreeSet<_> = key_ids.iter().copied().filter(|i| i % 4 != 0).collect();
+            prop_assert_eq!(fast_only_hits, expected);
+        });
         Ok(())
     }
 

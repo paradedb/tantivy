@@ -2,6 +2,8 @@ use std::io;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 
+#[cfg(feature = "plain_codec")]
+use columnar::PlainBytesColumn;
 use columnar::{
     BytesColumn, Column, ColumnType, ColumnValues, ColumnarReader, DynamicColumn,
     DynamicColumnHandle, HasAssociatedColumnType, StrColumn, StrColumnCodec,
@@ -210,6 +212,37 @@ impl FastFieldReaders {
             )));
         }
         Ok(Some(dynamic_column_handle))
+    }
+
+    /// Opens a dictionary-encoded `str` or `bytes` column as a `bytes` column.
+    ///
+    /// Returns an error if the column uses the plain codec.
+    pub(crate) fn open_dictionary_column(
+        dynamic_column_handle: &DynamicColumnHandle,
+    ) -> crate::Result<BytesColumn> {
+        if dynamic_column_handle.str_codec() == Some(StrColumnCodec::Plain) {
+            return Err(TantivyError::InvalidArgument(
+                "the fast field uses the plain codec, which is not supported by this operation"
+                    .to_string(),
+            ));
+        }
+        match dynamic_column_handle.open()? {
+            DynamicColumn::Str(column) => Ok(column.into()),
+            DynamicColumn::Bytes(column) => Ok(column),
+            _ => unreachable!("a dictionary column opens as bytes or str"),
+        }
+    }
+
+    /// Opens a plain-encoded `str` or `bytes` column as a `bytes` column.
+    #[cfg(feature = "plain_codec")]
+    pub(crate) fn open_plain_column(
+        dynamic_column_handle: &DynamicColumnHandle,
+    ) -> crate::Result<PlainBytesColumn> {
+        match dynamic_column_handle.open()? {
+            DynamicColumn::PlainStr(column) => Ok(column.into()),
+            DynamicColumn::PlainBytes(column) => Ok(column),
+            _ => unreachable!("a plain column opens as plain bytes or plain str"),
+        }
     }
 
     /// Returns a `str` column.

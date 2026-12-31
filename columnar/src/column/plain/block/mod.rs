@@ -12,6 +12,7 @@ mod onpair16_block;
 mod raw_block;
 
 use std::io;
+use std::ops::Range;
 
 use common::OwnedBytes;
 
@@ -119,6 +120,25 @@ impl PlainBlock {
     // TODO add a batched version
     // pub(crate) fn append_value_batch(&self, slots: &[u32], concatenated_output: &mut Vec<u8>,
     // ouput_lens: &[u32]);
+
+    /// Appends the values at positions `slots` to `data`, and the end of each one in `data` to
+    /// `end_offsets`.
+    pub fn append_value_range(
+        &self,
+        slots: Range<u32>,
+        data: &mut Vec<u8>,
+        end_offsets: &mut Vec<u32>,
+    ) {
+        match self {
+            PlainBlock::OnPair16(onpair16_block) => {
+                for slot in slots {
+                    onpair16_block.append_value(slot, data);
+                    end_offsets.push(data.len() as u32);
+                }
+            }
+            PlainBlock::Raw(raw_block) => raw_block.append_value_range(slots, data, end_offsets),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -162,13 +182,28 @@ mod tests {
 
     fn decode_all(block_bytes: Vec<u8>, num_values: usize) -> Vec<Vec<u8>> {
         let block = PlainBlock::open(OwnedBytes::new(block_bytes), num_values as u32);
-        (0..num_values as u32)
+        let values: Vec<Vec<u8>> = (0..num_values as u32)
             .map(|slot| {
                 let mut value = Vec::new();
                 block.append_value(slot, &mut value);
                 value
             })
-            .collect()
+            .collect();
+        for slots in [0..num_values, num_values / 3..num_values - num_values / 4] {
+            let mut data = b"prefix".to_vec();
+            let mut end_offsets = vec![data.len() as u32];
+            block.append_value_range(
+                slots.start as u32..slots.end as u32,
+                &mut data,
+                &mut end_offsets,
+            );
+            let range_values: Vec<&[u8]> = end_offsets
+                .windows(2)
+                .map(|bounds| &data[bounds[0] as usize..bounds[1] as usize])
+                .collect();
+            assert_eq!(range_values, values[slots]);
+        }
+        values
     }
 
     #[track_caller]

@@ -135,6 +135,19 @@ impl Default for TermSetStrategyConfig {
     }
 }
 
+impl TermSetStrategyConfig {
+    pub(super) fn max_subsequent_bitset_keys(
+        &self,
+        num_candidates: u32,
+        avg_docs_per_term: u32,
+    ) -> usize {
+        let max_docs = (self.subsequent_bitset_max_density * f64::from(num_candidates)).floor();
+        (max_docs / f64::from(avg_docs_per_term.max(1)))
+            .floor()
+            .max(0.0) as usize
+    }
+}
+
 /// Selected execution strategy on a `Column<u64>` (either a numeric fast-field
 /// column or a dictionary fast-field's `ords` column), without allocating
 /// `Gallop`'s `sorted_terms` vector up front unless `Gallop` is chosen.
@@ -182,14 +195,7 @@ pub(crate) fn max_admissible_bitset_keys(
         return 0;
     }
     if let Some(c) = inputs.candidate_size {
-        let c = c.clamp(1, n) as f64;
-        let d = inputs.avg_docs_per_term.unwrap_or(1).max(1) as f64;
-        let max_kd = (cfg.subsequent_bitset_max_density * c).floor();
-        if max_kd <= 0.0 {
-            0
-        } else {
-            (max_kd / d).floor().max(0.0) as usize
-        }
+        cfg.max_subsequent_bitset_keys(c.clamp(1, n), inputs.avg_docs_per_term.unwrap_or(1))
     } else {
         let d = inputs.avg_docs_per_term.unwrap_or(1);
         let threshold = if d >= 2 {
