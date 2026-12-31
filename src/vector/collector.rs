@@ -923,7 +923,8 @@ where
                     .routing_stats
                     .get(&segment_ord)
                     .map(|s| s.metrics),
-            ))
+            )
+            .with_widen_rank_start(self.inputs.widen_rank_start))
     }
 
     /// Searches one segment: prepares the query, runs the segment searcher, and lifts each hit's

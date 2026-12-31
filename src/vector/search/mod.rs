@@ -71,6 +71,7 @@ pub(crate) struct SegmentSearcher<T: VectorElement> {
     probe_params: ProbeParams,
     segment: VectorSegment,
     ranked: Vec<(Candidate, u32)>,
+    widen_rank_start: u32,
     routing_metrics: RouterMetrics,
     pub(crate) shared_work: Option<Arc<dyn SharedVectorWork>>,
     /// Exact scores segments of this collector have finished. The scan seeds its TopK from them
@@ -111,6 +112,7 @@ impl<T: VectorElement> SegmentSearcher<T> {
             probe_params,
             segment,
             ranked: Vec::new(),
+            widen_rank_start: 0,
             routing_metrics: RouterMetrics::Exact { visited_count: 0 },
             collector_topk: None,
             distinct: None,
@@ -157,6 +159,11 @@ impl<T: VectorElement> SegmentSearcher<T> {
                     index.opened_router().kind().empty_metrics()
                 })
         });
+        self
+    }
+
+    pub(crate) fn with_widen_rank_start(mut self, rank: u32) -> Self {
+        self.widen_rank_start = rank;
         self
     }
 
@@ -405,7 +412,9 @@ impl<T: VectorElement> SegmentSearcher<T> {
                     .iter()
                     .map(|&(_, rank)| rank)
                     .max()
-                    .map_or(0, |rank| rank.saturating_add(1));
+                    .map_or(self.widen_rank_start, |rank| {
+                        rank.saturating_add(1).max(self.widen_rank_start)
+                    });
                 while scan.needs_more_matches()
                     && !clusters.exhausted_at(next_widen_rank)
                     && window < index.num_clusters()
