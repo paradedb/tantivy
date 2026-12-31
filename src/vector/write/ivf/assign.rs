@@ -86,7 +86,7 @@ pub(super) fn assign<'a>(
     let lambda = (merge.replication >= 2).then_some(SOAR_LAMBDA);
     let routed = router.kind() == RouterKind::QuantizedStacked
         && num_centroids >= MIN_ROUTED_ASSIGNMENT_CENTROIDS;
-    let candidates = |vector: &[f32]| router.assignment_candidates(vector);
+    let candidates = |vector: &[f32]| router.assignment_candidates(vector, centroid_matrix);
     let candidates: AssignmentShortlist = &candidates;
     let mut assigned = 0;
     clusterer.assign_batches(

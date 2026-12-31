@@ -57,10 +57,17 @@ impl IdMap {
         locations: &[BlockAddress],
         out: &mut W,
     ) -> io::Result<()> {
+        /// Locations handed to `out` at a time.
+        const BATCH: usize = 8_192;
         out.write_all(&[VARIANT_DOC_LOCATIONS])?;
-        for location in locations {
-            out.write_all(&location.block.to_le_bytes())?;
-            out.write_all(&location.row.to_le_bytes())?;
+        let mut entries = vec![[0; 8]; BATCH.min(locations.len())];
+        for locations in locations.chunks(BATCH) {
+            let entries = &mut entries[..locations.len()];
+            for (entry, location) in entries.iter_mut().zip(locations) {
+                entry[..4].copy_from_slice(&location.block.to_le_bytes());
+                entry[4..].copy_from_slice(&location.row.to_le_bytes());
+            }
+            out.write_all(entries.as_flattened())?;
         }
         Ok(())
     }

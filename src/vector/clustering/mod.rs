@@ -338,20 +338,6 @@ pub(crate) fn decode_row_into<T: VectorElement>(
     Ok(())
 }
 
-pub(crate) fn encode_vector<T: VectorElement>(vector: &[T], dim: usize) -> crate::Result<Vec<u8>> {
-    if vector.len() != dim {
-        return Err(TantivyError::InvalidArgument(format!(
-            "centroid length mismatch: expected {dim} elements, got {}",
-            vector.len()
-        )));
-    }
-    let mut bytes = Vec::with_capacity(dim * T::SIZE_BYTES);
-    for element in vector {
-        element.encode_le(&mut bytes)?;
-    }
-    Ok(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

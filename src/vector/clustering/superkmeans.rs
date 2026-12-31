@@ -15,7 +15,7 @@ use crate::vector::clustering::{
     for_each_batch, AssignedBatch, AssignmentShortlist, IvfAssignmentCandidate, IvfCentroids,
     IvfClusterer, IvfMatrix, IvfTrainingVectors, VectorSource,
 };
-use crate::vector::distance::dot;
+use crate::vector::distance::{dot, dot_each};
 use crate::vector::limits::{rows_within, TRAINING_BUDGET_BYTES};
 use crate::vector::stages::{self, Stage, Tally};
 use crate::{Result, TantivyError};
@@ -647,17 +647,22 @@ fn assign_candidates(
         residual.fill(0.0);
     }
     let along = dot(vector, residual);
-    let secondary = candidates
+    let others = candidates
         .iter()
         .filter(|candidate| candidate.centroid != primary.centroid)
         .take(SOAR_CANDIDATES)
-        .map(|candidate| {
-            let gap = along - dot(residual, centroid(candidate.centroid));
-            (candidate.distance + lambda * gap * gap, candidate.centroid)
-        })
-        .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-        .map(|(_, id)| id);
-    Ok((primary.centroid, secondary))
+        .map(|candidate| (candidate, centroid(candidate.centroid)));
+    // The least score, ties to the least centroid id.
+    let mut secondary: Option<(f32, u32)> = None;
+    dot_each(residual, others, |candidate, product| {
+        let gap = along - product;
+        let scored = (candidate.distance + lambda * gap * gap, candidate.centroid);
+        let less = |best: (f32, u32)| scored.0.total_cmp(&best.0).then(scored.1.cmp(&best.1));
+        if secondary.is_none_or(|best| less(best).is_lt()) {
+            secondary = Some(scored);
+        }
+    });
+    Ok((primary.centroid, secondary.map(|(_, id)| id)))
 }
 
 #[cfg(test)]
@@ -791,7 +796,7 @@ mod tests {
                 .unwrap();
             clusterer
                 .assign_routed(&options, &mut warmup, &centroids, Some(2.0), &|x| {
-                    router.assignment_candidates_with(x, candidates, beam, rerank)
+                    router.assignment_candidates_with(x, matrix, candidates, beam, rerank)
                 })
                 .unwrap();
             for iteration in 0..ITERATIONS {
@@ -806,7 +811,7 @@ mod tests {
                     let start = Instant::now();
                     let pairs = clusterer
                         .assign_routed(&options, source, &centroids, Some(2.0), &|x| {
-                            router.assignment_candidates_with(x, candidates, beam, rerank)
+                            router.assignment_candidates_with(x, matrix, candidates, beam, rerank)
                         })
                         .unwrap();
                     (start.elapsed().as_secs_f64(), pairs)
@@ -1009,7 +1014,7 @@ mod tests {
                     .unwrap();
                 let routed = clusterer
                     .assign_routed(&options, &mut source, &centroids, Some(2.0), &|v| {
-                        router.assignment_candidates_with(v, matrix.rows, 1.0, 1.0)
+                        router.assignment_candidates_with(v, matrix, matrix.rows, 1.0, 1.0)
                     })
                     .unwrap();
                 const RELATIVE_COST_TOLERANCE: f64 = 1e-6;
@@ -1059,7 +1064,7 @@ mod tests {
                 }
                 let primary = clusterer
                     .assign_routed(&options, &mut source, &centroids, None, &|v| {
-                        router.assignment_candidates(v)
+                        router.assignment_candidates(v, matrix)
                     })
                     .unwrap();
                 assert!(primary

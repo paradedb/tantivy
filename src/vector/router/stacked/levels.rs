@@ -24,7 +24,7 @@ use superkmeans::{HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, SuperK
 use crate::directory::FileSlice;
 use crate::schema::Metric;
 use crate::vector::distance::Similarity;
-use crate::vector::router::arena::{FileSliceArena, VectorArena};
+use crate::vector::router::arena::{FileSliceArena, HeldRows, VectorArena};
 #[cfg(any(test, feature = "unstable"))]
 use crate::vector::router::candidate::Candidate;
 #[cfg(any(test, feature = "unstable"))]
@@ -288,6 +288,10 @@ impl VectorArena for LazyStore {
     ) {
         self.arena
             .batch_similarity(query, metric, query_norm, rows, out);
+    }
+
+    fn held(&self) -> Option<HeldRows<'_, f32>> {
+        self.arena.held()
     }
 }
 
