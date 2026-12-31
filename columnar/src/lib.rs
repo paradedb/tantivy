@@ -42,7 +42,10 @@ pub use column::{
 #[doc(hidden)]
 pub use column::{PlainBlock, encode_plain_block};
 #[cfg(feature = "plain_codec")]
-pub use column::{PlainBytesColumn, PlainStrColumn, PlainValueReader};
+pub use column::{
+    PlainBytesColumn, PlainStrColumn, PlainValueReader, PlainValues,
+    plain_candidate_read_cost_in_values,
+};
 pub use column_index::ColumnIndex;
 pub use column_values::{
     CodecType, ColumnStats, ColumnValueCache, ColumnValues, EmptyColumnValues,

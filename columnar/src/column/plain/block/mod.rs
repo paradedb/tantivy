@@ -6,7 +6,9 @@
 //! The first byte of a block is its kind:
 //! - `BLOCK_KIND_RAW`: values stored as is, see `raw_block`.
 //! - `BLOCK_KIND_ONPAIR16`: values compressed with OnPair16, see `onpair16_block`.
+//! - `BLOCK_KIND_FIXED` omits offsets because all values have the same width.
 
+mod fixed_block;
 mod offsets;
 mod onpair16_block;
 mod raw_block;
@@ -16,17 +18,27 @@ use std::ops::Range;
 
 use common::OwnedBytes;
 
+use self::fixed_block::{FixedBlock, encode_fixed_block};
 use self::onpair16_block::{OnPair16Block, encode_onpair16_block};
 use self::raw_block::{RAW_HEADER_NUM_BYTES, RawBlock, encode_raw_block};
+use super::invalid_data;
 
 /// Kind of a block storing its values as is.
 const BLOCK_KIND_RAW: u8 = 0;
 /// Kind of a block compressed with OnPair16.
 const BLOCK_KIND_ONPAIR16: u8 = 1;
+pub(super) const BLOCK_KIND_FIXED: u8 = 2;
 
-/// Blocks with fewer raw bytes than this are stored raw: an OnPair dictionary always contains the
-/// 256 single-byte tokens, which does not pay off on small blocks.
+// A sparse read cannot skip any bytes in a block with one value.
+const MIN_FIXED_BLOCK_NUM_VALUES: usize = 2;
+
+pub(super) const FIXED_HEADER_NUM_BYTES: usize = 1 + size_of::<u32>();
+
+// An `OnPair16` dictionary needs space for all 256 single-byte tokens.
 const MIN_ONPAIR16_BLOCK_NUM_BYTES: usize = 4 << 10;
+
+// Compression prevents direct reads of fixed-width values.
+const MIN_ONPAIR16_TO_FIXED_RATIO: usize = 2;
 
 /// Reads a little endian `u16` from the front of `bytes`, and advances `bytes` past it.
 ///
@@ -55,9 +67,7 @@ fn read_u32(bytes: &mut &[u8]) -> u32 {
 /// `bytes` holds the `n` values of the block, concatenated. `offsets` has `n + 1` entries, with
 /// `offsets[0] == 0`: value `i` is `bytes[offsets[i]..offsets[i + 1]]`.
 ///
-/// The block is compressed with OnPair16, unless it is small or OnPair16 does not make it
-/// smaller. In that case, it is stored raw.
-/// Public for benchmarks only: not part of the stable API.
+/// Only benchmarks need direct access to the encoder.
 #[doc(hidden)]
 pub fn encode_block(
     bytes: &[u8],
@@ -68,6 +78,16 @@ pub fn encode_block(
     debug_assert_eq!(offsets.first().copied(), Some(0));
     debug_assert_eq!(offsets.last().copied(), Some(bytes.len() as u32));
     output.clear();
+    if let Some(value_num_bytes) = fixed_value_num_bytes(offsets) {
+        if bytes.len() >= MIN_ONPAIR16_BLOCK_NUM_BYTES {
+            encode_onpair16_block(bytes, offsets, output);
+            if output.len() * MIN_ONPAIR16_TO_FIXED_RATIO <= FIXED_HEADER_NUM_BYTES + bytes.len() {
+                return Ok(());
+            }
+        }
+        encode_fixed_block(bytes, value_num_bytes, output);
+        return Ok(());
+    }
     if bytes.len() < MIN_ONPAIR16_BLOCK_NUM_BYTES {
         return encode_raw_block(bytes, offsets, output);
     }
@@ -83,6 +103,62 @@ pub fn encode_block(
     Ok(())
 }
 
+fn fixed_value_num_bytes(offsets: &[u32]) -> Option<u32> {
+    let num_values = offsets.len().saturating_sub(1);
+    if num_values < MIN_FIXED_BLOCK_NUM_VALUES {
+        return None;
+    }
+    let value_num_bytes = offsets[1] - offsets[0];
+    let is_fixed = value_num_bytes > 0
+        && offsets
+            .windows(2)
+            .all(|bounds| bounds[1] - bounds[0] == value_num_bytes);
+    is_fixed.then_some(value_num_bytes)
+}
+
+pub(super) fn fixed_value_width(header: &[u8]) -> io::Result<Option<usize>> {
+    let (&kind, rest) = header
+        .split_first()
+        .ok_or_else(|| invalid_data("empty plain block"))?;
+    if kind != BLOCK_KIND_FIXED {
+        return Ok(None);
+    }
+    let width = rest
+        .first_chunk()
+        .ok_or_else(|| invalid_data("truncated fixed plain block"))?;
+    let value_num_bytes = u32::from_le_bytes(*width);
+    if value_num_bytes == 0 {
+        return Err(invalid_data("invalid fixed plain block length"));
+    }
+    Ok(Some(value_num_bytes as usize))
+}
+
+pub(super) fn fixed_block_value_num_bytes(
+    header: &[u8],
+    block_num_bytes: u64,
+    num_values: u32,
+) -> io::Result<Option<usize>> {
+    let Some(width) = fixed_value_width(header)? else {
+        return Ok(None);
+    };
+    if FIXED_HEADER_NUM_BYTES as u64 + u64::from(num_values) * width as u64 != block_num_bytes {
+        return Err(invalid_data("invalid fixed plain block length"));
+    }
+    Ok(Some(width))
+}
+
+pub(super) fn append_fixed_values(
+    values: &[u8],
+    value_num_bytes: usize,
+    data: &mut Vec<u8>,
+    end_offsets: &mut Vec<u32>,
+) {
+    let data_start = data.len();
+    data.extend_from_slice(values);
+    let num_values = values.len() / value_num_bytes;
+    end_offsets.extend((1..=num_values).map(|i| (data_start + i * value_num_bytes) as u32));
+}
+
 /// The decoded metadata of a block. All of the buffers are zero-copy views on the block bytes,
 /// except the dictionary offsets.
 /// Public for benchmarks only: not part of the stable API.
@@ -90,6 +166,7 @@ pub fn encode_block(
 pub enum PlainBlock {
     OnPair16(OnPair16Block),
     Raw(RawBlock),
+    Fixed(FixedBlock),
 }
 
 impl PlainBlock {
@@ -97,12 +174,17 @@ impl PlainBlock {
     ///
     /// Panics if `bytes` is corrupted.
     pub fn open(bytes: OwnedBytes, num_values: u32) -> PlainBlock {
-        assert!(!bytes.is_empty(), "empty plain block");
-        let kind: u8 = bytes[0];
-        match kind {
-            BLOCK_KIND_RAW => PlainBlock::Raw(RawBlock::open(bytes, num_values)),
-            BLOCK_KIND_ONPAIR16 => PlainBlock::OnPair16(OnPair16Block::open(bytes, num_values)),
-            _ => panic!("unknown plain block kind {kind}"),
+        Self::try_open(bytes, num_values).expect("invalid plain block")
+    }
+
+    pub(super) fn try_open(bytes: OwnedBytes, num_values: u32) -> io::Result<PlainBlock> {
+        if let Some(width) = fixed_block_value_num_bytes(&bytes, bytes.len() as u64, num_values)? {
+            return Ok(PlainBlock::Fixed(FixedBlock::new(bytes, width)));
+        }
+        match bytes[0] {
+            BLOCK_KIND_RAW => Ok(PlainBlock::Raw(RawBlock::open(bytes, num_values))),
+            BLOCK_KIND_ONPAIR16 => Ok(PlainBlock::OnPair16(OnPair16Block::open(bytes, num_values))),
+            kind => Err(invalid_data(format!("unknown plain block kind {kind}"))),
         }
     }
 
@@ -113,7 +195,33 @@ impl PlainBlock {
     pub fn append_value(&self, slot: u32, output: &mut Vec<u8>) {
         match self {
             PlainBlock::OnPair16(onpair16_block) => onpair16_block.append_value(slot, output),
-            PlainBlock::Raw(raw_block) => raw_block.append_value(slot, output),
+            PlainBlock::Raw(raw_block) => output.extend_from_slice(raw_block.value(slot)),
+            PlainBlock::Fixed(fixed_block) => output.extend_from_slice(fixed_block.value(slot)),
+        }
+    }
+
+    /// Only `OnPair16` needs `buffer` to decode the value.
+    #[inline]
+    pub(super) fn value<'a>(&'a self, slot: u32, buffer: &'a mut Vec<u8>) -> &'a [u8] {
+        match self {
+            PlainBlock::OnPair16(onpair16_block) => {
+                buffer.clear();
+                onpair16_block.append_value(slot, buffer);
+                buffer
+            }
+            PlainBlock::Raw(raw_block) => raw_block.value(slot),
+            PlainBlock::Fixed(fixed_block) => fixed_block.value(slot),
+        }
+    }
+
+    /// Fixed-width values can be compared in place without decoding offsets.
+    #[inline]
+    pub(super) fn fixed_values(&self, slots: Range<u32>) -> Option<(&[u8], usize)> {
+        match self {
+            PlainBlock::Fixed(fixed_block) => {
+                Some((fixed_block.values(slots), fixed_block.value_num_bytes()))
+            }
+            PlainBlock::OnPair16(_) | PlainBlock::Raw(_) => None,
         }
     }
 
@@ -137,6 +245,9 @@ impl PlainBlock {
                 }
             }
             PlainBlock::Raw(raw_block) => raw_block.append_value_range(slots, data, end_offsets),
+            PlainBlock::Fixed(fixed_block) => {
+                fixed_block.append_value_range(slots, data, end_offsets)
+            }
         }
     }
 }
@@ -250,8 +361,8 @@ mod tests {
         // Pseudo random bytes do not compress.
         let mut state = 42u64;
         let values: Vec<Vec<u8>> = (0..100)
-            .map(|_| {
-                (0..100)
+            .map(|i| {
+                (0..100 + i % 7)
                     .map(|_| {
                         state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
                         (state >> 56) as u8
@@ -260,6 +371,16 @@ mod tests {
             })
             .collect();
         test_roundtrip_aux(&values, BLOCK_KIND_RAW);
+    }
+
+    #[test]
+    fn test_fixed_block_selection() {
+        test_roundtrip_aux(&[b"abc".to_vec()], BLOCK_KIND_RAW);
+        test_roundtrip_aux(&[Vec::new(), Vec::new()], BLOCK_KIND_RAW);
+        test_roundtrip_aux(&[b"abc".to_vec(), b"def".to_vec()], BLOCK_KIND_FIXED);
+
+        let values = vec![b"0123456789abcdef0123456789ABCDEF".to_vec(); 1_000];
+        test_roundtrip_aux(&values, BLOCK_KIND_ONPAIR16);
     }
 
     /// Opens the block of 500 log lines, truncated to `truncated_len` bytes.

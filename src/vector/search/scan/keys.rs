@@ -235,9 +235,11 @@ impl GroupKeys {
                         DynamicColumn::Str(column) => KeyColumn::Terms(column.into()),
                         DynamicColumn::Bytes(column) => KeyColumn::Terms(column),
                         #[cfg(feature = "plain_codec")]
-                        DynamicColumn::PlainStr(column) => KeyColumn::Plain(column.reader()),
+                        DynamicColumn::PlainStr(column) => KeyColumn::Plain(column.sparse_reader()),
                         #[cfg(feature = "plain_codec")]
-                        DynamicColumn::PlainBytes(column) => KeyColumn::Plain(column.reader()),
+                        DynamicColumn::PlainBytes(column) => {
+                            KeyColumn::Plain(column.sparse_reader())
+                        }
                         _ => unreachable!("a term column opens as bytes or str"),
                     }
                 }
@@ -283,15 +285,13 @@ impl GroupKeys {
                 }
             },
             #[cfg(feature = "plain_codec")]
-            KeyColumn::Plain(reader) => {
-                self.term.clear();
-                if reader.append_first_value(doc, &mut self.term)? {
+            KeyColumn::Plain(reader) => match reader.read_first_value(doc)? {
+                Some(value) => {
                     self.report.term_decodes += 1;
-                    term_key(&self.term)
-                } else {
-                    GroupKey(None)
+                    term_key(value)
                 }
-            }
+                None => GroupKey(None),
+            },
         })
     }
 
@@ -394,5 +394,63 @@ impl RowKeys for GroupKeys {
 
     fn report(&self) -> Option<DistinctReport> {
         Some(self.report)
+    }
+}
+
+#[cfg(all(test, feature = "plain_codec"))]
+mod tests {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    use super::*;
+    use crate::index::IndexSettings;
+    use crate::schema::{BytesOptions, SchemaBuilder};
+    use crate::vector::storage::io::test_support::{PagedDirectory, PAGE_BYTES};
+    use crate::{Index, IndexWriter, TantivyDocument};
+
+    #[test]
+    fn plain_key_read_does_not_load_its_block() -> crate::Result<()> {
+        const NUM_DOCS: usize = 4_096;
+        const KEY_NUM_BYTES: usize = 16;
+        let mut schema_builder = SchemaBuilder::new();
+        let field = schema_builder.add_bytes_field(
+            "key",
+            BytesOptions::default().set_fast_codec(StrColumnCodec::Plain),
+        );
+        let directory = PagedDirectory::default();
+        let index = Index::create(
+            directory.clone(),
+            schema_builder.build(),
+            IndexSettings::default(),
+        )?;
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        // Random keys keep `OnPair16` from compressing the block.
+        let mut rng = StdRng::seed_from_u64(7);
+        let values: Vec<[u8; KEY_NUM_BYTES]> = (0..NUM_DOCS).map(|_| rng.random()).collect();
+        for value in &values {
+            let mut doc = TantivyDocument::default();
+            doc.add_bytes(field, value);
+            writer.add_document(doc)?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let key = DistinctKey {
+            field,
+            nulls: Nulls::Group,
+        };
+        directory.fast_reads.lock().unwrap().clear();
+        let mut keys = GroupKeys::open(searcher.segment_reader(0), key)?;
+        for doc in [0, NUM_DOCS - 1] {
+            assert_eq!(keys.read(doc as DocId)?.0, term_key(&values[doc]));
+        }
+        let num_bytes_read: usize = directory
+            .fast_reads
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, range)| range.len())
+            .sum();
+        assert!((2 * KEY_NUM_BYTES..PAGE_BYTES).contains(&num_bytes_read));
+        Ok(())
     }
 }
