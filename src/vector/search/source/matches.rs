@@ -24,7 +24,7 @@ pub(crate) struct MatchReport {
     pub(crate) clusters: usize,
     /// Matches pruned as deleted.
     pub(crate) dead: usize,
-    /// Work units charged: opens at `x`, scored rows at `(1 - x) / n_avg`.
+    /// Work units charged: opens at `x`, scored rows at `(1 - x) * (scored / cluster_rows)`.
     pub(crate) work_charged: f32,
     /// The resolved budget the meter charged against, in work units.
     pub(crate) work_budget: f32,
@@ -41,6 +41,7 @@ pub(crate) struct MatchClusters<'a> {
     clusters: Vec<(usize, Range<usize>)>,
     next: usize,
     meter: WorkMeter,
+    current_cluster_rows: usize,
     report: MatchReport,
 }
 
@@ -87,6 +88,7 @@ impl<'a> MatchClusters<'a> {
             clusters: Vec::new(),
             next: 0,
             meter: WorkMeter::new(budget, None),
+            current_cluster_rows: 0,
             report,
         };
         for (position, &(doc, address)) in located.iter().enumerate() {
@@ -126,10 +128,12 @@ impl ClusterSource for MatchClusters<'_> {
             return Ok(None);
         };
         self.next += 1;
-        self.meter.open();
+        let cluster_rows = self.index.cluster_num_rows(cluster)?;
+        self.current_cluster_rows = cluster_rows;
+        self.meter.open(0);
         Ok(Some(ClusterRows {
             cluster,
-            rows: (0..self.index.cluster_num_rows(cluster)?),
+            rows: 0..cluster_rows,
             offsets: Some(&self.offsets[positions.clone()]),
             docs: Some(&self.docs[positions]),
             centroid: None,
@@ -137,7 +141,7 @@ impl ClusterSource for MatchClusters<'_> {
     }
 
     fn admitted(&mut self, rows: usize) -> crate::Result<()> {
-        self.meter.rows(rows);
+        self.meter.rows(0, rows, self.current_cluster_rows);
         Ok(())
     }
 }

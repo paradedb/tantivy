@@ -2012,11 +2012,16 @@ fn located_path_charges_the_work_meter() -> crate::Result<()> {
     let searcher = fixture.index.reader()?.searcher();
     let vectors = first_segment(&searcher).1.vector_index(fixture.field)?;
     let ivf = vectors.index().unwrap();
-    let (budget, n_avg, x) = params.resolved_work_budget(ivf.num_clusters(), ivf.num_rows())?;
+    let (budget, _, x) = params.resolved_work_budget(ivf.num_clusters(), ivf.num_rows())?;
     assert_eq!(stats.access_path, AccessPath::Located);
     assert_eq!(hits.len(), 3, "every match is scored");
     assert_eq!(stats.candidates_scored, 3);
-    let charged = stats.located_clusters as f64 * x + 3.0 * (1.0 - x) / n_avg;
+    let mut row_work = 0.0;
+    for row in &stats.quantized_trace.scored_rows {
+        let cluster_rows = ivf.cluster_num_rows(row.block as usize)? as f64;
+        row_work += (1.0 - x) / cluster_rows;
+    }
+    let charged = stats.located_clusters as f64 * x + row_work;
     assert!((stats.work_charged - charged).abs() <= 1e-6, "{stats:?}");
     assert_eq!(stats.work_budget, f64::from(budget as f32));
     assert!(stats.work_charged > budget);
@@ -2573,9 +2578,11 @@ fn ann_reads_offsets_only_for_probed_clusters() -> crate::Result<()> {
             let candidates: Vec<_> = fixture
                 .candidates(&[17], &query)?
                 .into_iter()
-                .map(|c| crate::vector::Candidate {
+                .enumerate()
+                .map(|(rank, c)| crate::vector::RankedCluster {
                     sim: c.sim,
                     node: (ordinal, c.node),
+                    rank: rank as u32,
                 })
                 .collect();
             let collector = builder.build(prepared.with_candidates(candidates, None)?);

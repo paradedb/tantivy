@@ -88,9 +88,14 @@ impl<T: crate::vector::VectorElement> SegmentSearcher<T> {
                 .candidates
                 .iter()
                 .filter(|c| c.node.0 == ordinal)
-                .map(|c| Candidate {
-                    sim: c.sim,
-                    node: c.node.1,
+                .map(|c| {
+                    (
+                        Candidate {
+                            sim: c.sim,
+                            node: c.node.1,
+                        },
+                        c.rank,
+                    )
                 })
                 .collect(),
             inputs.routing_stats.get(&ordinal).map(|s| s.metrics),
@@ -680,9 +685,11 @@ impl Fixture {
         let candidates: Vec<_> = self
             .candidates(clusters, query)?
             .into_iter()
-            .map(|c| Candidate {
+            .enumerate()
+            .map(|(rank, c)| crate::vector::RankedCluster {
                 sim: c.sim,
                 node: (ordinal, c.node),
+                rank: rank as u32,
             })
             .collect();
         let collector = builder.build(prepared.with_candidates(candidates, None)?);
@@ -742,9 +749,11 @@ impl Fixture {
         let candidates: Vec<_> = match candidates {
             Some(candidates) => candidates
                 .into_iter()
-                .map(|c| Candidate {
+                .enumerate()
+                .map(|(rank, c)| crate::vector::RankedCluster {
                     sim: c.sim,
                     node: (segment.ordinal, c.node),
+                    rank: rank as u32,
                 })
                 .collect(),
             None => router.collect_segments(&prepared.routing_segments(), |_| {})?,

@@ -909,16 +909,22 @@ where
                     .candidates
                     .iter()
                     .filter(|c| c.node.0 == segment_ord)
-                    .map(|c| crate::vector::Candidate {
-                        sim: c.sim,
-                        node: c.node.1,
+                    .map(|c| {
+                        (
+                            crate::vector::Candidate {
+                                sim: c.sim,
+                                node: c.node.1,
+                            },
+                            c.rank,
+                        )
                     })
                     .collect(),
                 self.inputs
                     .routing_stats
                     .get(&segment_ord)
                     .map(|s| s.metrics),
-            ))
+            )
+            .with_widen_rank_start(self.inputs.widen_rank_start))
     }
 
     /// Searches one segment: prepares the query, runs the segment searcher, and lifts each hit's
@@ -1302,11 +1308,12 @@ where
                 scan.swap_topk(topk.as_mut());
                 scan.swap_rate(&mut rate);
                 let _stage = enter_vector_stage(scan.shortlist_stage());
-                meter.open();
+                meter.open(0);
                 if let Some(rows) = source.probe_global(candidate)? {
+                    let cluster_rows = rows.rows.len();
                     let scored = scan.shortlist(&rows)?;
                     source.admitted(scored)?;
-                    meter.rows(scored);
+                    meter.rows(0, scored, cluster_rows);
                     recall_reached = scan.recall_reached(&mut meter);
                 }
                 scan.swap_rate(&mut rate);
@@ -1515,7 +1522,7 @@ mod ivf_e2e_tests {
         exhaustive_params, ground_truth, routed_exhaustive_params, Grid2DClusterer, TestVectorIndex,
     };
     use crate::vector::{
-        AdaptiveProbeParams, Candidate, ClusterRef, PostFilterStage, ProbeTermination, RouterKind,
+        AdaptiveProbeParams, PostFilterStage, ProbeTermination, RouterKind,
         TopClustersBySimilarityCollector, VectorFilterStrategy, VectorSearchBudget, VectorStage,
     };
     use crate::{
@@ -2745,7 +2752,7 @@ mod ivf_e2e_tests {
                     .with_budget(budget);
                     let candidates = router.collect_segments(&routed, |_| {})?;
                     let bytes = serde_json::to_vec(&candidates).unwrap();
-                    let candidates: Vec<Candidate<ClusterRef>> =
+                    let candidates: Vec<crate::vector::RankedCluster> =
                         serde_json::from_slice(&bytes).unwrap();
                     let shared_work: Option<Arc<dyn crate::vector::SharedVectorWork>> =
                         Some(Arc::new(crate::vector::AtomicVectorWork::default()));
@@ -3294,7 +3301,7 @@ mod ivf_e2e_tests {
         assert_eq!(active.results, full.results);
         assert_eq!(active.stats.len(), 1);
         assert_eq!(active.stats[0].work_budget, full.stats[1].work_budget);
-        assert!(active.stats[0].work_charged > active.stats[0].work_budget);
+        assert!(active.stats[0].work_charged >= active.stats[0].work_budget);
         assert_eq!(active.stats[0].work_charged, full.stats[1].work_charged);
         Ok(())
     }
@@ -3421,16 +3428,24 @@ mod ivf_e2e_tests {
     #[test]
     fn adaptive_global_ceiling_charges_work_not_cluster_count() -> Result<()> {
         let centroids: Vec<_> = (0..16).map(|c| vec![c as f32 * 10.0, 0.0]).collect();
-        let vectors = (0..4)
+        let vectors: Vec<_> = (0..2)
             .flat_map(|_| {
                 centroids
                     .iter()
-                    .enumerate()
-                    .flat_map(|(c, v)| std::iter::repeat_n(v.clone(), if c < 8 { 1 } else { 32 }))
+                    .flat_map(|v| std::iter::repeat_n(v.clone(), 32))
             })
             .collect();
         let fixture = FixtureSpec::ivf(Metric::L2, centroids, vectors)
             .segments(2)
+            .label("matches", |i| {
+                let cluster = (i / 32) % 16;
+                let offset = i % 32;
+                if cluster < 8 {
+                    offset == 0
+                } else {
+                    true
+                }
+            })
             .build()?;
         let searcher = fixture.index.reader()?.searcher();
         let readers: Vec<_> = searcher
@@ -3439,7 +3454,8 @@ mod ivf_e2e_tests {
             .enumerate()
             .map(|(ord, reader)| VectorSegment::from((ord as u32, reader)))
             .collect();
-        let weight = fixture.all()?;
+        let filter = fixture.filter("matches");
+        let weight = fixture.weight(&filter)?;
         let mut results = Vec::new();
         for adaptive in [false, true] {
             let collector = TopDocs::with_limit(20)
@@ -3452,7 +3468,7 @@ mod ivf_e2e_tests {
                     located: LocatedPath::Off,
                     ..Default::default()
                 })
-                .build_for_searcher(&searcher, &crate::query::AllQuery)
+                .build_for_searcher(&searcher, &filter)
                 .unwrap();
             let result = collector.merge_fruits(collector.collect_segments(
                 weight.as_ref(),
@@ -3461,6 +3477,12 @@ mod ivf_e2e_tests {
             )?)?;
             assert_eq!(result.stats.iter().map(|s| s.work_budget).sum::<f64>(), 8.0);
             assert!(result.stats.iter().map(|s| s.work_charged).sum::<f64>() < 10.0);
+            let opened: usize = result
+                .stats
+                .iter()
+                .map(|s| s.postings_row + s.postings_skipped)
+                .sum();
+            assert!(opened > 8, "filtered clusters cost less than one unit each");
             results.push(result.results);
         }
         assert_eq!(results[0].len(), 20);

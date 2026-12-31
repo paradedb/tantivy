@@ -5,7 +5,7 @@ use crate::index::{SegmentId, SegmentReader};
 use crate::query::Weight;
 use crate::schema::Field;
 use crate::vector::filter::{DocFilter, FilterMatches};
-use crate::vector::router::candidate::Candidate;
+use crate::vector::router::candidate::RankedCluster;
 use crate::vector::search::segment::plan::{located_cap, PlanReport, ScanInput};
 use crate::vector::search::source::controller::{SharedVectorWork, WorkBudget, WorkUnits};
 use crate::vector::telemetry::{measure, StageTotals};
@@ -250,7 +250,7 @@ impl PreparedVectorSearch {
     /// order in this process.
     pub fn with_candidates(
         mut self,
-        candidates: Vec<Candidate<ClusterRef>>,
+        candidates: Vec<RankedCluster>,
         shared_work: Option<Arc<dyn SharedVectorWork>>,
     ) -> Result<VectorScanInputs> {
         let cluster_counts: HashMap<_, _> = self
@@ -299,12 +299,17 @@ impl PreparedVectorSearch {
                 }
             }
         }
+        let widen_rank_start = candidates.iter().map(|c| c.rank).max().map_or_else(
+            || self.budget.clusters.min(u32::MAX as usize) as u32,
+            |rank| rank.saturating_add(1),
+        );
         Ok(VectorScanInputs {
             prepared: self,
             candidates,
             unplanned,
             routing_stats: HashMap::new(),
             shared_work,
+            widen_rank_start,
         })
     }
 }
@@ -314,11 +319,12 @@ impl PreparedVectorSearch {
 #[derive(Clone)]
 pub struct VectorScanInputs {
     pub(crate) prepared: PreparedVectorSearch,
-    pub(crate) candidates: Vec<Candidate<ClusterRef>>,
+    pub(crate) candidates: Vec<RankedCluster>,
     /// Plans of the routed segments that received no candidate.
     pub(crate) unplanned: HashMap<SegmentOrdinal, PlanReport>,
     pub(crate) routing_stats: HashMap<SegmentOrdinal, crate::vector::VectorRoutingStats>,
     pub(crate) shared_work: Option<Arc<dyn SharedVectorWork>>,
+    pub(crate) widen_rank_start: u32,
 }
 
 impl VectorScanInputs {
@@ -328,6 +334,19 @@ impl VectorScanInputs {
         stats: Vec<crate::vector::VectorRoutingStats>,
     ) -> Self {
         self.routing_stats = stats.into_iter().map(|s| (s.segment_ordinal, s)).collect();
+        self
+    }
+
+    /// Sets the starting global rank for local shortlist widening when this worker received only a
+    /// subset of the query's globally routed candidates.
+    pub fn with_widen_rank_start(mut self, rank: u32) -> Self {
+        let floor = self
+            .candidates
+            .iter()
+            .map(|c| c.rank)
+            .max()
+            .map_or(0, |r| r.saturating_add(1));
+        self.widen_rank_start = rank.max(floor);
         self
     }
 
@@ -574,6 +593,279 @@ mod tests {
             .is_err());
         let fruit = collector.collect_segment(weight.as_ref(), 7, &segments[0].reader)?;
         assert_eq!(collector.merge_fruits(vec![fruit])?.results.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_work_preserves_serial_clusters_in_any_segment_order() -> Result<()> {
+        let fixture = FixtureSpec::clustered(Metric::L2, 32, 16, 2048)
+            .segments(2)
+            .label("matches", |i| i % 4 == 0)
+            .build()?;
+        let searcher = fixture.index.reader()?.searcher();
+        let segments: Vec<_> = searcher
+            .segment_readers()
+            .iter()
+            .enumerate()
+            .map(|(i, reader)| VectorSegment::from((i as u32, reader)))
+            .collect();
+        let filter = fixture.filter("matches");
+        let weight = fixture.weight(&filter)?;
+        let query = vec![0.0f32; 32];
+        let params = ProbeParams {
+            max_probe: 6,
+            located: LocatedPath::Off,
+            adaptive_probing: None,
+            ..Default::default()
+        };
+        let builder = TopDocs::with_limit(10)
+            .order_by_similarity(fixture.field, query.clone())
+            .with_probe_params(params.clone());
+        let budget = VectorSearchBudget::for_segments(fixture.field, &params, &segments)?;
+        let prepared = builder.prepare(weight.as_ref(), &segments, budget, |_| {})?;
+        let router = TopClustersBySimilarityCollector::new(
+            fixture.field,
+            query.clone(),
+            params.clone(),
+            prepared.match_fraction(),
+        )?
+        .with_budget(budget)
+        .without_candidate_limit();
+        let candidates = router.collect_segments(&prepared.routing_segments(), |_| {})?;
+        let serial_collector = builder
+            .clone()
+            .build(prepared.clone().with_candidates(candidates.clone(), None)?);
+        let serial = serial_collector.merge_fruits(serial_collector.collect_segments(
+            weight.as_ref(),
+            &segments,
+            |_| {},
+        )?)?;
+        let serial_opened =
+            |ord: usize| serial.stats[ord].postings_row + serial.stats[ord].postings_skipped;
+        assert!(serial_opened(0) > 0 && serial_opened(1) > 0);
+
+        for order in [[0usize, 1], [1, 0]] {
+            let work: Arc<dyn SharedVectorWork> =
+                Arc::new(crate::vector::AtomicVectorWork::default());
+            let mut fruits = Vec::new();
+            for &ord in &order {
+                let seg = &segments[ord];
+                let seg_prepared =
+                    builder.prepare(weight.as_ref(), std::slice::from_ref(seg), budget, |_| {})?;
+                let seg_candidates = candidates
+                    .iter()
+                    .filter(|c| c.node.0 == seg.ordinal)
+                    .copied()
+                    .collect();
+                let seg_collector = builder
+                    .clone()
+                    .build(seg_prepared.with_candidates(seg_candidates, Some(work.clone()))?);
+                fruits.push(seg_collector.collect_segment(
+                    weight.as_ref(),
+                    seg.ordinal,
+                    &seg.reader,
+                )?);
+            }
+            let distributed = serial_collector.merge_fruits(fruits)?;
+            for ord in 0..2 {
+                let parallel_opened =
+                    distributed.stats[ord].postings_row + distributed.stats[ord].postings_skipped;
+                assert!(
+                    parallel_opened >= serial_opened(ord),
+                    "order={order:?} seg={ord}: parallel opened {parallel_opened} < serial {}",
+                    serial_opened(ord)
+                );
+            }
+            assert_eq!(distributed.results.len(), serial.results.len());
+            for (p, s) in distributed.results.iter().zip(serial.results.iter()) {
+                assert!(
+                    p.0 >= s.0,
+                    "order={order:?}: distributed {p:?} worse than serial {s:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shortlist_widening_starts_after_last_global_rank() -> Result<()> {
+        let fixture = FixtureSpec::clustered(Metric::L2, 64, 16, 1024)
+            .segments(2)
+            .schedule(&[1])
+            .label("matches", |i| i % 20 == 0)
+            .build()?;
+        let searcher = fixture.index.reader()?.searcher();
+        let segments: Vec<_> = searcher
+            .segment_readers()
+            .iter()
+            .enumerate()
+            .map(|(ord, reader)| VectorSegment::from((ord as u32, reader)))
+            .collect();
+        let filter = fixture.filter("matches");
+        let weight = fixture.weight(&filter)?;
+        let mut query = vec![0.0; 64];
+        query[0] = 1.0;
+        let params = ProbeParams {
+            max_probe: 4,
+            located: LocatedPath::Off,
+            filter_strategy: Some(VectorFilterStrategy::Post {
+                stage: crate::vector::PostFilterStage::AfterQuantizedScoring,
+                estimated_selectivity: 0.05,
+            }),
+            ..Default::default()
+        };
+        let builder = TopDocs::with_limit(50)
+            .order_by_similarity(fixture.field, query.clone())
+            .with_probe_params(params.clone());
+        let budget = VectorSearchBudget::for_segments(fixture.field, &params, &segments)?;
+        let seg0_router = TopClustersBySimilarityCollector::new(
+            fixture.field,
+            query.clone(),
+            params.clone(),
+            1.0,
+        )?
+        .with_budget(budget);
+        let seg0_ranked = seg0_router.collect_segments(&segments[..1], |_| {})?;
+        let seg1_router =
+            TopClustersBySimilarityCollector::new(fixture.field, query.clone(), params, 1.0)?
+                .with_budget(budget);
+        let seg1_ranked = seg1_router.collect_segments(&segments[1..], |_| {})?;
+        assert!(seg0_ranked.len() >= 4 && !seg1_ranked.is_empty());
+
+        let cases: [(&str, Vec<RankedCluster>, usize); 2] = [
+            (
+                "empty_segment_widens",
+                seg0_ranked[..4]
+                    .iter()
+                    .enumerate()
+                    .map(|(rank, c)| RankedCluster {
+                        rank: rank as u32,
+                        ..*c
+                    })
+                    .collect(),
+                4,
+            ),
+            (
+                "partial_segment_widens",
+                std::iter::once(RankedCluster {
+                    rank: 0,
+                    ..seg1_ranked[0]
+                })
+                .chain(
+                    seg0_ranked[..3]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| RankedCluster {
+                            rank: (i + 1) as u32,
+                            ..*c
+                        }),
+                )
+                .collect(),
+                3,
+            ),
+        ];
+
+        for (name, candidates, expected_seg0_opened) in cases {
+            let global_next_rank = candidates
+                .iter()
+                .map(|c| c.rank)
+                .max()
+                .map_or(0, |r| r.saturating_add(1));
+
+            let prepared = builder.prepare(weight.as_ref(), &segments, budget, |_| {})?;
+            let work: Arc<dyn SharedVectorWork> =
+                Arc::new(crate::vector::AtomicVectorWork::default());
+            let collector = builder.clone().build(
+                prepared
+                    .clone()
+                    .with_candidates(candidates.clone(), Some(work))?,
+            );
+            let seg1_fruit = collector.merge_fruits(vec![collector.collect_segment(
+                weight.as_ref(),
+                segments[1].ordinal,
+                &segments[1].reader,
+            )?])?;
+            let seg0_fruit = collector.merge_fruits(vec![collector.collect_segment(
+                weight.as_ref(),
+                segments[0].ordinal,
+                &segments[0].reader,
+            )?])?;
+            assert!(
+                seg1_fruit.stats[0].postings_row > 0,
+                "{name}: seg1 should have widened"
+            );
+            assert_eq!(
+                seg0_fruit.stats[0].postings_row, expected_seg0_opened,
+                "{name}: shared inputs seg1 widening starved seg0"
+            );
+
+            if name == "empty_segment_widens" {
+                let work: Arc<dyn SharedVectorWork> =
+                    Arc::new(crate::vector::AtomicVectorWork::default());
+                let collector = builder
+                    .clone()
+                    .build(prepared.with_candidates(candidates.clone(), Some(work))?);
+                let seg0_fruit = collector.merge_fruits(vec![collector.collect_segment(
+                    weight.as_ref(),
+                    segments[0].ordinal,
+                    &segments[0].reader,
+                )?])?;
+                let seg1_fruit = collector.merge_fruits(vec![collector.collect_segment(
+                    weight.as_ref(),
+                    segments[1].ordinal,
+                    &segments[1].reader,
+                )?])?;
+                assert_eq!(seg0_fruit.stats[0].postings_row, expected_seg0_opened);
+                assert_eq!(
+                    seg1_fruit.stats[0].postings_row, 0,
+                    "{name}: seg1 should not widen after global ranks exhausted budget"
+                );
+            }
+
+            for explicit_start in [Some(global_next_rank), None] {
+                if explicit_start.is_none() && name != "empty_segment_widens" {
+                    continue;
+                }
+                let work: Arc<dyn SharedVectorWork> =
+                    Arc::new(crate::vector::AtomicVectorWork::default());
+                let mut per_seg = Vec::new();
+                for ord in [1usize, 0] {
+                    let seg = &segments[ord];
+                    let seg_prepared = builder.prepare(
+                        weight.as_ref(),
+                        std::slice::from_ref(seg),
+                        budget,
+                        |_| {},
+                    )?;
+                    let seg_candidates: Vec<_> = candidates
+                        .iter()
+                        .filter(|c| c.node.0 == seg.ordinal)
+                        .copied()
+                        .collect();
+                    let mut inputs =
+                        seg_prepared.with_candidates(seg_candidates, Some(work.clone()))?;
+                    if let Some(start) = explicit_start {
+                        inputs = inputs.with_widen_rank_start(start);
+                    }
+                    let seg_collector = builder.clone().build(inputs);
+                    let fruit =
+                        seg_collector.merge_fruits(vec![seg_collector.collect_segment(
+                            weight.as_ref(),
+                            seg.ordinal,
+                            &seg.reader,
+                        )?])?;
+                    per_seg.push(fruit);
+                }
+                assert!(
+                    per_seg[0].stats[0].postings_row > 0,
+                    "{name} ({explicit_start:?}): seg1 should have widened"
+                );
+                assert_eq!(
+                    per_seg[1].stats[0].postings_row, expected_seg0_opened,
+                    "{name} ({explicit_start:?}): distributed seg1 widening starved seg0"
+                );
+            }
+        }
         Ok(())
     }
 }

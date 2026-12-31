@@ -117,11 +117,11 @@ fn budget_params(max_probe: usize) -> ProbeParams {
 
 // --- Charges ---
 
-/// Opens charge `x` and scored rows `(1 - x)/n_avg`: an exhaustive unfiltered walk charges
-/// exactly the cluster count, skew moves the stop point, and filtered rows charge nothing.
+/// Opens charge `x` and scored rows `(1 - x) * (scored / cluster_rows)`: an exhaustive unfiltered
+/// walk charges exactly the cluster count regardless of cluster size skew, and filtered rows
+/// charge nothing.
 #[test]
 fn controller_charges_opens_and_scored_rows() -> crate::Result<()> {
-    // Sizes [5, 2, 2, 1]: an exhaustive walk charges exactly C = 4 whatever the skew.
     let fixture = sized_fixture(&[5, 2, 2, 1], 0.01)?;
     let full = walk_fixture(
         &fixture,
@@ -137,25 +137,16 @@ fn controller_charges_opens_and_scored_rows() -> crate::Result<()> {
         full.report
     );
 
-    // Sizes [30, 2, 2, 2, 2, 2]: n_avg = 20/3, x ~ 0.1975, a row ~ 0.1204. At a budget of 5
-    // the big cluster charges ~3.809 and each small one ~0.438, so the fourth open crosses it.
     let fixture = sized_fixture(&[30, 2, 2, 2, 2, 2], 0.001)?;
     let skewed = walk_fixture(&fixture, &AllQuery, &[0.0, 0.0], 41, budget_params(5))?;
     let probe = skewed.report.probe;
     assert_eq!(probe.termination, ProbeTermination::Ceiling);
-    assert_eq!(skewed.clusters.len(), 4, "{:?}", skewed.report);
-    assert!((probe.work_charged - 5.123).abs() < 2e-3, "{probe:?}");
-    let last_charge = 0.1975 + 2.0 * 0.1204;
-    assert!(
-        probe.work_charged > 5.0 && probe.work_charged - 5.0 <= last_charge + 1e-4,
-        "the overrun is at most the last cluster's charge: {probe:?}"
-    );
+    assert_eq!(skewed.clusters.len(), 5, "{:?}", skewed.report);
+    assert!((probe.work_charged - 5.0).abs() < 1e-5, "{probe:?}");
 
-    // Sizes [20, 2]: three of cluster 0's docs pass the filter; the rest are walked, not charged.
     let fixture = sized_fixture(&[20, 2], 0.001)?;
     let n_avg = 11.0;
     let x = DEFAULT_FIXED_PROBE_COST_ROWS / (DEFAULT_FIXED_PROBE_COST_ROWS + n_avg);
-    let row = (1.0 - x) / n_avg;
     let docs = fixture.cluster_docs(0)?[0][..3].to_vec();
     let max_doc = first_segment(&fixture.index.reader()?.searcher())
         .1
@@ -178,8 +169,9 @@ fn controller_charges_opens_and_scored_rows() -> crate::Result<()> {
     assert_eq!(counters.vectors_visited, 22);
     assert_eq!(filtered.rows, 3);
     assert!(
-        (filtered.report.probe.work_charged as f64 - (2.0 * x + 3.0 * row)).abs() < 1e-5,
-        "two opens and three rows: {:?}",
+        (filtered.report.probe.work_charged as f64 - (2.0 * x + (1.0 - x) * (3.0 / 20.0))).abs()
+            < 1e-5,
+        "two opens and three of twenty rows: {:?}",
         filtered.report
     );
 
@@ -226,17 +218,16 @@ fn probe_termination() -> crate::Result<()> {
     let fixture = grid(Metric::L2, RouterKind::Exact)?;
     let params = budget_params(2);
     let probe = fixture.with_segment(&AllQuery, &[0.0, 0.0], 3, &params, |seg| {
-        let (budget, n_avg, x) =
+        let (budget, _, _) =
             params.resolved_work_budget(seg.index.num_clusters(), seg.index.num_rows())?;
         let clusters = seg.index.num_clusters();
-        let rows = seg.index.num_rows() as f64;
         let walk = walk(seg)?;
         assert!(budget < clusters as f64, "the budget binds");
         assert!(walk.clusters.len() < clusters);
         let probe = walk.report.probe;
         assert!((probe.work_budget as f64 - budget).abs() <= 1e-6 * budget);
-        assert!(probe.work_charged as f64 > budget);
-        assert!(probe.work_charged as f64 <= budget + x + rows * (1.0 - x) / n_avg + 1e-6);
+        assert!(probe.work_charged as f64 >= budget - 1e-6);
+        assert!(probe.work_charged as f64 <= budget + 1.0 + 1e-6);
         Ok(probe)
     })?;
     assert_eq!(probe.termination, ProbeTermination::Ceiling);

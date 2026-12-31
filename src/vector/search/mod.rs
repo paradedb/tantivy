@@ -70,7 +70,8 @@ pub(crate) struct SegmentSearcher<T: VectorElement> {
     quantized: Option<Arc<QuantizedQueryCtx>>,
     probe_params: ProbeParams,
     segment: VectorSegment,
-    ranked: Vec<Candidate>,
+    ranked: Vec<(Candidate, u32)>,
+    widen_rank_start: u32,
     routing_metrics: RouterMetrics,
     pub(crate) shared_work: Option<Arc<dyn SharedVectorWork>>,
     /// Exact scores segments of this collector have finished. The scan seeds its TopK from them
@@ -111,6 +112,7 @@ impl<T: VectorElement> SegmentSearcher<T> {
             probe_params,
             segment,
             ranked: Vec::new(),
+            widen_rank_start: 0,
             routing_metrics: RouterMetrics::Exact { visited_count: 0 },
             collector_topk: None,
             distinct: None,
@@ -146,7 +148,7 @@ impl<T: VectorElement> SegmentSearcher<T> {
 
     pub(crate) fn with_candidates(
         mut self,
-        ranked: Vec<Candidate>,
+        ranked: Vec<(Candidate, u32)>,
         metrics: Option<RouterMetrics>,
     ) -> Self {
         self.ranked = ranked;
@@ -157,6 +159,11 @@ impl<T: VectorElement> SegmentSearcher<T> {
                     index.opened_router().kind().empty_metrics()
                 })
         });
+        self
+    }
+
+    pub(crate) fn with_widen_rank_start(mut self, rank: u32) -> Self {
+        self.widen_rank_start = rank;
         self
     }
 
@@ -184,7 +191,7 @@ impl<T: VectorElement> SegmentSearcher<T> {
                     weight,
                     &self.segment.reader,
                     &self.reader,
-                    self.ranked.iter().copied(),
+                    self.ranked.iter().map(|&(c, _)| c),
                 )?
             {
                 *filter = matches;
@@ -376,12 +383,17 @@ impl<T: VectorElement> SegmentSearcher<T> {
             ScanInput::Routed { filter, budget, .. } => {
                 let mut clusters = RouterClusters::from_ranked(
                     &self.reader,
-                    RouterIter::new(
+                    RouterIter::with_ranks(
                         self.ranked
                             .iter()
-                            .map(|c| Candidate {
-                                sim: c.sim,
-                                node: c.node.into(),
+                            .map(|&(c, rank)| {
+                                (
+                                    Candidate {
+                                        sim: c.sim,
+                                        node: c.node.into(),
+                                    },
+                                    rank,
+                                )
                             })
                             .collect(),
                         self.routing_metrics,
@@ -395,8 +407,16 @@ impl<T: VectorElement> SegmentSearcher<T> {
                 .with_doc_ids_for(G::KEYED);
                 scan.run(&mut clusters)?;
                 let mut window = self.ranked.len().max(1);
+                let mut next_widen_rank = self
+                    .ranked
+                    .iter()
+                    .map(|&(_, rank)| rank)
+                    .max()
+                    .map_or(self.widen_rank_start, |rank| {
+                        rank.saturating_add(1).max(self.widen_rank_start)
+                    });
                 while scan.needs_more_matches()
-                    && !clusters.exhausted()
+                    && !clusters.exhausted_at(next_widen_rank)
                     && window < index.num_clusters()
                 {
                     window = window.saturating_mul(2).min(index.num_clusters());
@@ -414,17 +434,22 @@ impl<T: VectorElement> SegmentSearcher<T> {
                         &mut [StageTotals::default()],
                         &mut |_| {},
                     );
-                    clusters.replace_ranking(RouterIter::new(
-                        ranking
-                            .clusters
-                            .into_iter()
-                            .map(|(_, c)| Candidate {
-                                node: c.node.into(),
-                                sim: c.sim,
-                            })
-                            .collect(),
-                        ranking.metrics[0],
-                    ));
+                    let widened = ranking
+                        .clusters
+                        .into_iter()
+                        .map(|(_, c)| {
+                            let rank = next_widen_rank;
+                            next_widen_rank = next_widen_rank.saturating_add(1);
+                            (
+                                Candidate {
+                                    node: c.node.into(),
+                                    sim: c.sim,
+                                },
+                                rank,
+                            )
+                        })
+                        .collect();
+                    clusters.replace_ranking(RouterIter::with_ranks(widened, ranking.metrics[0]));
                     scan.run(&mut clusters)?;
                 }
                 SourceReport::Router(clusters.finish())

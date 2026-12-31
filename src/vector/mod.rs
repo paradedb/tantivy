@@ -131,13 +131,15 @@ pub use params::{
     AdaptiveProbeParams, LocatedPath, ProbeParams, Selectivity, DEFAULT_FIXED_PROBE_COST_ROWS,
 };
 pub use quantization::{VectorQuantizationConfig, VectorQuantizationLayer};
-pub use router::candidate::Candidate;
+pub use router::candidate::{Candidate, RankedCluster};
 pub use router::collector::{TopClustersBySimilarityCollector, VectorRoutingStats};
 pub use router::{RouterKind, RouterMetrics};
 pub use search::input::{
     ClusterRef, PreparedVectorSearch, VectorScanInputs, VectorSearchBudget, VectorSegment,
 };
-pub use search::source::controller::{AtomicVectorWork, ProbeTermination, SharedVectorWork};
+pub use search::source::controller::{
+    vector_work_bucket, AtomicVectorWork, ProbeTermination, SharedVectorWork, VECTOR_WORK_BUCKETS,
+};
 pub use stats::{DistinctStats, ProbeField, ProbeStats, ProbeSummary, ProbeValue, SegmentScanKind};
 pub use storage::blocks::BlockAddress;
 pub use storage::io::{current_vector_read_kind, VectorReadKind};
