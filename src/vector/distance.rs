@@ -7,8 +7,10 @@
 //!
 //! The kernels that score one vector against several rows at once
 //! ([`l2_squared_many`], [`dot_many`], [`l2_squared_bytes_many`]) are
-//! written with NEON intrinsics on arm64. They keep the same lanes and add
-//! in the same order, so their scores are bit-identical too.
+//! written with NEON intrinsics on arm64, and with AVX2 or AVX-512 on
+//! x86-64 CPUs that have them. They keep the same lanes, add in the same
+//! order and reduce the lanes in one function, so their scores are
+//! bit-identical too.
 //!
 //! `LANES = 16` matches the f32 width of an AVX-512 register
 //! (`512 bits / sizeof::<f32>() == 16`), and is a multiple of the AVX2
@@ -125,6 +127,10 @@ pub fn dot<T: VectorElement>(a: &[T], b: &[T]) -> f32 {
 pub fn l2_squared_many<const N: usize>(a: &[f32], b: [&[f32]; N]) -> [f32; N] {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     return neon::score_rows::<true, N>(a, b);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(scores) = x86::score_rows::<true, N>(a, b) {
+        return scores;
+    }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     b.map(|b| l2_squared(a, b))
 }
@@ -134,6 +140,10 @@ pub fn l2_squared_many<const N: usize>(a: &[f32], b: [&[f32]; N]) -> [f32; N] {
 pub fn dot_many<const N: usize>(a: &[f32], b: [&[f32]; N]) -> [f32; N] {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     return neon::score_rows::<false, N>(a, b);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(scores) = x86::score_rows::<false, N>(a, b) {
+        return scores;
+    }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     b.map(|b| dot(a, b))
 }
@@ -147,12 +157,42 @@ pub fn l2_squared_bytes_many<const N: usize>(query: &[f32], docs: [&[u8]; N]) ->
         target_feature = "neon"
     ))]
     return neon::score_encoded_rows::<true, N>(query, docs);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(scores) = x86::score_encoded_rows::<true, N>(query, docs) {
+        return scores;
+    }
     #[cfg(not(all(
         target_arch = "aarch64",
         target_endian = "little",
         target_feature = "neon"
     )))]
     docs.map(|doc| l2_squared_bytes(query, doc))
+}
+
+/// A row's score from the [`LANES`] sums of a multi-row kernel, reduced as [`l2_squared`] (`L2`)
+/// and [`dot`] reduce theirs: the lanes in order, then each value from `whole` on.
+///
+/// # Safety
+///
+/// `b` points at `a.len()` readable values, of any alignment.
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    target_arch = "x86_64"
+))]
+#[inline]
+unsafe fn finish<const L2: bool>(
+    lanes: &[f32; LANES],
+    a: &[f32],
+    b: *const f32,
+    whole: usize,
+) -> f32 {
+    let mut score: f32 = lanes.iter().sum();
+    for (at, &x) in a.iter().enumerate().skip(whole) {
+        // SAFETY: `at < a.len()`, the values the caller guarantees behind `b`.
+        let y = unsafe { b.add(at).read_unaligned() };
+        score += if L2 { (x - y) * (x - y) } else { x * y };
+    }
+    score
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -231,14 +271,161 @@ mod neon {
                 // SAFETY: the chunk holds four values. NEON is enabled as above.
                 unsafe { vst1q_f32(lanes.as_mut_ptr(), sums) };
             }
-            let mut score: f32 = lanes.iter().sum();
-            for (at, &x) in a.iter().enumerate().skip(whole) {
-                // SAFETY: `at < a.len()`, the values the caller guarantees behind each of `b`.
-                let y = unsafe { b[of].add(at).read_unaligned() };
-                score += if L2 { (x - y) * (x - y) } else { x * y };
-            }
-            score
+            // SAFETY: the caller guarantees `a.len()` values behind each of `b`.
+            unsafe { super::finish::<L2>(&lanes, a, b[of], whole) }
         })
+    }
+}
+
+/// AVX2 and AVX-512 versions of the NEON kernels, picked from the CPU tier quant detects once per
+/// process.
+///
+/// Each keeps the [`LANES`] sums of the portable kernels, adds to every lane in the same order,
+/// multiplying and then adding with no fused step, and reduces the lanes in the same order, so
+/// the scores have the same bits.
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::arch::x86_64::*;
+
+    use quant::cpu::{tier, Tier};
+
+    #[cfg(doc)]
+    use super::{dot, l2_squared};
+    use super::{finish, LANES};
+
+    /// Floats per AVX2 register.
+    const AVX2_LANES: usize = 8;
+
+    // The AVX-512 kernel holds the sums in one register.
+    const _: () = assert!(LANES == 16 && LANES.is_multiple_of(AVX2_LANES));
+
+    /// [`score`] of rows held as values.
+    #[inline]
+    pub(super) fn score_rows<const L2: bool, const N: usize>(
+        a: &[f32],
+        b: [&[f32]; N],
+    ) -> Option<[f32; N]> {
+        assert!(b.iter().all(|b| b.len() == a.len()));
+        // SAFETY: each of `b` holds as many values as `a`, asserted above.
+        unsafe { score::<L2, N>(a, b.map(<[f32]>::as_ptr)) }
+    }
+
+    /// [`score`] of rows held as little-endian bytes.
+    #[inline]
+    pub(super) fn score_encoded_rows<const L2: bool, const N: usize>(
+        a: &[f32],
+        b: [&[u8]; N],
+    ) -> Option<[f32; N]> {
+        assert!(b.iter().all(|b| b.len() == size_of_val(a)));
+        // SAFETY: each of `b` holds the bytes of as many values as `a`, asserted above, and x86-64
+        // is little-endian, so every four bytes are a value in the target's byte order.
+        unsafe { score::<L2, N>(a, b.map(|b| b.as_ptr().cast())) }
+    }
+
+    /// [`l2_squared`] (`L2`) or [`dot`] of `a` and each of `b` with the kernel of the CPU's tier,
+    /// or `None` below the AVX2 tier.
+    ///
+    /// # Safety
+    ///
+    /// Each of `b` points at `a.len()` readable values, of any alignment.
+    #[inline]
+    unsafe fn score<const L2: bool, const N: usize>(
+        a: &[f32],
+        b: [*const f32; N],
+    ) -> Option<[f32; N]> {
+        match tier() {
+            // SAFETY: the tier is only reported when the CPU has avx512f; the caller upholds the
+            // rest of the contract.
+            Tier::Avx512 => Some(unsafe { score_avx512::<L2, N>(a, b) }),
+            // SAFETY: the tier is only reported when the CPU has avx2; the caller upholds the rest
+            // of the contract.
+            Tier::Avx2 => Some(unsafe { score_avx2::<L2, N>(a, b) }),
+            Tier::Baseline | Tier::Popcnt => None,
+        }
+    }
+
+    /// [`score`] with the [`LANES`] sums of a row in two AVX2 registers.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has avx2, and each of `b` points at `a.len()` readable values, of any alignment.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn score_avx2<const L2: bool, const N: usize>(
+        a: &[f32],
+        b: [*const f32; N],
+    ) -> [f32; N] {
+        let whole = a.len() / LANES * LANES;
+        let mut sums = [[_mm256_setzero_ps(); LANES / AVX2_LANES]; N];
+        for at in (0..whole).step_by(LANES) {
+            for (register, from) in (at..at + LANES).step_by(AVX2_LANES).enumerate() {
+                // SAFETY: `from + AVX2_LANES <= at + LANES <= whole <= a.len()`, the values the
+                // caller guarantees behind each of `b`. The loads take any alignment.
+                unsafe {
+                    let x = _mm256_loadu_ps(a.as_ptr().add(from));
+                    for (sums, b) in sums.iter_mut().zip(b) {
+                        let y = _mm256_loadu_ps(b.add(from));
+                        let term = if L2 {
+                            let apart = _mm256_sub_ps(x, y);
+                            _mm256_mul_ps(apart, apart)
+                        } else {
+                            _mm256_mul_ps(x, y)
+                        };
+                        sums[register] = _mm256_add_ps(sums[register], term);
+                    }
+                }
+            }
+        }
+        let mut scores = [0f32; N];
+        for ((score, sums), b) in scores.iter_mut().zip(&sums).zip(b) {
+            let mut lanes = [0f32; LANES];
+            for (lanes, &sums) in lanes.as_chunks_mut::<AVX2_LANES>().0.iter_mut().zip(sums) {
+                // SAFETY: the chunk holds a register's `AVX2_LANES` values.
+                unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), sums) };
+            }
+            // SAFETY: the caller guarantees `a.len()` values behind `b`.
+            *score = unsafe { finish::<L2>(&lanes, a, b, whole) };
+        }
+        scores
+    }
+
+    /// [`score`] with the [`LANES`] sums of a row in one AVX-512 register.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has avx512f, and each of `b` points at `a.len()` readable values, of any alignment.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn score_avx512<const L2: bool, const N: usize>(
+        a: &[f32],
+        b: [*const f32; N],
+    ) -> [f32; N] {
+        let whole = a.len() / LANES * LANES;
+        let mut sums = [_mm512_setzero_ps(); N];
+        for at in (0..whole).step_by(LANES) {
+            // SAFETY: `at + LANES <= whole <= a.len()`, the values the caller guarantees behind
+            // each of `b`. The loads take any alignment.
+            unsafe {
+                let x = _mm512_loadu_ps(a.as_ptr().add(at));
+                for (sums, b) in sums.iter_mut().zip(b) {
+                    let y = _mm512_loadu_ps(b.add(at));
+                    let term = if L2 {
+                        let apart = _mm512_sub_ps(x, y);
+                        _mm512_mul_ps(apart, apart)
+                    } else {
+                        _mm512_mul_ps(x, y)
+                    };
+                    *sums = _mm512_add_ps(*sums, term);
+                }
+            }
+        }
+        let mut scores = [0f32; N];
+        for ((score, &sums), b) in scores.iter_mut().zip(&sums).zip(b) {
+            let mut lanes = [0f32; LANES];
+            // SAFETY: `lanes` holds the register's `LANES` values.
+            unsafe { _mm512_storeu_ps(lanes.as_mut_ptr(), sums) };
+            // SAFETY: the caller guarantees `a.len()` values behind `b`.
+            *score = unsafe { finish::<L2>(&lanes, a, b, whole) };
+        }
+        scores
     }
 }
 
@@ -713,6 +900,142 @@ mod tests {
             let bytes = encoded.iter().map(|row| &row[1..]).enumerate();
             l2_squared_bytes_each(a, bytes, |at, distance| each.push((at, distance.to_bits())));
             prop_assert_eq!(&each, &in_order);
+        }
+    }
+
+    /// Values whose sums change with the order they are added in: magnitudes from 2^-20 to 2^21
+    /// with both signs.
+    fn order_sensitive(len: usize, seed: u64) -> Vec<f32> {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let mut rng = StdRng::seed_from_u64(seed);
+        (0..len)
+            .map(|_| {
+                let magnitude = 2f32.powi(rng.random_range(-20..=20)) * rng.random_range(1.0..2.0);
+                if rng.random() {
+                    magnitude
+                } else {
+                    -magnitude
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn order_sensitive_values_round_by_addition_order() {
+        let (a, b) = (order_sensitive(768, 0), order_sensitive(768, 1));
+        let terms: Vec<f32> = a.iter().zip(&b).map(|(x, y)| (x - y) * (x - y)).collect();
+        let forward: f32 = terms.iter().sum();
+        let backward: f32 = terms.iter().rev().sum();
+        assert_ne!(forward.to_bits(), backward.to_bits());
+    }
+
+    /// Each x86 kernel against the portable kernels, to the bit, whatever tier the CPU reports.
+    #[cfg(target_arch = "x86_64")]
+    mod x86_kernels {
+        use super::super::x86::{score_avx2, score_avx512};
+        use super::*;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Kernel {
+            Avx2,
+            Avx512,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Scored {
+            L2,
+            Dot,
+            L2Bytes,
+        }
+
+        /// Asserts `kernel` scores one to four rows as the portable kernel scores each alone, at
+        /// every length up to 70 and at 768, 1024 and 4096.
+        fn assert_matches_portable(kernel: Kernel, scored: Scored) {
+            let available = match kernel {
+                Kernel::Avx2 => std::arch::is_x86_feature_detected!("avx2"),
+                Kernel::Avx512 => std::arch::is_x86_feature_detected!("avx512f"),
+            };
+            assert!(available, "{kernel:?} needs a CPU or emulator that has it");
+            for len in (0..=70).chain([768, 1024, 4096]) {
+                let a = order_sensitive(len, 0);
+                let rows: [Vec<f32>; 4] =
+                    std::array::from_fn(|at| order_sensitive(len, at as u64 + 1));
+                // A leading byte leaves every value unaligned.
+                let encoded = rows.each_ref().map(|row| [vec![0], bytes(row)].concat());
+                assert_rows::<1>(kernel, scored, &a, &rows, &encoded);
+                assert_rows::<2>(kernel, scored, &a, &rows, &encoded);
+                assert_rows::<3>(kernel, scored, &a, &rows, &encoded);
+                assert_rows::<4>(kernel, scored, &a, &rows, &encoded);
+            }
+        }
+
+        fn assert_rows<const N: usize>(
+            kernel: Kernel,
+            scored: Scored,
+            a: &[f32],
+            rows: &[Vec<f32>; 4],
+            encoded: &[Vec<u8>; 4],
+        ) {
+            let want: [f32; N] = std::array::from_fn(|at| match scored {
+                Scored::L2 => l2_squared(a, &rows[at]),
+                Scored::Dot => dot(a, &rows[at]),
+                Scored::L2Bytes => l2_squared_bytes(a, &encoded[at][1..]),
+            });
+            let held: [*const f32; N] = std::array::from_fn(|at| match scored {
+                Scored::L2 | Scored::Dot => rows[at].as_ptr(),
+                Scored::L2Bytes => encoded[at][1..].as_ptr().cast(),
+            });
+            // SAFETY: `assert_matches_portable` asserted the CPU has the kernel's feature, and
+            // each of `held` points at `a.len()` values.
+            let got = unsafe {
+                match (kernel, scored) {
+                    (Kernel::Avx2, Scored::Dot) => score_avx2::<false, N>(a, held),
+                    (Kernel::Avx2, _) => score_avx2::<true, N>(a, held),
+                    (Kernel::Avx512, Scored::Dot) => score_avx512::<false, N>(a, held),
+                    (Kernel::Avx512, _) => score_avx512::<true, N>(a, held),
+                }
+            };
+            assert_eq!(
+                got.map(f32::to_bits),
+                want.map(f32::to_bits),
+                "{kernel:?} {scored:?}, {N} rows of {}",
+                a.len()
+            );
+        }
+
+        #[test]
+        fn l2_squared_many_avx2_matches_portable() {
+            assert_matches_portable(Kernel::Avx2, Scored::L2);
+        }
+
+        #[test]
+        fn dot_many_avx2_matches_portable() {
+            assert_matches_portable(Kernel::Avx2, Scored::Dot);
+        }
+
+        #[test]
+        fn l2_squared_bytes_many_avx2_matches_portable() {
+            assert_matches_portable(Kernel::Avx2, Scored::L2Bytes);
+        }
+
+        #[test]
+        #[ignore = "needs an AVX-512 CPU or emulator; CI runs it under Intel SDE"]
+        fn l2_squared_many_avx512_matches_portable() {
+            assert_matches_portable(Kernel::Avx512, Scored::L2);
+        }
+
+        #[test]
+        #[ignore = "needs an AVX-512 CPU or emulator; CI runs it under Intel SDE"]
+        fn dot_many_avx512_matches_portable() {
+            assert_matches_portable(Kernel::Avx512, Scored::Dot);
+        }
+
+        #[test]
+        #[ignore = "needs an AVX-512 CPU or emulator; CI runs it under Intel SDE"]
+        fn l2_squared_bytes_many_avx512_matches_portable() {
+            assert_matches_portable(Kernel::Avx512, Scored::L2Bytes);
         }
     }
 
