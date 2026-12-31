@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 
 use stacker::{ExpUnrolledLinkedList, MemoryArena};
 
+use crate::columnar::resolve_auto_codec;
 use crate::columnar::writer::column_operation::{ColumnOperation, PlainValueSpan, SymbolValue};
 use crate::dictionary::{DictionaryBuilder, UnorderedId};
 use crate::{Cardinality, NumericalType, NumericalValue, RowId, StrColumnCodec};
@@ -250,7 +251,12 @@ impl NumericalColumnWriter {
 pub(crate) enum StrOrBytesValues {
     /// Values are deduplicated in `dictionaries[dictionary_id]`. The column records
     /// `UnorderedId`s.
-    Dictionary { dictionary_id: u32 },
+    Dictionary {
+        dictionary_id: u32,
+        /// `Dictionary`, or the `Auto` that picks the written codec from `num_values`.
+        codec: StrColumnCodec,
+        num_values: u64,
+    },
     /// Values are appended to `value_bytes` in record order, without deduplication. The column
     /// records the `PlainValueSpan` of each value in `value_bytes`.
     Plain {
@@ -277,7 +283,11 @@ pub(crate) struct StrOrBytesColumnWriter {
 
 impl StrOrBytesColumnWriter {
     pub(crate) fn with_dictionary_id(dictionary_id: u32) -> StrOrBytesColumnWriter {
-        StrOrBytesColumnWriter::with_values(StrOrBytesValues::Dictionary { dictionary_id })
+        StrOrBytesColumnWriter::with_values(StrOrBytesValues::Dictionary {
+            dictionary_id,
+            codec: StrColumnCodec::Dictionary,
+            num_values: 0,
+        })
     }
 
     pub(crate) fn with_values(values: StrOrBytesValues) -> StrOrBytesColumnWriter {
@@ -290,8 +300,26 @@ impl StrOrBytesColumnWriter {
 
     pub(crate) fn codec(&self) -> StrColumnCodec {
         match self.values {
-            StrOrBytesValues::Dictionary { .. } => StrColumnCodec::Dictionary,
+            StrOrBytesValues::Dictionary { codec, .. } => codec,
             StrOrBytesValues::Plain { .. } => StrColumnCodec::Plain,
+        }
+    }
+
+    /// Returns the codec the column is serialized with, `Dictionary` or `Plain`.
+    pub(crate) fn resolved_codec(&self, dictionaries: &[DictionaryBuilder]) -> StrColumnCodec {
+        match self.values {
+            StrOrBytesValues::Dictionary {
+                dictionary_id,
+                codec:
+                    StrColumnCodec::Auto {
+                        min_values_per_term,
+                    },
+                num_values,
+            } => {
+                let num_terms = dictionaries[dictionary_id as usize].num_terms() as u64;
+                resolve_auto_codec(min_values_per_term, num_values, num_terms)
+            }
+            _ => self.codec(),
         }
     }
 
@@ -309,10 +337,15 @@ impl StrOrBytesColumnWriter {
         arena: &mut MemoryArena,
     ) {
         match &mut self.values {
-            StrOrBytesValues::Dictionary { dictionary_id } => {
+            StrOrBytesValues::Dictionary {
+                dictionary_id,
+                num_values,
+                ..
+            } => {
                 let unordered_id: UnorderedId =
                     dictionaries[*dictionary_id as usize].get_or_allocate_id(bytes, arena);
                 self.column_writer.record(doc, unordered_id, arena);
+                *num_values += 1;
             }
             StrOrBytesValues::Plain {
                 value_bytes,
@@ -330,14 +363,14 @@ impl StrOrBytesColumnWriter {
         }
     }
 
-    /// Panics if the column does not use the dictionary codec.
+    /// Panics if the column does not record its values in a dictionary.
     pub(super) fn dictionary_operation_iterator<'a>(
         &self,
         arena: &MemoryArena,
         old_to_new_ids: Option<&[RowId]>,
         byte_buffer: &'a mut Vec<u8>,
     ) -> impl Iterator<Item = ColumnOperation<UnorderedId>> + 'a + use<'a> {
-        assert_eq!(self.codec(), StrColumnCodec::Dictionary);
+        assert_ne!(self.codec(), StrColumnCodec::Plain);
         self.column_writer
             .operation_iterator(arena, old_to_new_ids, byte_buffer)
     }

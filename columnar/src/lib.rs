@@ -57,8 +57,9 @@ pub use iterable::Iterable;
 pub const DEFAULT_CODEC_TYPES: [CodecType; 2] = [CodecType::Bitpacked, CodecType::BlockwiseLinear];
 pub use columnar::{
     CURRENT_VERSION, ColumnType, ColumnTypeAndCodec, ColumnarReader, ColumnarWriter,
-    HasAssociatedColumnType, MergeRowOrder, ShuffleMergeOrder, StackMergeOrder, StrColumnCodec,
-    Version, compute_merged_term_ord_mapping, merge_columnar, merge_columnar_with_codecs,
+    DEFAULT_MAX_CODEC_CONVERSION_BYTES, HasAssociatedColumnType, MergeRowOrder, ShuffleMergeOrder,
+    StackMergeOrder, StrColumnCodec, Version, compute_merged_term_ord_mapping, merge_columnar,
+    merge_columnar_with_codecs,
 };
 use sstable::VoidSSTable;
 pub use term_cache::{StrTermCache, TermCache};
