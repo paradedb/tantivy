@@ -187,7 +187,6 @@ pub(crate) mod test_support {
         prepare()
     }
 
-    /// Tests need PostgreSQL's page size to count the pages each read touches.
     #[derive(Clone, Debug, Default)]
     pub(crate) struct PagedDirectory {
         inner: RamDirectory,

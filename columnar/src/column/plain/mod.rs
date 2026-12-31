@@ -34,7 +34,7 @@ const PLAIN_FORMAT_VERSION_WITH_FIXED_BLOCKS: u8 = 2;
 /// `block_index_num_bytes: u32 | column_index_num_bytes: u32 | format_version: u8`
 const PLAIN_FOOTER_NUM_BYTES: usize = 9;
 
-// PostgreSQL uses 8 KiB pages by default.
+// Some directories don't report their page size.
 const SPARSE_READ_COST_IN_BYTES: u64 = 8 << 10;
 
 fn invalid_data(msg: impl ToString) -> io::Error {
