@@ -476,9 +476,10 @@ impl DocSet for PlainColumnDocSet {
     }
 
     fn cost(&self) -> DocSetCost {
-        let probe = ProbeCost::FAST_FIELD.saturating_add(self.predicate.probe_cost());
+        let probe = ProbeCost::PLAIN_BLOCK.saturating_add(self.predicate.probe_cost());
+        let scan_len = self.max_doc.max(self.column.num_values());
         DocSetCost::new(
-            DriveCost(u64::from(self.max_doc).saturating_mul(probe.per_doc.0)),
+            DriveCost(u64::from(scan_len).saturating_mul(probe.per_doc.0)),
             probe,
         )
     }
@@ -661,6 +662,7 @@ mod tests {
 
             // Batches of consecutive docs and of scattered docs, some of them past the last doc.
             let mut docset = new_docset();
+            assert!(docset.cost().probe.prefers_batching());
             let mut first_doc = 0;
             while first_doc < max_doc + 100 {
                 let max_gap = if rng.random_bool(0.5) { 2 } else { 40 };

@@ -791,12 +791,8 @@ impl TermSetWeight {
             ExactPostings::Available => Some(reader.inverted_index(self.field)?),
             ExactPostings::Unavailable => None,
         };
-        let candidate_size = candidate_hint.map(CandidateHint::upper_bound);
         if let Some(inverted_index) = &inverted_index {
-            let num_values = u64::from(column.num_values());
-            let scan_cost =
-                candidate_size.map_or(num_values, |size| u64::from(size).min(num_values));
-            if !self.prefers_plain_scan(inverted_index.terms(), &column, scan_cost)? {
+            if !self.prefers_plain_scan(inverted_index.terms(), &column, candidate_hint)? {
                 return self
                     .dispatch_postings(reader, field_type, boost)
                     .map(UnpositionedScorer::from_positioned);
@@ -836,13 +832,18 @@ impl TermSetWeight {
         &self,
         terms: &TermDictionary,
         column: &PlainBytesColumn,
-        scan_cost: u64,
+        candidate_hint: Option<CandidateHint>,
     ) -> crate::Result<bool> {
         match &self.filter {
             KeyFilter::Terms(explicit) => {
                 let num_terms = (terms.num_terms() as u64).max(1);
-                let avg_docs_per_term = u64::from(column.num_docs()) / num_terms;
+                let avg_docs_per_term = (u64::from(column.num_docs()) / num_terms) as u32;
                 let cfg = &self.strategy_config;
+                if let Some(hint) = candidate_hint {
+                    let candidates = hint.upper_bound().min(column.num_docs());
+                    let cap = cfg.max_subsequent_bitset_keys(candidates, avg_docs_per_term);
+                    return Ok(explicit.terms_bytes.len() > cap);
+                }
                 let max_density = if avg_docs_per_term >= 2 {
                     cfg.bitset_max_density_multi
                 } else {
@@ -851,17 +852,22 @@ impl TermSetWeight {
                 // A key costs as much as a scan of
                 // `1 / (max_density * PLAIN_SCAN_DENSITY_FACTOR)` values.
                 let num_keys = explicit.terms_bytes.len() as f64;
-                Ok((scan_cost as f64) < num_keys / (max_density * PLAIN_SCAN_DENSITY_FACTOR))
+                let scan_cost = f64::from(column.num_values());
+                Ok(scan_cost < num_keys / (max_density * PLAIN_SCAN_DENSITY_FACTOR))
             }
-            // The postings path evaluates the predicate on every term within the bounds. The scan
-            // evaluates it on every value that it reads.
             KeyFilter::Predicate { .. } => {
+                let scan_cost = match candidate_hint {
+                    // Score pruning can leave far fewer probes than `upper_bound`.
+                    Some(CandidateHint::Pruned { .. }) => return Ok(true),
+                    Some(CandidateHint::Estimated(c)) => c.clamp(1, column.num_values()),
+                    None => column.num_values(),
+                };
                 let (lower, upper) = self.filter.byte_bounds();
                 scan_costs_less_than_postings(
                     terms,
                     lower,
                     upper,
-                    scan_cost,
+                    u64::from(scan_cost),
                     PREDICATE_TERM_COST_IN_VALUES,
                 )
             }
@@ -1638,6 +1644,55 @@ mod tests {
             crate::docset::SeekDangerResult::SeekLowerBound(TERMINATED)
         );
         assert_eq!(docset.advance(), TERMINATED);
+        Ok(())
+    }
+
+    #[cfg(feature = "plain_codec")]
+    #[test]
+    fn plain_candidate_strategy() -> crate::Result<()> {
+        use columnar::StrColumnCodec;
+
+        use super::ExplicitKeysPredicate;
+        use crate::query::TermPredicateQuery;
+
+        let mut schema = Schema::builder();
+        let field = schema.add_text_field("key", STRING.set_fast_codec(StrColumnCodec::Plain));
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_for_tests()?;
+        for i in 0..200 {
+            writer.add_document(doc!(field => (i / 2).to_string()))?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let segment = searcher.segment_reader(0);
+        let scoring = EnableScoring::disabled_from_searcher(&searcher);
+        let pruned = CandidateHint::Pruned { upper_bound: 200 };
+        let estimated = CandidateHint::Estimated(200);
+        let predicate = Arc::new(ExplicitKeysPredicate::new(&[b"42".to_vec()]));
+        let weight = TermPredicateQuery::new(field, predicate).weight(scoring)?;
+        for (hint, eager) in [(pruned, false), (estimated, true)] {
+            let scorer = weight.scorer_for_candidates_unpositioned(segment, 1.0, hint)?;
+            assert_eq!(scorer.is_positioned(), eager);
+            assert_eq!(scorer.into_positioned().doc(), 84);
+        }
+
+        // Each key occurs twice, so the density cutoff is two matches per 100 candidates.
+        for (density, eager) in [(1.0 / 100.0, false), (2.0 / 100.0, true)] {
+            let weight = TermSetQuery::new([Term::from_field_text(field, "42")])
+                .with_strategy_config(TermSetStrategyConfig {
+                    subsequent_bitset_max_density: density,
+                    ..Default::default()
+                })
+                .weight(scoring)?;
+            for hint in [
+                CandidateHint::Estimated(100),
+                CandidateHint::Pruned { upper_bound: 100 },
+            ] {
+                let scorer = weight.scorer_for_candidates_unpositioned(segment, 1.0, hint)?;
+                assert_eq!(scorer.is_positioned(), eager);
+                assert_eq!(scorer.into_positioned().doc(), 84);
+            }
+        }
         Ok(())
     }
 

@@ -1879,6 +1879,8 @@ mod tests {
     #[cfg(feature = "plain_codec")]
     #[test]
     fn plain_codec_field_scans_the_column() -> crate::Result<()> {
+        use std::collections::BTreeSet;
+
         use columnar::StrColumnCodec;
 
         use crate::schema::BytesOptions;
@@ -1913,7 +1915,6 @@ mod tests {
                 if i % 4 != 0 {
                     document.add_text(fast_only, &key);
                 }
-                // A doc has no bytes value, one, or two.
                 for prefix in ["one", "two"].iter().take((i % 3) as usize) {
                     let value = format!("{prefix}-{i:06}");
                     document.add_bytes(plain_bytes, value.as_bytes());
@@ -1931,80 +1932,79 @@ mod tests {
         };
         let strategy = || StrategyTag::try_from(sink.load(Ordering::Relaxed)).unwrap();
 
+        let hits = |query: &dyn Query| {
+            searcher
+                .search(query, &DocSetCollector)
+                .unwrap()
+                .into_iter()
+                .map(|addr| addr.doc_id)
+                .collect::<BTreeSet<_>>()
+        };
+
         // One key is cheaper to find in the postings.
         let one_key = TermSetQuery::new([Term::from_field_text(plain_str, "key-000042")])
             .with_strategy_config(cfg.clone());
-        assert_eq!(searcher.search(&one_key, &DocSetCollector)?.len(), 1);
+        assert_eq!(hits(&one_key), BTreeSet::from([42]));
         assert_eq!(strategy(), StrategyTag::Bitset);
 
-        let key_ids: Vec<u32> = (0..3000).step_by(7).collect();
-        let keys: Vec<String> = key_ids.iter().map(|i| format!("key-{i:06}")).collect();
-        let str_terms = |field| {
-            keys.iter()
-                .map(move |key| Term::from_field_text(field, key))
-        };
-        let str_predicate =
-            || Arc::new(SetPredicate::from_strings(keys.iter().map(String::as_str)));
-        let plain_str_hits = searcher.search(
-            &TermSetQuery::new(str_terms(plain_str)).with_strategy_config(cfg.clone()),
-            &DocSetCollector,
-        )?;
-        assert_eq!(strategy(), StrategyTag::Linear);
-        assert_eq!(plain_str_hits.len(), keys.len());
-        assert_eq!(
-            plain_str_hits,
-            searcher.search(&TermSetQuery::new(str_terms(dict_str)), &DocSetCollector)?
-        );
-
-        // Within narrow bounds, the postings have fewer terms than the column has docs.
-        for (upper, tag) in [(150, StrategyTag::Bitset), (2900, StrategyTag::Linear)] {
-            let bounded_query = TermPredicateQuery::new(plain_str, str_predicate())
-                .with_bounds(BoundsRange::new(
-                    Bound::Included(Term::from_field_text(plain_str, "key-000100")),
-                    Bound::Excluded(Term::from_field_text(plain_str, &format!("key-{upper:06}"))),
-                ))
-                .with_strategy_config(cfg.clone());
-            assert_eq!(
-                searcher.search(&bounded_query, &DocSetCollector)?.len(),
-                key_ids.iter().filter(|i| (100..upper).contains(*i)).count()
+        proptest!(ProptestConfig::with_cases(24), |(
+            mut key_ids in prop::collection::btree_set(0u32..3000, 64..500),
+            lower in 0u32..500,
+            // At most 15 matches fit the default `Bitset` threshold for 3000 docs.
+            narrow_width in 1u32..=15,
+            wide_end in 2500u32..3000,
+        )| {
+            let narrow_end = lower + narrow_width;
+            // Both endpoints must be keys to detect an off-by-one error.
+            key_ids.extend([lower, narrow_end, wide_end]);
+            let keys: Vec<String> = key_ids.iter().map(|i| format!("key-{i:06}")).collect();
+            let str_terms = |field| {
+                keys.iter().map(move |key| Term::from_field_text(field, key))
+            };
+            let plain_str_hits = hits(
+                &TermSetQuery::new(str_terms(plain_str)).with_strategy_config(cfg.clone()),
             );
-            assert_eq!(strategy(), tag);
-        }
+            prop_assert_eq!(strategy(), StrategyTag::Linear);
+            prop_assert_eq!(&plain_str_hits, &key_ids);
+            prop_assert_eq!(plain_str_hits, hits(&TermSetQuery::new(str_terms(dict_str))));
 
-        // The second value of a doc matches too.
-        let byte_keys: Vec<String> = key_ids.iter().map(|i| format!("two-{i:06}")).collect();
-        let bytes_terms = |field| {
-            byte_keys
-                .iter()
-                .map(move |key| Term::from_field_bytes(field, key.as_bytes()))
-        };
-        let plain_bytes_hits = searcher.search(
-            &TermSetQuery::new(bytes_terms(plain_bytes)).with_strategy_config(cfg.clone()),
-            &DocSetCollector,
-        )?;
-        assert_eq!(strategy(), StrategyTag::Linear);
-        assert_eq!(
-            plain_bytes_hits.len(),
-            key_ids.iter().filter(|i| *i % 3 == 2).count()
-        );
-        assert_eq!(
-            plain_bytes_hits,
-            searcher.search(
-                &TermSetQuery::new(bytes_terms(dict_bytes)),
-                &DocSetCollector
-            )?
-        );
+            let predicate = Arc::new(SetPredicate::from_strings(keys.iter().map(String::as_str)));
+            let bound = |i| Term::from_field_text(plain_str, &format!("key-{i:06}"));
+            for (upper, tag) in [
+                (narrow_end, StrategyTag::Bitset),
+                (wide_end, StrategyTag::Linear),
+            ] {
+                let bounded_query = TermPredicateQuery::new(plain_str, predicate.clone())
+                    .with_bounds(BoundsRange::new(
+                        Bound::Included(bound(lower)),
+                        Bound::Excluded(bound(upper)),
+                    ))
+                    .with_strategy_config(cfg.clone());
+                let expected: BTreeSet<_> = key_ids.range(lower..upper).copied().collect();
+                prop_assert_eq!(hits(&bounded_query), expected);
+                prop_assert_eq!(strategy(), tag);
+            }
 
-        // A field without postings has only the scan.
-        let fast_only_hits = searcher.search(
-            &FastFieldTermSetQuery::new(str_terms(fast_only)).with_strategy_config(cfg.clone()),
-            &DocSetCollector,
-        )?;
-        assert_eq!(strategy(), StrategyTag::Linear);
-        assert_eq!(
-            fast_only_hits.len(),
-            key_ids.iter().filter(|i| *i % 4 != 0).count()
-        );
+            let bytes_terms = |field| {
+                key_ids.iter().map(move |i| {
+                    Term::from_field_bytes(field, format!("two-{i:06}").as_bytes())
+                })
+            };
+            let plain_bytes_hits = hits(
+                &TermSetQuery::new(bytes_terms(plain_bytes)).with_strategy_config(cfg.clone()),
+            );
+            prop_assert_eq!(strategy(), StrategyTag::Linear);
+            let expected: BTreeSet<_> = key_ids.iter().copied().filter(|i| i % 3 == 2).collect();
+            prop_assert_eq!(&plain_bytes_hits, &expected);
+            prop_assert_eq!(plain_bytes_hits, hits(&TermSetQuery::new(bytes_terms(dict_bytes))));
+
+            let fast_only_hits = hits(
+                &FastFieldTermSetQuery::new(str_terms(fast_only)).with_strategy_config(cfg.clone()),
+            );
+            prop_assert_eq!(strategy(), StrategyTag::Linear);
+            let expected: BTreeSet<_> = key_ids.iter().copied().filter(|i| i % 4 != 0).collect();
+            prop_assert_eq!(fast_only_hits, expected);
+        });
         Ok(())
     }
 
