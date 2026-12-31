@@ -16,14 +16,18 @@
 
 use std::io::{self, Write};
 use std::ops::Deref;
+use std::sync::Arc;
 use std::{fmt, mem};
 
 use common::{BinarySerializable, HasLen};
-use superkmeans::{HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, SuperKMeansConfig};
+use superkmeans::{
+    HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, Parallelism, SuperKMeansConfig,
+};
 
 use crate::directory::FileSlice;
 use crate::schema::Metric;
 use crate::vector::distance::Similarity;
+use crate::vector::pool::training_pool;
 use crate::vector::router::arena::{FileSliceArena, HeldRows, VectorArena};
 #[cfg(any(test, feature = "unstable"))]
 use crate::vector::router::candidate::Candidate;
@@ -209,6 +213,7 @@ impl LevelClusterer for SuperKMeansLevelClusterer {
         let base = SuperKMeansConfig {
             data_already_rotated: true,
             angular: self.angular,
+            parallelism: Parallelism::Pool(Arc::clone(training_pool())),
             ..Default::default()
         };
         let cfg = HierarchicalSuperKMeansConfig {
@@ -216,10 +221,11 @@ impl LevelClusterer for SuperKMeansLevelClusterer {
             target_leaf_size,
             ..Default::default()
         };
-        let mut kmeans = HierarchicalSuperKMeans::with_config(dim, cfg);
-        let centroids = kmeans.train(data, n);
-        let assignments = kmeans.assign(data, &centroids, n);
-        (centroids, assignments)
+        let kmeans = HierarchicalSuperKMeans::with_config(dim, cfg);
+        let trained = kmeans.train(&mut Matrix::new(data, n, dim));
+        let centroids = Matrix::new(&trained.centroids, trained.n_clusters(), dim);
+        let assignments = kmeans.assign(Matrix::new(data, n, dim), centroids);
+        (trained.centroids, assignments)
     }
 }
 

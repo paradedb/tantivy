@@ -1,22 +1,25 @@
 //! The built-in [`IvfClusterer`]: hierarchical SuperKMeans.
 
 use std::fmt;
+use std::iter::StepBy;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 use superkmeans::{
     Dataset, FineClusters, HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix,
-    SoarAssigner, SuperKMeansIterationStats,
+    MatrixMut, MesoPartition, Parallelism, SoarAssigner, SuperKMeansIterationStats,
 };
 
 use crate::schema::VectorOptions;
 use crate::vector::clustering::soar::SOAR_CANDIDATES;
 use crate::vector::clustering::{
-    for_each_batch, AssignedBatch, AssignmentShortlist, IvfAssignmentCandidate, IvfCentroids,
-    IvfClusterer, IvfMatrix, IvfTrainingVectors, VectorSource,
+    check_read, for_each_batch, AssignedBatch, AssignmentShortlist, IvfAssignmentCandidate,
+    IvfCentroids, IvfClusterer, IvfMatrix, IvfTrainingVectors, VectorSource,
 };
 use crate::vector::distance::{dot, dot_each};
 use crate::vector::limits::{rows_within, TRAINING_BUDGET_BYTES};
+use crate::vector::pool::{training_pool, BatchIo, Pool};
 use crate::vector::stages::{self, Stage, Tally};
 use crate::{Result, TantivyError};
 
@@ -29,38 +32,121 @@ pub const DESIRED_TRAINING_VECTORS_PER_LIST: usize = 128;
 pub const MINIMUM_TRAINING_VECTORS_PER_LIST: usize = 16;
 
 /// Replays a [`VectorSource`] as a SuperKMeans [`Dataset`]. The first pass keeps rows
-/// `0..kept_rows` decoded so later passes skip reading them; the rest stream through batches of
-/// `batch_rows`.
+/// `0..kept_rows` decoded so later passes skip reading them; the rest are read a batch of
+/// `batch_rows` at a time, each while the training pool works on the batch before it.
 struct SourceDataset<'a> {
     source: &'a mut dyn VectorSource,
-    dim: usize,
     kept_rows: usize,
     batch_rows: usize,
-    kept: Option<IvfMatrix<f32>>,
-    /// The streamed batch in hand.
-    batch: IvfMatrix<f32>,
+    kept: IvfMatrix<f32>,
 }
 
 impl Dataset for SourceDataset<'_> {
     type Error = TantivyError;
 
-    fn for_each_batch(&mut self, f: &mut dyn FnMut(Matrix<'_>)) -> crate::Result<()> {
+    fn for_each_batch(&mut self, f: &mut (dyn FnMut(Matrix<'_>) + Send)) -> crate::Result<()> {
+        self.keep()?;
         let num_rows = self.source.num_rows();
-        if self.kept.is_none() && self.kept_rows > 0 {
-            let IvfTrainingVectors::F32(batch) = self.source.read_range(0..self.kept_rows)?;
-            self.kept = Some(checked_matrix(batch.matrix, self.kept_rows, self.dim)?);
+        let mut reads = PassReads {
+            source: &mut *self.source,
+            kept_out: false,
+            starts: (self.kept_rows..num_rows).step_by(self.batch_rows),
+            batch_rows: self.batch_rows,
+            num_rows,
+            dim: self.kept.dims,
+        };
+        let kept = &self.kept;
+        let work = |batch: &mut TrainingBatch| {
+            let rows = match batch {
+                TrainingBatch::Kept => kept,
+                TrainingBatch::Read(rows) => &*rows,
+            };
+            if rows.rows > 0 {
+                f(Matrix::new(&rows.values, rows.rows, rows.dims));
+            }
+            Ok(())
+        };
+        Pool::Of(training_pool()).pipeline(&mut reads, work)
+    }
+
+    fn n_rows(&mut self) -> Option<usize> {
+        Some(self.source.num_rows())
+    }
+
+    /// Copies the rows from the kept ones when they are every row, else reads them by themselves.
+    fn read_rows(&mut self, rows: &[u32], out: &mut [f32]) -> crate::Result<bool> {
+        let dim = self.kept.dims;
+        if self.kept_rows == self.source.num_rows() {
+            self.keep()?;
+            for (&row, out) in rows.iter().zip(out.chunks_exact_mut(dim)) {
+                out.copy_from_slice(&self.kept.values[row as usize * dim..][..dim]);
+            }
+        } else {
+            let mut values = Vec::new();
+            self.source.read_rows_into(rows, &mut values)?;
+            check_read(&values, rows.len(), dim)?;
+            out.copy_from_slice(&values);
         }
-        if let Some(kept) = &self.kept {
+        Ok(true)
+    }
+}
+
+impl SourceDataset<'_> {
+    /// Reads the rows to keep, unless they are.
+    fn keep(&mut self) -> crate::Result<()> {
+        if self.kept.rows < self.kept_rows {
+            self.kept.read(&mut *self.source, 0..self.kept_rows)?;
+        }
+        Ok(())
+    }
+}
+
+/// A batch of a meso pass.
+#[derive(Default)]
+enum TrainingBatch {
+    /// The rows the training keeps decoded across passes.
+    #[default]
+    Kept,
+    /// Rows past the kept ones, read for this pass.
+    Read(IvfMatrix<f32>),
+}
+
+/// The calling thread's side of a meso pass: the kept rows, then the rest a batch at a time.
+struct PassReads<'a> {
+    source: &'a mut dyn VectorSource,
+    /// Whether the kept rows were handed over.
+    kept_out: bool,
+    /// The first row of each batch past the kept ones.
+    starts: StepBy<Range<usize>>,
+    batch_rows: usize,
+    num_rows: usize,
+    dim: usize,
+}
+
+impl BatchIo<TrainingBatch> for PassReads<'_> {
+    fn read(&mut self, batch: &mut TrainingBatch) -> crate::Result<bool> {
+        if !self.kept_out {
+            self.kept_out = true;
             if self.source.wants_cancel() {
                 return Err(TantivyError::Cancelled);
             }
-            f(Matrix::new(&kept.values, kept.rows, kept.dims));
+            *batch = TrainingBatch::Kept;
+            return Ok(true);
         }
-        for start in (self.kept_rows..num_rows).step_by(self.batch_rows) {
-            let end = (start + self.batch_rows).min(num_rows);
-            self.batch.read(&mut *self.source, start..end)?;
-            f(Matrix::new(&self.batch.values, self.batch.rows, self.dim));
-        }
+        let Some(start) = self.starts.next() else {
+            return Ok(false);
+        };
+        let end = (start + self.batch_rows).min(self.num_rows);
+        let mut rows = match std::mem::take(batch) {
+            TrainingBatch::Read(rows) => rows,
+            TrainingBatch::Kept => IvfMatrix::empty(self.dim),
+        };
+        rows.read(&mut *self.source, start..end)?;
+        *batch = TrainingBatch::Read(rows);
+        Ok(true)
+    }
+
+    fn write(&mut self, _: &mut TrainingBatch) -> crate::Result<()> {
         Ok(())
     }
 }
@@ -138,6 +224,9 @@ impl fmt::Debug for SuperKMeansClusterer {
 
 impl SuperKMeansClusterer {
     /// Defaults: [`DEFAULT_TARGET_LEAF_SIZE`], automatic training sample (`None`), no memory limit.
+    ///
+    /// Every index holds one, so it starts no thread: its models compute on [`training_pool`],
+    /// which starts when one first trains or assigns.
     pub fn new() -> Self {
         let mut config = HierarchicalSuperKMeansConfig::default();
         config.base.suppress_warnings = true;
@@ -227,14 +316,21 @@ impl SuperKMeansClusterer {
             .max(1.0) as usize
     }
 
+    /// The config of a model that clusters angularly or not, computing on [`training_pool`].
+    fn model_config(&self, angular: bool) -> HierarchicalSuperKMeansConfig {
+        let mut config = self.config.clone();
+        config.base.angular = angular;
+        config.base.parallelism = Parallelism::Pool(Arc::clone(training_pool()));
+        config
+    }
+
     /// Config for HierarchicalSuperKMeans, with leaf size scaled by `training_sample_ratio`.
     fn training_config(
         &self,
         angular: bool,
         training_sample_ratio: f32,
     ) -> HierarchicalSuperKMeansConfig {
-        let mut config = self.config.clone();
-        config.base.angular = angular;
+        let mut config = self.model_config(angular);
         config.target_leaf_size = self.training_target_leaf_size(training_sample_ratio);
         config
     }
@@ -246,15 +342,16 @@ impl SuperKMeansClusterer {
     }
 
     /// Rows a training on `num_rows` keeps decoded, and rows per batch it streams past them: every
-    /// row when the budget holds them, else as many as leave room for one batch.
+    /// row when the budget holds them, else as many as leave room for two batches, one read while
+    /// the pool works on the other.
     fn training_rows(&self, vector_options: &VectorOptions, num_rows: usize) -> (usize, usize) {
         let budget_rows = self.budget_rows(vector_options);
         if num_rows <= budget_rows {
             return (num_rows, budget_rows);
         }
         let most_rows = rows_within(TRAINING_BUDGET_BYTES, vector_options.bytes_per_vector());
-        let batch_rows = (budget_rows / 8).clamp(1, most_rows);
-        (budget_rows - batch_rows, batch_rows)
+        let batch_rows = (budget_rows / 4).clamp(1, most_rows);
+        (budget_rows.saturating_sub(2 * batch_rows), batch_rows)
     }
 
     /// The assigner for `(dim, angular)`, built on first use and kept for the next batch.
@@ -268,8 +365,7 @@ impl SuperKMeansClusterer {
                 Arc::clone(&assigner.kmeans)
             }
             _ => {
-                let mut config = self.config.clone();
-                config.base.angular = angular;
+                let config = self.model_config(angular);
                 let kmeans = Arc::new(HierarchicalSuperKMeans::with_config(dim, config));
                 *cached = Some(Assigner {
                     dim,
@@ -283,21 +379,146 @@ impl SuperKMeansClusterer {
 }
 
 /// The end of the fine-step group of meso clusters starting at `start`, given the partition's
-/// `offsets`. Clusters join while the group plus the fine step's working copy of its largest
-/// cluster stays within `capacity` rows; a group always holds at least one cluster.
+/// `offsets`. Clusters join while the group stays within `capacity` rows; a group holds at least
+/// one cluster unless none is left.
 fn fine_group_end(offsets: &[usize], start: usize, capacity: usize) -> usize {
     let n_meso = offsets.len() - 1;
-    let mut end = start + 1;
-    let mut largest = offsets[end] - offsets[start];
-    while end < n_meso {
-        let next_largest = largest.max(offsets[end + 1] - offsets[end]);
-        if offsets[end + 1] - offsets[start] + next_largest > capacity {
-            break;
-        }
-        largest = next_largest;
+    let mut end = (start + 1).min(n_meso);
+    while end < n_meso && offsets[end + 1] - offsets[start] <= capacity {
         end += 1;
     }
     end
+}
+
+/// The fine clusters of consecutive meso clusters, a task each on the training pool. `values`
+/// holds their rows, one cluster after the other, and is trained in; `offsets` is where each
+/// starts in the partition, and where the last ends.
+fn train_side_by_side(
+    kmeans: &HierarchicalSuperKMeans,
+    mut values: &mut [f32],
+    dim: usize,
+    offsets: &[usize],
+) -> Vec<FineClusters> {
+    let mut clusters = Vec::with_capacity(offsets.len() - 1);
+    for bounds in offsets.windows(2) {
+        let rows = bounds[1] - bounds[0];
+        let (cluster, rest) = values.split_at_mut(rows * dim);
+        clusters.push((cluster, rows));
+        values = rest;
+    }
+    let clusters = clusters.into_par_iter().with_max_len(1);
+    let train =
+        |(cluster, rows)| kmeans.train_meso_cluster(&mut MatrixMut::new(cluster, rows, dim));
+    training_pool().install(|| clusters.map(train).collect())
+}
+
+/// The fine step on a sample still decoded in `values`, in scan order: the rows are regrouped by
+/// meso cluster in place and trained there, a group of up to `capacity` rows at a time.
+fn train_kept(
+    kmeans: &HierarchicalSuperKMeans,
+    source: &dyn VectorSource,
+    meso: &MesoPartition,
+    values: &mut [f32],
+    dim: usize,
+    capacity: usize,
+) -> crate::Result<Vec<f32>> {
+    permute_rows(values, dim, &meso.rows);
+    let mut centroids = Vec::new();
+    let (mut values, mut start) = (values, 0);
+    while start < meso.n_meso() {
+        if source.wants_cancel() {
+            return Err(TantivyError::Cancelled);
+        }
+        let end = fine_group_end(&meso.offsets, start, capacity);
+        let offsets = &meso.offsets[start..=end];
+        let rows = meso.offsets[end] - meso.offsets[start];
+        let (group, rest) = values.split_at_mut(rows * dim);
+        take_fine(
+            &mut centroids,
+            &train_side_by_side(kmeans, group, dim, offsets),
+        );
+        (values, start) = (rest, end);
+    }
+    Ok(centroids)
+}
+
+/// The fine step on a sample read back from `source` a group of up to `capacity` rows at a time,
+/// each group while the training pool trains the one before it.
+fn train_read_back(
+    kmeans: &HierarchicalSuperKMeans,
+    source: &mut dyn VectorSource,
+    meso: &MesoPartition,
+    dim: usize,
+    capacity: usize,
+) -> crate::Result<Vec<f32>> {
+    let mut reads = GroupReads {
+        source,
+        meso,
+        next: 0,
+        capacity,
+        dim,
+        centroids: Vec::new(),
+    };
+    let work = |group: &mut FineGroup| {
+        let offsets = &meso.offsets[group.clusters.start..=group.clusters.end];
+        group.fine = train_side_by_side(kmeans, &mut group.values, dim, offsets);
+        Ok(())
+    };
+    Pool::Of(training_pool()).pipeline(&mut reads, work)?;
+    Ok(reads.centroids)
+}
+
+/// Consecutive meso clusters on their way through the fine step.
+#[derive(Default)]
+struct FineGroup {
+    clusters: Range<usize>,
+    /// Their rows, one cluster after the other, read in one ordered pass and trained in.
+    values: Vec<f32>,
+    /// Their fine clusters, once trained.
+    fine: Vec<FineClusters>,
+}
+
+/// The calling thread's side of [`train_read_back`]: reads each group, and takes the centroids of
+/// each trained one in order.
+struct GroupReads<'a> {
+    source: &'a mut dyn VectorSource,
+    meso: &'a MesoPartition,
+    /// The first meso cluster of the next group.
+    next: usize,
+    capacity: usize,
+    dim: usize,
+    centroids: Vec<f32>,
+}
+
+impl BatchIo<FineGroup> for GroupReads<'_> {
+    fn read(&mut self, group: &mut FineGroup) -> crate::Result<bool> {
+        let offsets = &self.meso.offsets;
+        group.clusters = self.next..fine_group_end(offsets, self.next, self.capacity);
+        if group.clusters.is_empty() {
+            return Ok(false);
+        }
+        if self.source.wants_cancel() {
+            return Err(TantivyError::Cancelled);
+        }
+        self.next = group.clusters.end;
+        let rows = &self.meso.rows[offsets[group.clusters.start]..offsets[group.clusters.end]];
+        self.source.read_rows_into(rows, &mut group.values)?;
+        check_read(&group.values, rows.len(), self.dim)?;
+        Ok(true)
+    }
+
+    fn write(&mut self, group: &mut FineGroup) -> crate::Result<()> {
+        take_fine(&mut self.centroids, &group.fine);
+        Ok(())
+    }
+}
+
+/// Appends the centroids of `fine`, the fine clusters of consecutive meso clusters, in order.
+fn take_fine(centroids: &mut Vec<f32>, fine: &[FineClusters]) {
+    for fine in fine {
+        tally_fine(fine);
+        centroids.extend_from_slice(&fine.centroids);
+    }
 }
 
 /// Counts the work of k-means runs from their `passes`: each compares every row with every
@@ -341,69 +562,38 @@ impl IvfClusterer for SuperKMeansClusterer {
 
         let budget_rows = self.budget_rows(options);
         let (kept_rows, batch_rows) = self.training_rows(options, num_rows);
-        let mut dataset = SourceDataset {
-            source: &mut *source,
-            dim,
-            kept_rows,
-            batch_rows,
-            kept: None,
-            batch: IvfMatrix::empty(dim),
+        let (meso, mut kept) = {
+            let _in_meso = stages::enter(Stage::TrainMeso);
+            let mut dataset = SourceDataset {
+                source: &mut *source,
+                kept_rows,
+                batch_rows,
+                kept: IvfMatrix::empty(dim),
+            };
+            let meso = kmeans.train_meso(&mut dataset, num_rows)?;
+            tally_passes(&meso.stats);
+            (meso, dataset.kept)
         };
-        let in_meso = stages::enter(Stage::TrainMeso);
-        let meso = kmeans.train_meso(&mut dataset, num_rows)?;
-        tally_passes(&meso.stats);
-        drop(in_meso);
-        let kept = dataset.kept.take();
         let _in_fine = stages::enter(Stage::TrainFine);
-
-        let largest_meso = (0..meso.n_meso())
-            .map(|m| meso.meso_rows(m).len())
+        // The fine step copies out the rows of a group's clusters that it splits further: the
+        // kept rows leave the rest of the budget for that copy, and read back, the budget holds two
+        // groups and the copy of one.
+        let largest_meso = meso
+            .offsets
+            .windows(2)
+            .map(|b| b[1] - b[0])
             .max()
             .unwrap_or(0);
-        let mut centroids = Vec::new();
-        match kept {
-            // Every row is still decoded: regroup them in place by meso cluster, no reads.
-            Some(mut kept) if kept.rows == num_rows && num_rows + largest_meso <= budget_rows => {
-                permute_rows(&mut kept.values, dim, &meso.rows);
-                for m in 0..meso.n_meso() {
-                    if source.wants_cancel() {
-                        return Err(TantivyError::Cancelled);
-                    }
-                    let rows = meso.offsets[m]..meso.offsets[m + 1];
-                    let fine = kmeans.train_meso_cluster(
-                        &kept.values[rows.start * dim..rows.end * dim],
-                        rows.len(),
-                    );
-                    tally_fine(&fine);
-                    centroids.extend_from_slice(&fine.centroids);
-                }
-            }
-            // Otherwise free the kept rows and load consecutive meso clusters as one group per
-            // `read_rows`, so the source can fetch each group in a single ordered pass.
-            kept => {
-                drop(kept);
-                let mut start = 0;
-                while start < meso.n_meso() {
-                    let end = fine_group_end(&meso.offsets, start, budget_rows);
-                    let group_start = meso.offsets[start];
-                    let group_rows = &meso.rows[group_start..meso.offsets[end]];
-                    let IvfTrainingVectors::F32(group) = source.read_rows(group_rows)?;
-                    let group = checked_matrix(group.matrix, group_rows.len(), dim)?;
-                    for m in start..end {
-                        if source.wants_cancel() {
-                            return Err(TantivyError::Cancelled);
-                        }
-                        let rows = meso.offsets[m] - group_start..meso.offsets[m + 1] - group_start;
-                        let fine = kmeans.train_meso_cluster(
-                            &group.values[rows.start * dim..rows.end * dim],
-                            rows.len(),
-                        );
-                        tally_fine(&fine);
-                        centroids.extend_from_slice(&fine.centroids);
-                    }
-                    start = end;
-                }
-            }
+        let centroids = if kept.rows == num_rows && num_rows + largest_meso <= budget_rows {
+            let capacity = budget_rows - num_rows;
+            train_kept(&kmeans, source, &meso, &mut kept.values, dim, capacity)?
+        } else {
+            drop(kept);
+            train_read_back(&kmeans, source, &meso, dim, (budget_rows / 3).max(1))?
+        };
+        // A cancel that arrives while the last group trains is seen before the centroids return.
+        if source.wants_cancel() {
+            return Err(TantivyError::Cancelled);
         }
         if centroids.is_empty() || centroids.len() % dim != 0 {
             return Err(TantivyError::InternalError(format!(
@@ -433,9 +623,8 @@ impl IvfClusterer for SuperKMeansClusterer {
             self.budget_rows(options),
             |IvfTrainingVectors::F32(batch)| {
                 assignments.extend(kmeans.assign(
-                    &batch.matrix.values,
-                    centroids.values.as_slice(),
-                    batch.matrix.rows,
+                    Matrix::new(&batch.matrix.values, batch.matrix.rows, batch.matrix.dims),
+                    Matrix::new(&centroids.values, centroids.rows, centroids.dims),
                 ));
             },
         )?;
@@ -462,7 +651,8 @@ impl IvfClusterer for SuperKMeansClusterer {
         );
         let batch_rows = self.budget_rows(options);
         for_each_batch(source, batch_rows, |IvfTrainingVectors::F32(batch)| {
-            let (primary, secondary) = soar.assign(&batch.matrix.values, batch.matrix.rows);
+            let rows = Matrix::new(&batch.matrix.values, batch.matrix.rows, batch.matrix.dims);
+            let (primary, secondary) = training_pool().install(|| soar.assign(rows));
             pairs.extend(
                 primary
                     .into_iter()
@@ -574,12 +764,16 @@ impl BatchAssigner<'_> {
     ) -> Result<Vec<(u32, Option<u32>)>> {
         match self {
             BatchAssigner::Nearest(kmeans) => Ok(kmeans
-                .assign(&batch.values, centroids.values.as_slice(), batch.rows)
+                .assign(
+                    Matrix::new(&batch.values, batch.rows, batch.dims),
+                    Matrix::new(&centroids.values, centroids.rows, centroids.dims),
+                )
                 .into_iter()
                 .map(|cluster| (cluster, None))
                 .collect()),
             BatchAssigner::Soar(soar) => {
-                let (primary, secondary) = soar.assign(&batch.values, batch.rows);
+                let rows = Matrix::new(&batch.values, batch.rows, batch.dims);
+                let (primary, secondary) = training_pool().install(|| soar.assign(rows));
                 Ok(primary
                     .into_iter()
                     .zip(secondary)
@@ -1216,6 +1410,38 @@ mod tests {
         centroids
     }
 
+    /// An index holds a clusterer from the moment it opens, with or without a vector field, and
+    /// starts no thread for it: the training pool starts with the first training. Run in a process
+    /// of its own, since any test before it in this one may have trained.
+    #[test]
+    fn the_training_pool_starts_with_the_first_training() {
+        const ALONE: &str = "TANTIVY_TEST_TRAINING_POOL_ALONE";
+        if env::var_os(ALONE).is_none() {
+            let test = concat!(
+                module_path!(),
+                "::the_training_pool_starts_with_the_first_training"
+            );
+            let name = test.split_once("::").expect("a crate path").1;
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args([name, "--exact", "--test-threads=1"])
+                .env(ALONE, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "the test failed in a process of its own");
+            return;
+        }
+        let mut schema = crate::schema::Schema::builder();
+        schema.add_text_field("title", crate::schema::TEXT);
+        let index = crate::Index::create_in_ram(schema.build());
+        let _reopened = crate::Index::open(index.directory().clone()).unwrap();
+        assert!(!crate::vector::pool::training_pool_started());
+
+        let (n, dim) = (2_000, 16);
+        let mut source = VecSource::new(blobs(n, dim), dim);
+        train(&SuperKMeansClusterer::new(), &mut source);
+        assert!(crate::vector::pool::training_pool_started());
+    }
+
     #[test]
     fn trains_and_assigns_from_the_source() {
         let (n, dim) = (5_000, 16);
@@ -1372,7 +1598,7 @@ mod tests {
             .with_memory_limit(1_000 * options.bytes_per_vector());
         train(&clusterer, &mut source);
 
-        let (kept, batch) = (875, 125);
+        let (kept, batch) = (500, 250);
         assert_eq!(source.ranges[0], 0..kept);
         assert!(source.ranges[1..]
             .iter()
@@ -1382,7 +1608,8 @@ mod tests {
             .iter()
             .filter(|range| range.start == kept)
             .count();
-        assert!(passes > 1, "meso step should replay the streamed rows");
+        let iters_meso = HierarchicalSuperKMeansConfig::default().iters_meso as usize;
+        assert_eq!(passes, iters_meso, "one pass per meso iteration");
         assert!(source.row_reads > 1, "{} row reads", source.row_reads);
     }
 
@@ -1419,10 +1646,10 @@ mod tests {
         let unlimited = SuperKMeansClusterer::new();
         let at_768 = VectorOptions::new(768, Metric::L2);
         assert_eq!(unlimited.budget_rows(&at_768), 40_960);
-        assert_eq!(unlimited.training_rows(&at_768, 100_000), (35_840, 5_120));
+        assert_eq!(unlimited.training_rows(&at_768, 100_000), (20_480, 10_240));
         let at_4096 = VectorOptions::new(4_096, Metric::L2);
         let (kept, batch) = unlimited.training_rows(&at_4096, 100_000);
-        assert!((kept + batch) * at_4096.bytes_per_vector() <= TRAINING_BUDGET_BYTES);
+        assert!((kept + 2 * batch) * at_4096.bytes_per_vector() <= TRAINING_BUDGET_BYTES);
         let limited = unlimited.with_memory_limit(16 << 30);
         let (_, batch) = limited.training_rows(&at_4096, 10_000_000);
         assert!(batch * at_4096.bytes_per_vector() <= TRAINING_BUDGET_BYTES);
@@ -1435,17 +1662,18 @@ mod tests {
         assert_eq!(values, [3.0, 3.5, 0.0, 0.5, 4.0, 4.5, 1.0, 1.5, 2.0, 2.5]);
     }
 
-    /// Meso clusters of 4, 3, 5 and 2 rows: a group plus its largest cluster fits the capacity,
-    /// and an oversized cluster still forms a group of one.
+    /// Meso clusters of 4, 3, 5 and 2 rows: a group fits the capacity, an oversized cluster still
+    /// forms a group of one, and past the last cluster there is none.
     #[test]
     fn fine_groups_fit_the_capacity() {
         let offsets = [0, 4, 7, 12, 14];
         assert_eq!(fine_group_end(&offsets, 0, 100), 4);
-        assert_eq!(fine_group_end(&offsets, 0, 11), 2);
-        assert_eq!(fine_group_end(&offsets, 0, 10), 1);
-        assert_eq!(fine_group_end(&offsets, 2, 10), 3);
-        assert_eq!(fine_group_end(&offsets, 3, 4), 4);
+        assert_eq!(fine_group_end(&offsets, 0, 7), 2);
+        assert_eq!(fine_group_end(&offsets, 0, 6), 1);
+        assert_eq!(fine_group_end(&offsets, 2, 6), 3);
+        assert_eq!(fine_group_end(&offsets, 3, 2), 4);
         assert_eq!(fine_group_end(&offsets, 0, 1), 1);
+        assert_eq!(fine_group_end(&offsets, 4, 100), 4);
     }
 
     /// Stored settings are independent; when `training_sample_ratio` is `None`, the resolved
