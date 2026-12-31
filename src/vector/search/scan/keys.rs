@@ -285,15 +285,13 @@ impl GroupKeys {
                 }
             },
             #[cfg(feature = "plain_codec")]
-            KeyColumn::Plain(reader) => {
-                self.term.clear();
-                if reader.append_first_value(doc, &mut self.term)? {
+            KeyColumn::Plain(reader) => match reader.read_first_value(doc)? {
+                Some(value) => {
                     self.report.term_decodes += 1;
-                    term_key(&self.term)
-                } else {
-                    GroupKey(None)
+                    term_key(value)
                 }
-            }
+                None => GroupKey(None),
+            },
         })
     }
 
@@ -407,7 +405,7 @@ mod tests {
     use super::*;
     use crate::index::IndexSettings;
     use crate::schema::{BytesOptions, SchemaBuilder};
-    use crate::vector::storage::io::test_support::PagedDirectory;
+    use crate::vector::storage::io::test_support::{PagedDirectory, PAGE_BYTES};
     use crate::{Index, IndexWriter, TantivyDocument};
 
     #[test]
@@ -426,11 +424,12 @@ mod tests {
             IndexSettings::default(),
         )?;
         let mut writer: IndexWriter = index.writer_for_tests()?;
-        // Random keys do not compress, so the codec writes them in a fixed block.
+        // Random keys keep `OnPair16` from compressing the block.
         let mut rng = StdRng::seed_from_u64(7);
-        for _ in 0..NUM_DOCS {
+        let values: Vec<[u8; KEY_NUM_BYTES]> = (0..NUM_DOCS).map(|_| rng.random()).collect();
+        for value in &values {
             let mut doc = TantivyDocument::default();
-            doc.add_bytes(field, &rng.random::<[u8; KEY_NUM_BYTES]>());
+            doc.add_bytes(field, value);
             writer.add_document(doc)?;
         }
         writer.commit()?;
@@ -439,12 +438,11 @@ mod tests {
             field,
             nulls: Nulls::Group,
         };
-        let mut keys = GroupKeys::open(searcher.segment_reader(0), key)?;
-
         directory.fast_reads.lock().unwrap().clear();
-        let first_key = keys.read(0)?;
-        let last_key = keys.read(NUM_DOCS as DocId - 1)?;
-        assert_ne!(first_key.0, last_key.0);
+        let mut keys = GroupKeys::open(searcher.segment_reader(0), key)?;
+        for doc in [0, NUM_DOCS - 1] {
+            assert_eq!(keys.read(doc as DocId)?.0, term_key(&values[doc]));
+        }
         let num_bytes_read: usize = directory
             .fast_reads
             .lock()
@@ -452,7 +450,7 @@ mod tests {
             .iter()
             .map(|(_, range)| range.len())
             .sum();
-        assert!(num_bytes_read < NUM_DOCS * KEY_NUM_BYTES / 10);
+        assert!((2 * KEY_NUM_BYTES..PAGE_BYTES).contains(&num_bytes_read));
         Ok(())
     }
 }

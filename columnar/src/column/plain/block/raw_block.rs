@@ -1,8 +1,5 @@
 //! Blocks storing their values as is.
 //!
-//! Used for small blocks, and for blocks that OnPair16 does not make smaller, unless the block is a
-//! fixed block.
-//!
 //! ```text
 //! offset  size          field
 //! 0       1             kind = BLOCK_KIND_RAW
@@ -74,7 +71,6 @@ impl RawBlock {
         }
     }
 
-    /// Returns the bytes of the value at position `slot` in the block.
     pub(super) fn value(&self, slot: u32) -> &[u8] {
         let block_bytes = self.bytes.as_slice();
         let (start, end) = self.byte_offsets.get_pair(block_bytes, slot);

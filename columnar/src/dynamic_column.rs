@@ -336,8 +336,7 @@ impl DynamicColumnHandle {
         self.column_type_and_codec.str_codec()
     }
 
-    /// Returns the value length of the first block of a plain column if it is a fixed block, and
-    /// `None` for other columns. Reads only the header of the block.
+    /// The planner can estimate read costs from the first header without opening the column.
     #[cfg(feature = "plain_codec")]
     pub fn first_block_fixed_value_num_bytes(&self) -> io::Result<Option<usize>> {
         if !self.column_type_and_codec.is_plain() {
