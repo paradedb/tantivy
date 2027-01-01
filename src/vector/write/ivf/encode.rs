@@ -31,7 +31,7 @@ pub(super) fn encode_centroids(
     num_centroids: usize,
 ) -> crate::Result<Vec<u8>> {
     let opts = merge.opts;
-    let IvfCentroids::F32(centroid_matrix) = centroids;
+    let centroid_matrix = centroids.as_f32();
     let centroid_rows: Vec<Vec<f32>> = centroid_matrix
         .values
         .chunks_exact(opts.dim())

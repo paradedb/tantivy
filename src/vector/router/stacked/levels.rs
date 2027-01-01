@@ -216,10 +216,14 @@ impl LevelClusterer for SuperKMeansLevelClusterer {
             target_leaf_size,
             ..Default::default()
         };
-        let mut kmeans = HierarchicalSuperKMeans::with_config(dim, cfg);
-        let centroids = kmeans.train(data, n);
-        let assignments = kmeans.assign(data, &centroids, n);
-        (centroids, assignments)
+        let kmeans = HierarchicalSuperKMeans::with_config(dim, cfg);
+        let trained = kmeans.train(&mut superkmeans::Matrix::new(data, n, dim));
+        let n_clusters = trained.n_clusters();
+        let assignments = kmeans.assign(
+            superkmeans::Matrix::new(data, n, dim),
+            superkmeans::Matrix::new(&trained.centroids, n_clusters, dim),
+        );
+        (trained.centroids, assignments)
     }
 }
 

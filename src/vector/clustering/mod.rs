@@ -11,8 +11,8 @@ pub(crate) mod soar;
 mod superkmeans;
 
 pub use superkmeans::{
-    SuperKMeansClusterer, DEFAULT_TARGET_LEAF_SIZE, DESIRED_TRAINING_VECTORS_PER_LIST,
-    MINIMUM_TRAINING_VECTORS_PER_LIST,
+    AssignmentMode, SuperKMeansClusterer, DEFAULT_APPROXIMATE_MESO_PROBE_FRACTION,
+    DEFAULT_TARGET_LEAF_SIZE, DESIRED_TRAINING_VECTORS_PER_LIST, MINIMUM_TRAINING_VECTORS_PER_LIST,
 };
 
 /// A router candidate with its exact squared Euclidean distance to the vector.
@@ -92,6 +92,12 @@ pub trait IvfClusterer: Send + Sync + 'static {
         _candidates: &(dyn Fn(&[f32]) -> Result<Vec<IvfAssignmentCandidate>> + Sync),
     ) -> Result<Vec<(u32, Option<u32>)>> {
         assign_exhaustive(self, options, source, centroids, lambda)
+    }
+
+    /// Whether an IVF merge should route large `QuantizedStacked` centroid sets through the
+    /// router's per-vector shortlist instead of letting the clusterer assign directly.
+    fn uses_router_shortlist(&self) -> bool {
+        true
     }
 
     /// Assigns every vector and calls `sink` once per batch, in scan order: through
@@ -199,10 +205,105 @@ pub fn for_each_batch(
 }
 
 #[derive(Clone, Debug)]
-/// Trained centroid matrix.
+/// Trained centroid matrix, optionally carrying a two-level meso-to-fine routing hierarchy.
 pub enum IvfCentroids {
-    /// Binary32 centroids.
+    /// Binary32 centroids without a meso routing hierarchy.
     F32(IvfMatrix<f32>),
+    /// Binary32 fine centroids paired with their meso centroids and contiguous meso offsets.
+    F32Hierarchical {
+        centroids: IvfMatrix<f32>,
+        meso_centroids: IvfMatrix<f32>,
+        meso_offsets: Vec<usize>,
+    },
+}
+
+impl IvfCentroids {
+    /// Creates binary32 centroids paired with a two-level meso-to-fine routing hierarchy.
+    pub fn f32_hierarchical(
+        centroids: IvfMatrix<f32>,
+        meso_centroids: IvfMatrix<f32>,
+        meso_offsets: Vec<usize>,
+    ) -> Self {
+        Self::F32Hierarchical {
+            centroids,
+            meso_centroids,
+            meso_offsets,
+        }
+    }
+
+    /// Borrows the fine centroid matrix.
+    pub fn as_f32(&self) -> &IvfMatrix<f32> {
+        match self {
+            Self::F32(matrix)
+            | Self::F32Hierarchical {
+                centroids: matrix, ..
+            } => matrix,
+        }
+    }
+
+    /// Mutably borrows the fine centroid matrix.
+    pub fn as_f32_mut(&mut self) -> &mut IvfMatrix<f32> {
+        match self {
+            Self::F32(matrix)
+            | Self::F32Hierarchical {
+                centroids: matrix, ..
+            } => matrix,
+        }
+    }
+
+    /// Consumes the centroids and returns the fine centroid matrix.
+    pub fn into_f32(self) -> IvfMatrix<f32> {
+        match self {
+            Self::F32(matrix)
+            | Self::F32Hierarchical {
+                centroids: matrix, ..
+            } => matrix,
+        }
+    }
+
+    /// Returns the meso centroids and `n_meso + 1` offsets into the fine centroids, if present.
+    pub fn hierarchy(&self) -> Option<(&IvfMatrix<f32>, &[usize])> {
+        match self {
+            Self::F32(_) => None,
+            Self::F32Hierarchical {
+                meso_centroids,
+                meso_offsets,
+                ..
+            } => Some((meso_centroids, meso_offsets.as_slice())),
+        }
+    }
+
+    /// Replaces the routing hierarchy while keeping the fine centroids in place.
+    pub fn set_hierarchy(&mut self, meso_centroids: IvfMatrix<f32>, meso_offsets: Vec<usize>) {
+        let centroids = std::mem::replace(
+            self.as_f32_mut(),
+            IvfMatrix {
+                values: Vec::new(),
+                rows: 0,
+                dims: 0,
+            },
+        );
+        *self = Self::F32Hierarchical {
+            centroids,
+            meso_centroids,
+            meso_offsets,
+        };
+    }
+
+    /// Drops any routing hierarchy while keeping the fine centroids in place.
+    pub fn clear_hierarchy(&mut self) {
+        if matches!(self, Self::F32Hierarchical { .. }) {
+            let centroids = std::mem::replace(
+                self.as_f32_mut(),
+                IvfMatrix {
+                    values: Vec::new(),
+                    rows: 0,
+                    dims: 0,
+                },
+            );
+            *self = Self::F32(centroids);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -68,7 +68,7 @@ pub(super) fn build(
     options: &VectorOptions,
     centroids: &IvfCentroids,
 ) -> ExactRouter<InMemoryStore> {
-    let IvfCentroids::F32(matrix) = centroids;
+    let matrix = centroids.as_f32();
     ExactRouter {
         centroids: InMemoryStore::new(matrix.values.clone(), options.dim()),
         num_centroids: matrix.rows,
